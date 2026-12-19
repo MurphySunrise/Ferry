@@ -2295,6 +2295,61 @@ mod tests {
         drop(holder);
     }
 
+    /// 15.8: the port an association comes from passes from this program to
+    /// another one (the first closed its socket, the second bound the same
+    /// port). The association's next packets follow the new owner's rule
+    /// once it is looked up again, never the old owner's. (A TCP connection
+    /// is looked up when it arrives; see the test above for a port nobody
+    /// owns.)
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_port_taken_over_by_another_program_does_not_keep_the_old_attribution() {
+        use crate::process::tests::{Holder, OtherProgram};
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_str().unwrap().to_string();
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&[&format!("PROCESS-NAME,{name},node-a"), "PROCESS-NAME,ferry-other-program,node-b", "MATCH,DIRECT"]);
+        d.set_udp_reidentify_every(Duration::from_millis(100));
+
+        let mine = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = mine.local_addr().unwrap();
+        let mut app = App::open(&d, at, Target::from_host_port("9.9.9.9", 53));
+        app.ask("9.9.9.9:53", b"1").await.unwrap();
+        assert_eq!(world.sent()[0].0, "node-a");
+
+        // This program lets the port go; another program takes it.
+        drop(mine);
+        let other = OtherProgram::new();
+        let holder = Holder::start(&other.0, at);
+        // A reading of the socket table may be shared by lookups made
+        // close together (11.4); one begun while the port was free answers
+        // "nobody" for one round. Never the old owner, and the next round
+        // sees the new one.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        app.ask("9.9.9.9:53", b"2").await.unwrap();
+        let first = world.sent()[0].0.clone();
+        assert!(first == "node-b" || first == "DIRECT", "never the old owner's node-a: {first}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        app.ask("9.9.9.9:53", b"2").await.unwrap();
+        assert_eq!(world.sent()[0].0, "node-b", "the new owner's rule");
+        let row = d.stats.snapshot().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
+        assert_eq!(row.session.process.as_deref(), Some("ferry-other-program"));
+        assert_eq!(row.session.process_pid, Some(holder.pid));
+        assert_eq!(row.chains[0], "node-b");
+
+        // And when it lets the port go too: nobody's, so no program rule.
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        app.ask("9.9.9.9:53", b"3").await.unwrap();
+        world.sent();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        app.ask("9.9.9.9:53", b"3").await.unwrap();
+        assert_eq!(world.sent()[0].0, "DIRECT");
+        let row = d.stats.snapshot().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
+        assert_eq!((row.session.process.as_deref(), &row.session.process_state), (None, &ProcessState::Unknown));
+        app.close().await;
+    }
+
     /// A listener's own proxy: every mode, past every rule, and nowhere
     /// else when it cannot carry the connection.
     #[tokio::test]

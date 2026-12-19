@@ -16,6 +16,7 @@ use tokio::net::UdpSocket;
 use crate::crypto::{evp_bytes_to_key, fast_random, hkdf_sha1, random_bytes, AeadKey, AeadKind, NonceCounter, TAG_LEN};
 use crate::framed::{Codec, Decoded, FramedStream};
 use crate::transport::{check_target, invalid, options, unsupported, Transport};
+use crate::udp::{NamesApart, OpenDatagram};
 
 /// Largest payload of one classic AEAD chunk.
 const MAX_CHUNK: usize = 0x3FFF;
@@ -139,8 +140,10 @@ impl Outbound for Shadowsocks {
         if !self.udp {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} does not support UDP", self.name)));
         }
-        let (socket, server) = self.transport.dialer().udp(self.transport.server()).await?;
-        Ok(Box::new(ClassicDatagram { socket, server, kind: self.kind, key: self.key.clone() }))
+        let shared = ClassicDatagram::open(self.transport.clone(), self.kind, self.key.clone()).await?;
+        let (transport, kind, key) = (self.transport.clone(), self.kind, self.key.clone());
+        let open: OpenDatagram = Arc::new(move || Box::pin(ClassicDatagram::open(transport.clone(), kind, key.clone())));
+        Ok(Box::new(NamesApart::new(shared, open)))
     }
 }
 
@@ -279,6 +282,14 @@ struct ClassicDatagram {
     server: SocketAddr,
     kind: AeadKind,
     key: Arc<[u8]>,
+}
+
+impl ClassicDatagram {
+    /// A socket of its own, so the server sees an association of its own.
+    async fn open(transport: Transport, kind: AeadKind, key: Arc<[u8]>) -> io::Result<BoxDatagram> {
+        let (socket, server) = transport.dialer().udp(transport.server()).await?;
+        Ok(Box::new(ClassicDatagram { socket, server, kind, key }))
+    }
 }
 
 #[async_trait]

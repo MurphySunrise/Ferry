@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::crypto::hex;
 use crate::framed::{Codec, Decoded, FramedStream};
 use crate::transport::{check_target, invalid, options, unsupported, StreamOpts, Transport};
-use crate::udp::{recv_into, Connecting, Inbox, Incoming, Link};
+use crate::udp::{recv_into, Connecting, Inbox, Incoming, Link, NamesApart, OpenDatagram};
 
 const CMD_CONNECT: u8 = 1;
 const CMD_UDP: u8 = 3;
@@ -107,14 +107,16 @@ impl Outbound for Trojan {
         }
         // Connect now, so a server that cannot be reached is reported here.
         let stream = self.transport.connect().await?;
-        let (inbox_tx, inbox) = mpsc::channel(128);
-        Ok(Box::new(TrojanDatagram {
-            transport: self.transport.clone(),
-            auth: self.auth,
-            tunnel: Mutex::new(Tunnel { ready: Some(stream), link: None }),
-            inbox_tx,
-            inbox: tokio::sync::Mutex::new(inbox),
-        }))
+        let shared = TrojanDatagram::new(self.transport.clone(), self.auth, stream);
+        let (transport, auth) = (self.transport.clone(), self.auth);
+        let open: OpenDatagram = Arc::new(move || {
+            let transport = transport.clone();
+            Box::pin(async move {
+                let stream = transport.connect().await?;
+                Ok(TrojanDatagram::new(transport, auth, stream))
+            })
+        });
+        Ok(Box::new(NamesApart::new(shared, open)))
     }
 }
 
@@ -163,6 +165,19 @@ struct TrojanDatagram {
     tunnel: Mutex<Tunnel>,
     inbox_tx: Inbox,
     inbox: tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
+}
+
+impl TrojanDatagram {
+    fn new(transport: Transport, auth: [u8; 56], stream: BoxStream) -> BoxDatagram {
+        let (inbox_tx, inbox) = mpsc::channel(128);
+        Box::new(TrojanDatagram {
+            transport,
+            auth,
+            tunnel: Mutex::new(Tunnel { ready: Some(stream), link: None }),
+            inbox_tx,
+            inbox: tokio::sync::Mutex::new(inbox),
+        })
+    }
 }
 
 #[async_trait]

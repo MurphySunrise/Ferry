@@ -6,8 +6,9 @@
 //! and TLS servers are tungstenite and rustls, so those paths are checked
 //! against independent implementations. The Trojan, VLESS, VMess, AnyTLS and
 //! SOCKS5 servers are written here from the same reading of the specs as the
-//! clients, so those tests show self-consistency only. AnyTLS and SOCKS5 UDP
-//! are checked against a real sing-box in `sing_box_tests`.
+//! clients, so those tests show self-consistency only. Every protocol is also
+//! checked against independent servers (sing-box, and shadowsocks-rust's
+//! `ssserver` binary) in `interop_tests` and `sing_box_tests`.
 
 use std::future::Future;
 use std::io;

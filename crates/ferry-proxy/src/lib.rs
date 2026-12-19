@@ -30,6 +30,8 @@ mod ws;
 #[cfg(test)]
 mod anytls_pool_tests;
 #[cfg(test)]
+mod interop_tests;
+#[cfg(test)]
 mod loopback_tests;
 #[cfg(test)]
 mod sing_box_tests;

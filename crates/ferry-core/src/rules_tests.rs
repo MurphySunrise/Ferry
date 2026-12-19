@@ -792,3 +792,76 @@ fn unknown_programs_never_match_a_program_condition_either_way() {
     assert_eq!(t(None, None, 143), "FINAL", "NOT of an unknown program is not a match");
     assert_eq!(t(None, None, 80), "FINAL");
 }
+
+/// 15.18 (a bug found by the scenario tests): an unreadable line was left
+/// out without a trace, so what it might have sent to a proxy fell through
+/// to a later DIRECT rule (`RULE-SET,missing,PROXY` then `MATCH,DIRECT`
+/// sent everything direct). Now such a line is pending for good: only
+/// connections that would end on DIRECT past it are refused.
+#[test]
+fn an_unreadable_line_does_not_let_traffic_fall_to_direct() {
+    let build_lossy = |lines: &[&str], subs: &[(&str, &[&str])]| {
+        let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let sub_rules: BTreeMap<String, Vec<String>> =
+            subs.iter().map(|(n, l)| (n.to_string(), l.iter().map(|s| s.to_string()).collect())).collect();
+        let none = HashMap::new();
+        let inputs = Inputs { sets: &none, geoip: None, geosite: &no_geosite, sub_rules: &sub_rules };
+        let (e, report) = RuleEngine::build_with(&lines, &inputs, |_| true);
+        assert!(!report.skipped.is_empty(), "the lines are still reported as not in effect");
+        e
+    };
+    let at = |port| input(Some("a.test"), None, port);
+    let e = build_lossy(
+        &[
+            "DST-PORT,1,PROXY",
+            "RULE-SET,missing,PROXY",
+            "DST-PORT,2,DIRECT",
+            "DST-PORT,3,PROXY",
+            "MATCH,DIRECT",
+        ],
+        &[],
+    );
+    assert_eq!(target(&e, &at(1)), "PROXY", "decided before the unreadable line");
+    assert_eq!(target(&e, &at(2)), UNREADABLE_TARGET, "would have fallen to DIRECT past it");
+    assert_eq!(target(&e, &at(3)), "PROXY", "a proxy rule after it is not affected");
+    assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET);
+    let held = e.rule(e.find(&at(9)).unwrap());
+    assert_eq!((&*held.kind, held.payload.as_str()), ("RULE-SET", "missing"), "the refusal names the line");
+    assert_eq!(e.rules().len(), 4, "the line is still not one of the rules");
+    for port in [1, 2, 3, 9] {
+        assert_eq!(e.find(&at(port)), linear(&e, &at(port)), "{port}");
+    }
+
+    // A line that names DIRECT (or a policy that may end on DIRECT) could
+    // only have sent it direct: nothing changes.
+    let e = build_lossy(&["MADE-UP,x,DIRECT", "MATCH,DIRECT"], &[]);
+    assert_eq!(target(&e, &at(9)), "DIRECT");
+    let mut e = build_lossy(&["MADE-UP,x,MAYBE", "MATCH,DIRECT"], &[]);
+    assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET);
+    e.set_direct_like(|t| t == "MAYBE");
+    assert_eq!(target(&e, &at(9)), "DIRECT");
+    // A line without a policy says nothing: left out as before.
+    let e = build_lossy(&["DST-PORT,9", "MATCH,DIRECT"], &[]);
+    assert_eq!(target(&e, &at(9)), "DIRECT");
+    // A SUB-RULE to a list that does not exist, an unknown type, a bad
+    // payload, inside a logical rule: all the same.
+    for bad in ["SUB-RULE,(DST-PORT,9),nowhere", "IP-ASN,13335,PROXY", "DST-PORT,x-y,PROXY", "OR,((DST-PORT,9),(MADE-UP,x)),PROXY"] {
+        let e = build_lossy(&[bad, "MATCH,DIRECT"], &[]);
+        assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET, "{bad}");
+    }
+
+    // Inside a sub-rule list (a circle between lists included): pending
+    // when the list is entered, and only then.
+    let e = build_lossy(
+        &["SUB-RULE,(DST-PORT,9),s", "MATCH,DIRECT"],
+        &[("s", &["MADE-UP,x,PROXY", "DST-PORT,9,DIRECT"]), ("c1", &["SUB-RULE,(DST-PORT,9),c2"]), ("c2", &["SUB-RULE,(DST-PORT,9),c1"])],
+    );
+    assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET, "the list's own DIRECT rule comes after the unreadable line");
+    assert_eq!(target(&e, &at(8)), "DIRECT", "the list is not entered");
+    let e = build_lossy(&["SUB-RULE,(DST-PORT,9),c1", "MATCH,DIRECT"], &[("c1", &["SUB-RULE,(DST-PORT,9),c2"]), ("c2", &["SUB-RULE,(DST-PORT,9),c1"])]);
+    assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET);
+    assert_eq!(target(&e, &at(8)), "DIRECT");
+    for port in [8, 9] {
+        assert_eq!(e.find(&at(port)), linear(&e, &at(port)), "{port}");
+    }
+}

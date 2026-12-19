@@ -10,13 +10,14 @@
 //! ```
 //!
 //! The binary is `$FERRY_SING_BOX`, or `~/bin/sing-box`. AnyTLS needs
-//! sing-box 1.12 or later.
+//! sing-box 1.12 or later. sing-box only ever listens on loopback ports
+//! 18000–18079, which are set aside for these tests.
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,13 +31,15 @@ use crate::loopback_tests::{check_banner, check_tcp, check_udp, ip_target, node,
 use crate::loopback_tests::{request_then_fin, tcp_banner, tcp_echo, tcp_slow_responder, udp_echo, STEP};
 
 /// A name only the test sing-box can resolve; it stands for 127.0.0.1.
-const ECHO_NAME: &str = "echo.ferry.test";
+pub(crate) const ECHO_NAME: &str = "echo.ferry.test";
+/// Another such name, also for 127.0.0.1.
+pub(crate) const OTHER_NAME: &str = "other.ferry.test";
 
-fn named(addr: SocketAddr) -> Target {
+pub(crate) fn named(addr: SocketAddr) -> Target {
     Target::domain(ECHO_NAME, addr.port())
 }
 
-fn binary() -> PathBuf {
+pub(crate) fn binary() -> PathBuf {
     match std::env::var_os("FERRY_SING_BOX") {
         Some(path) => path.into(),
         None => PathBuf::from(std::env::var_os("HOME").expect("HOME is not set")).join("bin/sing-box"),
@@ -44,13 +47,26 @@ fn binary() -> PathBuf {
 }
 
 /// A loopback port that was free a moment ago.
-async fn free_port() -> u16 {
+pub(crate) async fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+}
+
+/// A port in 18000–18079, the range set aside for test servers in child
+/// processes, that was free for TCP and UDP a moment ago.
+pub(crate) async fn reserved_port() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    for _ in 0..80 {
+        let port = 18000 + (NEXT.fetch_add(1, Ordering::SeqCst) % 80) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).await.is_ok() && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in 18000–18079");
 }
 
 /// One sing-box process that belongs to one test. Dropping it kills that
 /// process (and no other) and removes its directory.
-struct SingBox {
+pub(crate) struct SingBox {
     child: Child,
     dir: PathBuf,
 }
@@ -60,7 +76,7 @@ impl SingBox {
     /// outbound, and waits until every inbound accepts connections.
     /// `prepare` gets the process's directory, for files it has to write,
     /// and as many free ports as asked for, which are returned as well.
-    async fn start<const N: usize>(prepare: impl Fn(&PathBuf, [u16; N]) -> Vec<Value>) -> (Self, [u16; N]) {
+    pub(crate) async fn start<const N: usize>(prepare: impl Fn(&PathBuf, [u16; N]) -> Vec<Value>) -> (Self, [u16; N]) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         for _ in 0..5 {
             let dir = std::env::temp_dir().join(format!(
@@ -71,14 +87,14 @@ impl SingBox {
             std::fs::create_dir_all(&dir).unwrap();
             let mut ports = [0u16; N];
             for port in &mut ports {
-                *port = free_port().await;
+                *port = reserved_port().await;
             }
             let config = json!({
                 "log": { "level": "trace", "timestamp": true },
                 "inbounds": prepare(&dir, ports),
                 "outbounds": [{ "type": "direct", "tag": "direct" }],
                 // Names are answered from this table, never from the network.
-                "dns": { "servers": [{ "type": "hosts", "tag": "hosts", "predefined": { ECHO_NAME: ["127.0.0.1"] } }] },
+                "dns": { "servers": [{ "type": "hosts", "tag": "hosts", "predefined": { ECHO_NAME: ["127.0.0.1"], OTHER_NAME: ["127.0.0.1"] } }] },
                 "route": { "default_domain_resolver": "hosts" },
             });
             let config_path = dir.join("config.json");
@@ -117,12 +133,12 @@ impl SingBox {
         panic!("no free ports for sing-box after five attempts");
     }
 
-    fn log(&self) -> String {
+    pub(crate) fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("sing-box.log")).unwrap_or_default()
     }
 
     /// Waits until the log has a line containing `needle`.
-    async fn logged(&self, needle: &str) -> bool {
+    pub(crate) async fn logged(&self, needle: &str) -> bool {
         for _ in 0..100 {
             if self.log().contains(needle) {
                 return true;
@@ -174,10 +190,13 @@ async fn sing_box_socks5_udp_associate() {
         check_tcp(&out, &ip_target(echo)).await;
         check_udp(&out, &[ip_target(udp_target)]).await;
         // A destination given by name goes out as a name and sing-box
-        // resolves it. (sing-box only does that for the packet that opens the
-        // association; later packets to a name are dropped by its direct
-        // outbound, whoever the client is.)
+        // resolves it. sing-box only does that for the packet that opens the
+        // association and drops later packets to a name, whoever the client
+        // is; so each name has an association of its own.
         check_udp(&out, &[named(udp_target)]).await;
+        let other = udp_echo().await;
+        let other_name = |a: SocketAddr| Target::domain(OTHER_NAME, a.port());
+        crate::interop_tests::udp_names_and_addresses_mixed(&out, udp_target, other, [named, other_name], true).await;
 
         // Datagram boundaries and sizes survive, small to large.
         let socket = out.connect_udp().await.unwrap();
@@ -591,7 +610,9 @@ async fn sing_box_anytls_padding_scheme_from_the_server() {
 // ---- AnyTLS session reuse ----
 
 /// Forwards loopback connections to a sing-box, counting them. The port
-/// stays while the sing-box behind it is replaced.
+/// stays while the sing-box behind it is replaced. It can also cut every
+/// connection open now (both sides closed), or make them go silent (bytes
+/// read from either side and thrown away, as on a path that went dead).
 struct CountingProxy {
     port: u16,
     upstream: Arc<std::sync::Mutex<u16>>,
@@ -599,6 +620,8 @@ struct CountingProxy {
     accepted: Arc<AtomicUsize>,
     /// Connections open now.
     live: Arc<AtomicUsize>,
+    /// The forwarding task of each connection and its "silent" switch.
+    open: Arc<std::sync::Mutex<Vec<(tokio::task::AbortHandle, Arc<AtomicBool>)>>>,
 }
 
 struct Live(Arc<AtomicUsize>);
@@ -606,6 +629,24 @@ struct Live(Arc<AtomicUsize>);
 impl Drop for Live {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Copies one direction; while `silent`, drops what it reads.
+async fn forward(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, silent: Arc<AtomicBool>) {
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match from.read(&mut buf).await {
+            Ok(n) if n > 0 => {
+                if !silent.load(Ordering::SeqCst) && to.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+            _ => {
+                let _ = to.shutdown().await;
+                return;
+            }
+        }
     }
 }
 
@@ -617,20 +658,28 @@ impl CountingProxy {
             upstream: Arc::new(std::sync::Mutex::new(upstream)),
             accepted: Arc::default(),
             live: Arc::default(),
+            open: Arc::default(),
         };
-        let (upstream, accepted, live) = (this.upstream.clone(), this.accepted.clone(), this.live.clone());
+        let (upstream, accepted, live, open) =
+            (this.upstream.clone(), this.accepted.clone(), this.live.clone(), this.open.clone());
         tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            while let Ok((client, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
                 live.fetch_add(1, Ordering::SeqCst);
                 let guard = Live(live.clone());
                 let port = *upstream.lock().unwrap();
-                tokio::spawn(async move {
+                let silent = Arc::new(AtomicBool::new(false));
+                let quiet = silent.clone();
+                let task = tokio::spawn(async move {
                     let _guard = guard;
-                    if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    if let Ok(server) = TcpStream::connect(("127.0.0.1", port)).await {
+                        let ((client_r, client_w), (server_r, server_w)) = (client.into_split(), server.into_split());
+                        tokio::join!(forward(client_r, server_w, quiet.clone()), forward(server_r, client_w, quiet));
                     }
                 });
+                let mut open = open.lock().unwrap();
+                open.retain(|(task, _)| !task.is_finished());
+                open.push((task.abort_handle(), silent));
             }
         });
         this
@@ -642,6 +691,21 @@ impl CountingProxy {
 
     fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Closes both sides of every connection open now.
+    fn cut(&self) {
+        for (task, _) in self.open.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Every connection open now carries nothing more, either way, but
+    /// stays open. Later connections are not affected.
+    fn silence(&self) {
+        for (_, silent) in self.open.lock().unwrap().iter() {
+            silent.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -823,4 +887,205 @@ async fn sing_box_anytls_sessions_recover_after_a_restart() {
     }
     check_udp(&out, std::slice::from_ref(&udp_target)).await;
     assert_eq!(proxy.accepted(), 3 + 3 + 1);
+}
+
+/// A destination that echoes and keeps every byte each connection brought,
+/// to tell whether anything arrived twice.
+#[derive(Clone, Default)]
+struct Recorder(Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<Vec<u8>>>>>>);
+
+impl Recorder {
+    async fn start() -> (Target, Self) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ip_target(listener.local_addr().unwrap());
+        let this = Self::default();
+        let connections = this.0.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+                connections.lock().unwrap().push(got.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    while let Ok(n) = tcp.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        got.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if tcp.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (target, this)
+    }
+
+    fn connections(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// What connection `i` brought.
+    fn got(&self, i: usize) -> Vec<u8> {
+        self.0.lock().unwrap()[i].lock().unwrap().clone()
+    }
+}
+
+/// A stream that uploads `pattern` slowly (16 KiB every 5 ms) while reading
+/// the echo. Returns what came back and how reading ended.
+fn upload_slowly(out: &Arc<dyn Outbound>, target: &Target) -> tokio::task::JoinHandle<(Vec<u8>, io::Result<()>)> {
+    let (out, target) = (out.clone(), target.clone());
+    tokio::spawn(async move {
+        let stream = out.connect_tcp(&target).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let writing = tokio::spawn(async move {
+            for piece in pattern(8 << 20).chunks(16 * 1024) {
+                if writer.write_all(piece).await.is_err() || writer.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut back = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let ended = loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break Ok(()),
+                Ok(n) => back.extend_from_slice(&buf[..n]),
+                Err(e) => break Err(e),
+            }
+        };
+        writing.abort();
+        (back, ended)
+    })
+}
+
+/// Waits for streams started with [`upload_slowly`] to end after their
+/// server went away: each must fail (a clean end would pass the loss off as
+/// a complete answer) and have got back only a beginning of what it sent.
+async fn every_stream_failed(streams: Vec<tokio::task::JoinHandle<(Vec<u8>, io::Result<()>)>>) {
+    for stream in streams {
+        let (back, ended) = tokio::time::timeout(STEP, stream).await.expect("a stream hung after its server went away").unwrap();
+        assert!(ended.is_err(), "the stream ended cleanly after {} bytes", back.len());
+        assert!(back.len() < 8 << 20 && back[..] == pattern(back.len())[..], "the echo is not a beginning of the upload");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the sing-box binary"]
+async fn sing_box_anytls_server_killed_with_streams_in_flight() {
+    let (target, recorder) = Recorder::start().await;
+    let udp_target = ip_target(udp_echo().await);
+    let (sing_box, port) = anytls_sing_box(&[]).await;
+    let proxy = CountingProxy::start(port).await;
+    let name = "sb-killed";
+    let out = pooled_node(name, proxy.port, json!({}), |_| {});
+
+    // Three uploads under way and a UDP socket in use.
+    let streams: Vec<_> = (0..3).map(|_| upload_slowly(&out, &target)).collect();
+    let socket = out.connect_udp().await.unwrap();
+    socket.send_to(b"ping", &udp_target).await.unwrap();
+    let mut buf = vec![0u8; 2048];
+    tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.unwrap().unwrap();
+    until("every upload is under way", || {
+        recorder.connections() == 3 && (0..3).all(|i| recorder.got(i).len() >= 64 * 1024)
+    })
+    .await;
+
+    // sing-box is killed: every stream fails within moments, nothing is
+    // resent, and the UDP socket reports the end.
+    drop(sing_box);
+    every_stream_failed(streams).await;
+    assert!(tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("recv_from kept waiting").is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(recorder.connections(), 3, "a stream was opened again");
+    for i in 0..3 {
+        let got = recorder.got(i);
+        assert!(got[..] == pattern(got.len())[..], "connection {i}: data arrived twice or out of order");
+    }
+    let s = pool_stats(name);
+    assert_eq!((s.streams_retried, s.sessions_open), (0, 0), "{s:?}");
+
+    // A new sing-box behind the same address: new connections work.
+    let (_sing_box, port) = anytls_sing_box(&[]).await;
+    *proxy.upstream.lock().unwrap() = port;
+    let mut stream = out.connect_tcp(&target).await.unwrap();
+    stream.write_all(b"after the restart").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut back = [0u8; 17];
+    tokio::time::timeout(STEP, stream.read_exact(&mut back)).await.unwrap().unwrap();
+    assert_eq!(&back, b"after the restart");
+    assert_eq!((recorder.connections(), recorder.got(3)), (4, b"after the restart".to_vec()));
+    check_udp(&out, std::slice::from_ref(&udp_target)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the sing-box binary"]
+async fn sing_box_anytls_sessions_whose_tls_was_cut() {
+    let (target, recorder) = Recorder::start().await;
+    let echo = ip_target(tcp_echo().await);
+    let (sing_box, port) = anytls_sing_box(&[]).await;
+    let proxy = CountingProxy::start(port).await;
+    let name = "sb-cut";
+    let out = pooled_node(name, proxy.port, json!({}), |c| {
+        c.check_interval = Duration::from_millis(200);
+        c.heart_grace = Duration::from_millis(500);
+    });
+    let stats = || pool_stats(name);
+
+    // Idle sessions whose connections are cut: noticed and dropped; the
+    // next stream gets a new session.
+    let streams: Vec<_> = futures_util::future::join_all((0..2).map(|_| out.connect_tcp(&echo))).await;
+    drop(streams);
+    until("two idle", || stats().sessions_idle == 2).await;
+    proxy.cut();
+    until("the cut sessions are gone", || stats().sessions_open == 0).await;
+    check_tcp(&out, &echo).await;
+    assert_eq!(proxy.accepted(), 3);
+    until("idle", || stats().sessions_idle == 1).await;
+
+    // An idle session whose connection goes silent: its heart request goes
+    // unanswered, it is closed, and never handed out.
+    let dead_before = stats().discarded_dead;
+    proxy.silence();
+    until("the silent session is found dead", || stats().discarded_dead > dead_before && stats().sessions_open == 0).await;
+    check_tcp(&out, &echo).await;
+    assert_eq!(proxy.accepted(), 4);
+    until("idle", || stats().sessions_idle == 1).await;
+
+    // A stream put on a reused session that is cut before the application
+    // wrote anything: it moves to a new session and works; sing-box reached
+    // the destination twice, but only one connection carried data. (Had the
+    // application written before the end of the connection was seen, the
+    // stream would fail instead: what was written may have arrived.)
+    let mut stream = out.connect_tcp(&target).await.unwrap();
+    until("sing-box reached the destination", || recorder.connections() == 1).await;
+    proxy.cut();
+    until("the stream moved to a new session", || stats().streams_retried == 1).await;
+    stream.write_all(b"after the cut").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut back = [0u8; 13];
+    tokio::time::timeout(STEP, stream.read_exact(&mut back)).await.expect("the moved stream hung").unwrap();
+    assert_eq!(&back, b"after the cut");
+    drop(stream);
+    assert_eq!(stats().streams_retried, 1, "{:?}", stats());
+    assert_eq!((recorder.connections(), recorder.got(0), recorder.got(1)), (2, Vec::new(), b"after the cut".to_vec()));
+    assert_eq!(proxy.accepted(), 5);
+    until("idle", || stats().sessions_idle == 1).await;
+
+    // Cut in the middle of an upload: the stream fails rather than moving,
+    // and nothing reaches the destination twice.
+    let stream = upload_slowly(&out, &target);
+    until("the upload is under way", || recorder.connections() == 3 && recorder.got(2).len() >= 64 * 1024).await;
+    proxy.cut();
+    every_stream_failed(vec![stream]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(recorder.connections(), 3, "the upload was started again");
+    let got = recorder.got(2);
+    assert!(got[..] == pattern(got.len())[..]);
+    assert_eq!(stats().streams_retried, 1);
+
+    // And then new streams work again.
+    check_tcp(&out, &echo).await;
+    assert!(!sing_box.log().contains("panic"), "{}", sing_box.log());
 }

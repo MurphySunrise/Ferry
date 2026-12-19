@@ -29,3 +29,6 @@ pub mod sniff;
 pub mod stats;
 pub mod strict;
 pub mod sysproxy;
+
+#[cfg(all(test, feature = "full"))]
+mod entry_failover_tests;

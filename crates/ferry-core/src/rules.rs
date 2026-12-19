@@ -78,6 +78,18 @@
 //! or refused anyway are not affected. There is no waiting: the loader
 //! downloads missing rule sets before a configuration is swapped in (see
 //! `providers::prefetch`), so this only applies when that download failed.
+//!
+//! A line of the main list that cannot be understood at all (an unknown
+//! rule type, a payload that does not parse, a RULE-SET or a SUB-RULE list
+//! that does not exist) is left out, but where it stood is remembered with
+//! the policy it names: it is pending for good. A connection that a later
+//! rule would send DIRECT is refused when such a line before it names a
+//! policy that does not lead to DIRECT (or names a SUB-RULE list), for the
+//! same reason as above; mihomo refuses such a profile as a whole. A line
+//! without a policy says nothing about where it meant to send anything and
+//! is left out as before. An unreadable line inside a sub-rule list (a
+//! circle between lists included) stays in its list as a rule that is
+//! pending for good, with the same effect when the list is entered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -101,6 +113,11 @@ const MAX_NESTING: usize = 32;
 /// The policy a connection is sent to when a pending rule set stops it from
 /// falling through to DIRECT. The loader registers it as a refusal.
 pub const HOLD_TARGET: &str = "（规则数据未就绪）";
+
+/// The policy a connection is sent to when an unreadable rule line before
+/// the DIRECT rule that would decide it might have sent it elsewhere. The
+/// loader registers it as a refusal.
+pub const UNREADABLE_TARGET: &str = "（有规则读不懂）";
 
 // ---------------------------------------------------------------- domain set
 
@@ -580,6 +597,9 @@ enum Matcher {
     ProcessPathWildcard(Wildcard),
     RuleSet(Arc<RuleSet>),
     Match,
+    /// Stands for a line of a sub-rule list that could not be understood
+    /// but names a policy: pending for good (see the module documentation).
+    Unreadable,
 }
 
 impl Matcher {
@@ -621,7 +641,7 @@ impl Matcher {
 
     /// Whether the condition can be pending (see the module documentation).
     fn may_pend(&self) -> bool {
-        matches!(self, Matcher::RuleSet(_) | Matcher::GeoSitePending)
+        matches!(self, Matcher::RuleSet(_) | Matcher::GeoSitePending | Matcher::Unreadable)
     }
 
     fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
@@ -641,7 +661,7 @@ impl Matcher {
                 Some(ip) => db.as_ref().is_some_and(|db| db.country_is(ip, code)),
             },
             Matcher::GeoSite(site) => input.domain.is_some_and(|d| site.contains(d)),
-            Matcher::GeoSitePending => false,
+            Matcher::GeoSitePending | Matcher::Unreadable => false,
             Matcher::DstPort(ports) => ports.contains(input.dst_port),
             Matcher::SrcPort(ports) => ports.contains(input.src.port()),
             Matcher::Network(n) => *n == input.network,
@@ -751,7 +771,7 @@ impl Cond {
 fn eval_leaf(m: &Matcher, no_resolve: bool, input: &MatchInput<'_>, view: Visible) -> Tri {
     match m {
         Matcher::RuleSet(set) if !set.ready() => return Tri::Pending,
-        Matcher::GeoSitePending => return Tri::Pending,
+        Matcher::GeoSitePending | Matcher::Unreadable => return Tri::Pending,
         _ => {}
     }
     let ip = if no_resolve && view.hidden { None } else { view.ip };
@@ -1062,6 +1082,9 @@ pub struct RuleEngine {
     uses_process: bool,
     /// Policies, besides DIRECT, that may end in a direct connection.
     direct_like: HashSet<String>,
+    /// Unreadable lines of the main list: (number of the rule that follows
+    /// them, the policy they name, the refusal that stands in for them).
+    blind: Vec<(u32, Arc<str>, u32)>,
 }
 
 /// One line taken apart.
@@ -1097,6 +1120,9 @@ struct Compiler<'a, 'c> {
     /// Lists being compiled, to refuse circles.
     open: Vec<String>,
     report: BuildReport,
+    /// Unreadable main lines that name a policy: (number of the rule that
+    /// follows, kind, payload, policy).
+    blind: Vec<(u32, String, String, String)>,
 }
 
 impl Compiler<'_, '_> {
@@ -1175,7 +1201,29 @@ impl Compiler<'_, '_> {
                     members.push(self.subs.len() as u32);
                     self.subs.push(rule);
                 }
-                Err(why) => self.report.skipped.push(format!("{where_}{line}（{why}）")),
+                Err(why) => {
+                    self.report.skipped.push(format!("{where_}{line}（{why}）"));
+                    // Kept as a rule that is pending for good, so that what
+                    // it might have sent elsewhere does not fall through
+                    // the list to a later DIRECT rule.
+                    if let Ok(l) = split_line(&line) {
+                        if !l.target.is_empty() {
+                            members.push(self.subs.len() as u32);
+                            let (kind, target) = (self.share(&l.kind), self.share(l.target));
+                            self.subs.push(Rule {
+                                kind,
+                                payload: l.payload.to_string(),
+                                target,
+                                cond: Cond::Leaf { m: Matcher::Unreadable, no_resolve: false },
+                                sub: None,
+                                hold: NONE,
+                                resolving: false,
+                                pos,
+                                ip_before,
+                            });
+                        }
+                    }
+                }
             }
         }
         self.open.pop();
@@ -1224,12 +1272,20 @@ impl RuleEngine {
             sub_lists: Vec::new(),
             open: Vec::new(),
             report: BuildReport::default(),
+            blind: Vec::new(),
         };
         let mut main = Vec::new();
         for line in lines {
             match c.rule(line, "", main.len() as u32, false) {
                 Ok(rule) => main.push(rule),
-                Err(why) => c.report.skipped.push(format!("{line}（{why}）")),
+                Err(why) => {
+                    c.report.skipped.push(format!("{line}（{why}）"));
+                    if let Ok(l) = split_line(line) {
+                        if !l.target.is_empty() {
+                            c.blind.push((main.len() as u32, l.kind, l.payload.to_string(), l.target.to_string()));
+                        }
+                    }
+                }
             }
         }
 
@@ -1321,10 +1377,11 @@ impl RuleEngine {
             if !engine.rules[i].cond.may_pend() {
                 continue;
             }
+            let unreadable = matches!(engine.rules[i].cond, Cond::Leaf { m: Matcher::Unreadable, .. });
             let hold = Rule {
                 kind: engine.rules[i].kind.clone(),
                 payload: engine.rules[i].payload.clone(),
-                target: Arc::from(HOLD_TARGET),
+                target: Arc::from(if unreadable { UNREADABLE_TARGET } else { HOLD_TARGET }),
                 cond: Cond::Leaf { m: Matcher::Match, no_resolve: false },
                 sub: None,
                 hold: NONE,
@@ -1336,6 +1393,22 @@ impl RuleEngine {
             };
             engine.rules[i].hold = engine.rules.len() as u32;
             engine.rules.push(hold);
+        }
+        // And one for every unreadable line that names a policy.
+        for (pos, kind, payload, target) in std::mem::take(&mut c.blind) {
+            let hold = engine.rules.len() as u32;
+            engine.rules.push(Rule {
+                kind: c.share(&kind),
+                payload,
+                target: Arc::from(UNREADABLE_TARGET),
+                cond: Cond::Leaf { m: Matcher::Match, no_resolve: false },
+                sub: None,
+                hold: NONE,
+                resolving: false,
+                pos: NONE,
+                ip_before: false,
+            });
+            engine.blind.push((pos, c.share(&target), hold));
         }
         (engine, c.report)
     }
@@ -1392,7 +1465,8 @@ impl RuleEngine {
     /// Tells the engine which policies, besides DIRECT, may end in a direct
     /// connection; for the pending-rule refusal.
     pub fn set_direct_like(&mut self, direct: impl Fn(&str) -> bool) {
-        let names: Vec<String> = self.targets().into_iter().filter(|t| direct(t)).map(str::to_string).collect();
+        let blind = self.blind.iter().map(|(_, t, _)| &**t);
+        let names: Vec<String> = self.targets().into_iter().chain(blind).filter(|t| direct(t)).map(str::to_string).collect();
         self.direct_like = names.into_iter().collect();
     }
 
@@ -1443,11 +1517,19 @@ impl RuleEngine {
     /// The decision, with the pending-rule refusal applied.
     fn decide(&self, decided: Option<u32>, scan: &Scan) -> Option<usize> {
         let decided = decided?;
-        if scan.uncertain != NONE && self.is_direct_like(&self.rules[decided as usize].target) {
+        let rule = &self.rules[decided as usize];
+        if !self.is_direct_like(&rule.target) {
+            return Some(decided as usize);
+        }
+        if scan.uncertain != NONE {
             let hold = self.rules[scan.uncertain as usize].hold;
             if hold != NONE {
                 return Some(hold as usize);
             }
+        }
+        // An unreadable line before it that might have sent it elsewhere.
+        if let Some(&(_, _, hold)) = self.blind.iter().find(|(pos, target, _)| *pos <= rule.pos && !self.is_direct_like(target)) {
+            return Some(hold as usize);
         }
         Some(decided as usize)
     }

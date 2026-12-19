@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::transport::{check_target, lenient_bool, options, Transport};
+use crate::udp::{NamesApart, OpenDatagram};
 
 /// Longest response header an HTTP proxy may send to a CONNECT.
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -107,6 +108,7 @@ const CMD_UDP_ASSOCIATE: u8 = 3;
 /// Largest payload of one UDP datagram over IPv4, SOCKS5 header included.
 const MAX_DATAGRAM: usize = 65_507;
 
+#[derive(Clone)]
 pub struct Socks5 {
     name: String,
     transport: Transport,
@@ -202,12 +204,26 @@ impl Outbound for Socks5 {
         Ok(stream)
     }
 
-    /// UDP ASSOCIATE (RFC 1928 section 7). The proxy names a UDP relay; the
-    /// association lasts as long as the TCP connection that asked for it.
+    /// UDP ASSOCIATE; a destination name gets an association of its own
+    /// (see [`NamesApart`]).
     async fn connect_udp(&self) -> io::Result<BoxDatagram> {
         if !self.udp {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} does not support UDP", self.name)));
         }
+        let shared = self.associate().await?;
+        let this = self.clone();
+        let open: OpenDatagram = Arc::new(move || {
+            let this = this.clone();
+            Box::pin(async move { this.associate().await })
+        });
+        Ok(Box::new(NamesApart::new(shared, open)))
+    }
+}
+
+impl Socks5 {
+    /// UDP ASSOCIATE (RFC 1928 section 7). The proxy names a UDP relay; the
+    /// association lasts as long as the TCP connection that asked for it.
+    async fn associate(&self) -> io::Result<BoxDatagram> {
         let (mut control, server) = self.open().await?;
         // We do not know yet which address we will send from: all zeros.
         let unknown = Target::ip(Ipv4Addr::UNSPECIFIED.into(), 0);

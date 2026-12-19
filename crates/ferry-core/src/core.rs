@@ -3731,3 +3731,9 @@ mod sysproxy_wiring_tests {
 #[cfg(all(test, feature = "full"))]
 #[path = "dns_tests.rs"]
 mod dns_tests;
+
+/// Section 十五 of the task list: scenarios over whole cores (all nodes
+/// dead, refused updates, DNS failure, broken profiles, network change).
+#[cfg(all(test, feature = "full"))]
+#[path = "scenario_tests.rs"]
+mod scenario_tests;

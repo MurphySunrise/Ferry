@@ -7,6 +7,10 @@
 //! `send_to` only queues, so it never waits for the network and dropping it
 //! half-way can never leave a partial frame on the stream. A link that has
 //! ended is replaced by the next packet sent through it.
+//!
+//! [`NamesApart`] serves the protocols whose every packet names its
+//! destination (Trojan, Shadowsocks, SOCKS5) and gives each destination name
+//! an association of its own; see there why.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -17,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
-use ferry_common::{BoxStream, OutboundDatagram, Target};
+use ferry_common::{BoxDatagram, BoxStream, Host, OutboundDatagram, Target};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -172,13 +176,17 @@ pub async fn recv_into(
 
 pub type Connect = Box<dyn Fn(Target) -> Connecting + Send + Sync>;
 
-struct Conns {
-    by_target: HashMap<Target, Link>,
+struct Conns<L> {
+    by_target: HashMap<Target, L>,
     /// Least recently used first.
     order: VecDeque<Target>,
 }
 
-impl Conns {
+impl<L> Conns<L> {
+    fn new() -> Self {
+        Self { by_target: HashMap::new(), order: VecDeque::new() }
+    }
+
     fn forget(&mut self, target: &Target) {
         self.by_target.remove(target);
         self.order.retain(|t| t != target);
@@ -201,7 +209,7 @@ pub struct PerTargetDatagram {
     /// Whether packets are written with a `u16` length prefix (VLESS) or as-is
     /// (VMess, where the chunk layer keeps packet boundaries).
     len_prefix: bool,
-    conns: Mutex<Conns>,
+    conns: Mutex<Conns<Link>>,
     inbox_tx: Inbox,
     inbox: tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
 }
@@ -212,7 +220,7 @@ impl PerTargetDatagram {
         Self {
             connect,
             len_prefix,
-            conns: Mutex::new(Conns { by_target: HashMap::new(), order: VecDeque::new() }),
+            conns: Mutex::new(Conns::new()),
             inbox_tx,
             inbox: tokio::sync::Mutex::new(inbox),
         }
@@ -273,6 +281,150 @@ impl OutboundDatagram for PerTargetDatagram {
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
         recv_into(&self.inbox, buf).await
+    }
+}
+
+/// Opens one more UDP association of the same node.
+pub type OpenDatagram = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<BoxDatagram>> + Send>> + Send + Sync>;
+
+/// An association of its own for one destination name, served by a task
+/// that sends what is queued and passes replies on. Dropping it ends both.
+struct NameLink {
+    packets: mpsc::Sender<Bytes>,
+    /// Why the association could not be opened, if it could not.
+    failure: Arc<Mutex<Option<io::Error>>>,
+    task: AbortHandle,
+}
+
+impl Drop for NameLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl NameLink {
+    fn open(open: &OpenDatagram, first: Bytes, target: Target, inbox: Inbox) -> Self {
+        let (packets, mut queue) = mpsc::channel::<Bytes>(QUEUE);
+        let _ = packets.try_send(first);
+        let failure = Arc::new(Mutex::new(None));
+        let report = failure.clone();
+        // A test of one server address pins it for the task that runs the
+        // test; the association is opened in a task of its own.
+        let opening = match ferry_common::net::pinned_ip() {
+            Some(ip) => Box::pin(ferry_common::with_pinned_ip(ip, open())),
+            None => open(),
+        };
+        let task = tokio::spawn(async move {
+            let datagram = match opening.await {
+                Ok(datagram) => datagram,
+                Err(e) => {
+                    *report.lock().unwrap() = Some(e);
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                tokio::select! {
+                    packet = queue.recv() => {
+                        let Some(packet) = packet else { return };
+                        if datagram.send_to(&packet, &target).await.is_err() {
+                            return;
+                        }
+                    }
+                    received = datagram.recv_from(&mut buf) => {
+                        let Ok((n, from)) = received else { return };
+                        if inbox.send((Bytes::copy_from_slice(&buf[..n]), from)).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(STREAM_IDLE) => return,
+                }
+            }
+        })
+        .abort_handle();
+        Self { packets, failure, task }
+    }
+}
+
+/// UDP for protocols whose every packet carries its destination (Trojan,
+/// Shadowsocks, SOCKS5), shaped by what sing-box, the most common server,
+/// does with them: it ties an association to the destination of its first
+/// packet, resolving that one if it is a name, and silently drops every later
+/// packet to a name (checked against sing-box 1.14.7 in `interop_tests`).
+/// So destinations given as addresses share the association `connect_udp`
+/// opened, and each destination name gets an association of its own, opened
+/// on its first packet, in which it is the first destination. Names come
+/// from the fake-IP DNS, so this is the usual case under TUN.
+pub struct NamesApart {
+    shared: BoxDatagram,
+    open: OpenDatagram,
+    names: Mutex<Conns<NameLink>>,
+    inbox_tx: Inbox,
+    inbox: tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
+}
+
+impl NamesApart {
+    pub fn new(shared: BoxDatagram, open: OpenDatagram) -> Self {
+        let (inbox_tx, inbox) = mpsc::channel(QUEUE);
+        Self { shared, open, names: Mutex::new(Conns::new()), inbox_tx, inbox: tokio::sync::Mutex::new(inbox) }
+    }
+}
+
+#[async_trait]
+impl OutboundDatagram for NamesApart {
+    async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+        if !matches!(target.host, Host::Domain(_)) {
+            return self.shared.send_to(data, target).await;
+        }
+        check_target(target)?;
+        // The association's own check comes later, in its task; this is the
+        // smallest of their limits (SOCKS5 over IPv4, header included).
+        if 3 + target.socks_len() + data.len() > 65_507 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"));
+        }
+        let packet = Bytes::copy_from_slice(data);
+        let mut names = self.names.lock().unwrap();
+        if let Some(link) = names.by_target.get(target) {
+            // A full queue drops the packet, as a congested path would.
+            if !matches!(link.packets.try_send(packet.clone()), Err(mpsc::error::TrySendError::Closed(_))) {
+                names.used(target);
+                return Ok(());
+            }
+            let failure = link.failure.lock().unwrap().take();
+            names.forget(target);
+            // It never opened, so what was queued on it is gone: say so,
+            // and let the next packet try again.
+            if let Some(e) = failure {
+                return Err(e);
+            }
+        }
+        if names.order.len() >= MAX_STREAMS {
+            if let Some(idlest) = names.order.pop_front() {
+                names.by_target.remove(&idlest);
+            }
+        }
+        let link = NameLink::open(&self.open, packet, target.clone(), self.inbox_tx.clone());
+        names.order.push_back(target.clone());
+        names.by_target.insert(target.clone(), link);
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
+        let mut inbox = self.inbox.lock().await;
+        let named = tokio::select! {
+            received = self.shared.recv_from(buf) => Err(received),
+            named = inbox.recv() => Ok(named),
+        };
+        match named {
+            Err(received) => received,
+            // `self` holds a sender, so the inbox never closes.
+            Ok(None) => unreachable!("the inbox of a live datagram closed"),
+            Ok(Some((data, from))) => {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok((n, from))
+            }
+        }
     }
 }
 
@@ -452,6 +604,95 @@ mod tests {
         dg.send_to(b"busy", &target(5000)).await.unwrap();
         assert_eq!(read_packet(&mut busy).await.unwrap(), b"busy");
         assert_eq!(opened.load(Ordering::SeqCst), MAX_STREAMS + 1);
+    }
+
+    /// Stands in for one association of a protocol whose packets carry
+    /// their destination: notes which association each packet went out on
+    /// and echoes it back from where it was sent.
+    struct Association {
+        id: usize,
+        log: Arc<Mutex<Vec<(usize, Target)>>>,
+        echo: mpsc::UnboundedSender<(Vec<u8>, Target)>,
+        echoed: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, Target)>>,
+    }
+
+    #[async_trait]
+    impl OutboundDatagram for Association {
+        async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+            self.log.lock().unwrap().push((self.id, target.clone()));
+            let _ = self.echo.send((data.to_vec(), target.clone()));
+            Ok(())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
+            let (data, from) = self.echoed.lock().await.recv().await.ok_or(io::ErrorKind::ConnectionAborted)?;
+            buf[..data.len()].copy_from_slice(&data);
+            Ok((data.len(), from))
+        }
+    }
+
+    /// The first association (number 0) and a way to open more, numbered
+    /// from 1; with `refuse`, opening fails.
+    fn associations(refuse: bool) -> (BoxDatagram, OpenDatagram, Arc<Mutex<Vec<(usize, Target)>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let make = |id: usize, log: Arc<Mutex<Vec<(usize, Target)>>>| -> BoxDatagram {
+            let (echo, echoed) = mpsc::unbounded_channel();
+            Box::new(Association { id, log, echo, echoed: tokio::sync::Mutex::new(echoed) })
+        };
+        let opened = Arc::new(AtomicUsize::new(1));
+        let more = log.clone();
+        let open: OpenDatagram = Arc::new(move || {
+            let (id, log) = (opened.fetch_add(1, Ordering::SeqCst), more.clone());
+            Box::pin(async move {
+                if refuse {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "no server"));
+                }
+                Ok(make(id, log))
+            })
+        });
+        (make(0, log.clone()), open, log)
+    }
+
+    #[tokio::test]
+    async fn names_get_an_association_each_and_addresses_share_the_first() {
+        let (first, open, log) = associations(false);
+        let dg = NamesApart::new(first, open);
+        let a = Target::from_host_port("10.0.0.1", 1);
+        let b = Target::from_host_port("2001:db8::1", 2);
+        let (one, two) = (Target::domain("one.test", 3), Target::domain("two.test", 4));
+        let mut buf = [0u8; 64];
+        for round in 0..3 {
+            for target in [&one, &a, &two, &b] {
+                let packet = format!("{round} {target}");
+                dg.send_to(packet.as_bytes(), target).await.unwrap();
+                let (n, from) = tokio::time::timeout(Duration::from_secs(1), dg.recv_from(&mut buf)).await.unwrap().unwrap();
+                assert_eq!((&buf[..n], &from), (packet.as_bytes(), target));
+            }
+        }
+        let log = log.lock().unwrap();
+        let on = |target: &Target| -> Vec<usize> { log.iter().filter(|(_, t)| t == target).map(|(id, _)| *id).collect() };
+        assert_eq!(on(&a), [0, 0, 0]);
+        assert_eq!(on(&b), [0, 0, 0]);
+        assert_eq!(on(&one), [1, 1, 1]);
+        assert_eq!(on(&two), [2, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_association_cannot_open_is_reported_and_tried_again() {
+        let (first, open, log) = associations(true);
+        let dg = NamesApart::new(first, open);
+        let name = Target::domain("one.test", 3);
+        dg.send_to(b"lost", &name).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(dg.send_to(b"x", &name).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        dg.send_to(b"again", &name).await.unwrap();
+        // Addresses are not held up by it.
+        let a = Target::from_host_port("10.0.0.1", 1);
+        dg.send_to(b"fine", &a).await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, from) = dg.recv_from(&mut buf).await.unwrap();
+        assert_eq!((&buf[..n], from), (&b"fine"[..], a));
+        assert!(log.lock().unwrap().iter().all(|(id, _)| *id == 0));
+        assert!(dg.send_to(b"x", &Target::domain("a".repeat(256), 53)).await.is_err());
     }
 
     #[tokio::test]

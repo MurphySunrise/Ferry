@@ -554,4 +554,234 @@ mod tests {
         assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
     }
+
+    // ------------------------------------------- 15.12: a core that dies
+
+    /// A stand-in for the core binary: a shell script that notes every
+    /// call in `calls` and, for `run`, behaves as the file `mode` says
+    /// (`crash`: exits at once; `run`: stays up; `stubborn`: stays up and
+    /// ignores SIGTERM). `sysproxy clear` answers as the real one does when
+    /// it changed something. Nothing on the machine is touched.
+    struct FakeCore {
+        dir: PathBuf,
+        core: Core,
+    }
+
+    impl FakeCore {
+        fn new(tag: &str) -> FakeCore {
+            let dir = std::env::temp_dir().join(format!("ferry-gui-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            let bin = dir.join("ferry");
+            std::fs::write(
+                &bin,
+                "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$*\" >> \"$here/calls\"\n\
+                 case \"$1\" in\n\
+                 run) case $(cat \"$here/mode\") in\n\
+                   crash) exit 1 ;;\n\
+                   run) exec sleep 60 ;;\n\
+                   stubborn) trap '' TERM; touch \"$here/trapped\"; while :; do sleep 1; done ;;\n\
+                 esac ;;\n\
+                 sysproxy) echo cleared ;;\n\
+                 esac\n",
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // An API address nothing answers on: the core is "not answering".
+            let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let core = Core {
+                data_dir: dir.join("data"),
+                api,
+                candidates: vec![bin],
+                child: Mutex::new(None),
+                busy: AtomicBool::new(false),
+                failures: AtomicU32::new(0),
+                error: Mutex::new(None),
+                guard: Mutex::new(Guard::default()),
+            };
+            FakeCore { dir, core }
+        }
+
+        fn mode(&self, mode: &str) {
+            std::fs::write(self.dir.join("mode"), mode).unwrap();
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+
+        fn starts(&self) -> usize {
+            self.calls().iter().filter(|c| c.starts_with("run ")).count()
+        }
+
+        /// Waits until the script has noted `n` starts (it runs on its own).
+        fn wait_starts(&self, n: usize) -> usize {
+            for _ in 0..300 {
+                if self.starts() >= n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.starts()
+        }
+
+        /// Waits until the child has exited (or is gone).
+        fn wait_exit(&self) {
+            for _ in 0..200 {
+                if !self.core.spawned() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the child did not exit");
+        }
+
+        fn child_pid(&self) -> u32 {
+            self.core.child.lock().unwrap().as_ref().map(|c| c.id()).unwrap()
+        }
+    }
+
+    impl Drop for FakeCore {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.core.child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The GUI restarts a core that crashed, gives up after three starts in
+    /// a row that die, says so, and starts again when asked.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_crashed_core_is_restarted_and_a_crash_loop_stops() {
+        if service_installed() {
+            return; // the app would leave the core to launchd
+        }
+        let fake = FakeCore::new("restart");
+        fake.mode("run");
+        fake.core.ensure();
+        assert_eq!(fake.wait_starts(1), 1);
+        assert!(fake.core.spawned());
+        assert_eq!(fake.calls()[0], format!("run --dir {} --exit-with-parent", fake.core.data_dir.display()));
+        fake.core.ensure();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.starts(), 1, "a core that is still up is not started twice");
+
+        // It crashes: the next round starts it again.
+        let pid = fake.child_pid();
+        assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+        fake.wait_exit();
+        fake.core.ensure();
+        assert_eq!(fake.wait_starts(2), 2);
+        assert!(fake.core.spawned() && fake.child_pid() != pid);
+        assert_eq!(fake.core.error(), None);
+        // An answer from the core clears the count of failed starts.
+        fake.core.ensure_known(true);
+        assert_eq!(fake.core.failures.load(Ordering::SeqCst), 0);
+
+        // Now every start dies at once.
+        fake.mode("crash");
+        let pid = fake.child_pid();
+        Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap();
+        fake.wait_exit();
+        for _ in 0..6 {
+            fake.core.ensure();
+            fake.wait_exit();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        // The crash just above is the first of three deaths in a row; two
+        // more starts die, and then it stops.
+        assert_eq!(fake.starts(), 2 + 2, "three deaths in a row, then no more starts");
+        assert_eq!(fake.core.error().as_deref(), Some("内核连续启动失败，已停止重试"));
+        // Asking again (the "retry" button) starts over.
+        fake.mode("run");
+        fake.core.retry();
+        assert_eq!(fake.wait_starts(5), 5);
+        assert!(fake.core.spawned());
+        assert_eq!(fake.core.error(), None);
+        fake.core.stop_child();
+        assert!(!fake.core.spawned());
+    }
+
+    /// While the core is gone with the system proxy pointing at it, the GUI
+    /// hands the system proxy back after the grace period, once per outage,
+    /// through `ferry sysproxy clear` with the data directory (which
+    /// restores from the core's record). Not while the core answers, not
+    /// when the proxy was not on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_proxy_is_handed_back_while_the_core_is_gone() {
+        if service_installed() {
+            return;
+        }
+        let fake = FakeCore::new("guard");
+        let clears = || fake.calls().iter().filter(|c| c.starts_with("sysproxy clear")).cloned().collect::<Vec<_>>();
+        let overdue = || fake.core.guard.lock().unwrap().down_since = Some(Instant::now() - GUARD_GRACE - Duration::from_secs(1));
+
+        fake.core.note_status(Some((true, 17990)));
+        assert_eq!(fake.core.guard_system_proxy(), None, "the core answers");
+        fake.core.note_status(None);
+        assert_eq!(fake.core.guard_system_proxy(), None, "inside the grace period");
+        overdue();
+        let message = fake.core.guard_system_proxy().expect("acted on");
+        assert!(message.contains("恢复系统代理"), "{message}");
+        assert_eq!(clears(), [format!("sysproxy clear --port 17990 --dir {}", fake.core.data_dir.display())]);
+        assert_eq!(fake.core.guard_system_proxy(), None, "once per outage");
+        assert_eq!(clears().len(), 1);
+
+        // The core comes back, then goes again: a new outage.
+        fake.core.note_status(Some((true, 17990)));
+        fake.core.note_status(None);
+        overdue();
+        assert!(fake.core.guard_system_proxy().is_some());
+        assert_eq!(clears().len(), 2);
+
+        // With the system proxy off there is nothing to hand back.
+        fake.core.note_status(Some((false, 17990)));
+        fake.core.note_status(None);
+        overdue();
+        assert_eq!(fake.core.guard_system_proxy(), None);
+        assert_eq!(clears().len(), 2);
+    }
+
+    /// On quit a core that does not stop when asked is killed after the
+    /// grace period, and since it could not put the system proxy back
+    /// itself, the GUI does it from the record.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_core_that_will_not_stop_is_killed_and_its_takeover_undone() {
+        if service_installed() {
+            return;
+        }
+        let fake = FakeCore::new("stop");
+        fake.mode("stubborn");
+        fake.core.ensure();
+        assert!(fake.core.spawned());
+        fake.core.note_status(Some((true, 17991)));
+        for _ in 0..300 {
+            if fake.dir.join("trapped").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fake.dir.join("trapped").exists(), "the stand-in ignores SIGTERM now");
+        let started = Instant::now();
+        fake.core.stop_child();
+        assert!(started.elapsed() >= STOP_GRACE, "asked politely first");
+        assert!(!fake.core.spawned());
+        let calls = fake.calls();
+        assert_eq!(calls.last().unwrap(), &format!("sysproxy clear --port 17991 --dir {}", fake.core.data_dir.display()));
+
+        // A core that stops when asked has put things back itself.
+        let fake = FakeCore::new("stop-polite");
+        fake.mode("run");
+        fake.core.ensure();
+        fake.wait_starts(1);
+        fake.core.note_status(Some((true, 17991)));
+        fake.core.stop_child();
+        assert!(!fake.calls().iter().any(|c| c.starts_with("sysproxy")));
+    }
 }
