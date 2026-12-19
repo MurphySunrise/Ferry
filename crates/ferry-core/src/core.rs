@@ -125,6 +125,34 @@ enum Source<'a> {
     Text { id: Option<&'a str>, text: &'a str },
 }
 
+/// What [`Core::check_profile`] is asked to check.
+#[derive(Default, Debug, serde::Deserialize)]
+pub struct CheckRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// With `id`: check the subscription as it is now, as an update.
+    #[serde(default)]
+    pub update: bool,
+}
+
+/// What [`Core::check_profile`] found.
+pub struct Checked {
+    pub report: crate::compat::Report,
+    /// The token to import (or update with) exactly what was checked;
+    /// `None` when it is refused, or for a stored profile.
+    pub stage: Option<String>,
+}
+
+fn stage_gone() -> CoreError {
+    CoreError::BadRequest("检查结果已过期（保留 15 分钟），请重新检查".into())
+}
+
 /// A complete configuration, built and checked, that is not running yet.
 struct Prepared {
     loaded: Loaded,
@@ -219,6 +247,14 @@ pub struct Core {
     /// off, a port change, the periodic check, shutdown), so that one never
     /// acts on what another is halfway through changing.
     sysproxy_turn: tokio::sync::Mutex<()>,
+    /// The last read-back of the system's proxy settings while Ferry held
+    /// them, and when; cleared whenever Ferry changes them. See `features`.
+    sysproxy_seen: Mutex<Option<(Instant, SysProxyStatus)>>,
+    /// Why the last attempt to turn the system proxy on (or keep it on)
+    /// failed; cleared by turning it off or by a takeover that works.
+    sysproxy_error: Mutex<Option<String>>,
+    /// The last read-back of the running tunnel's routes and DNS, and when.
+    tun_check: Mutex<Option<(Instant, Result<crate::features::TunFacts, String>)>>,
     tun_status: Mutex<TunStatus>,
     /// The user's own rules that the last load could not use, with reasons.
     custom_skipped: Mutex<Vec<String>>,
@@ -304,6 +340,15 @@ fn notes(notes: &[crate::sysproxy::ServiceNote]) -> String {
 impl crate::dispatcher::FakeIp for ferry_dns::Dns {
     fn is_fake_ip(&self, ip: IpAddr) -> bool {
         ferry_dns::Dns::is_fake_ip(self, ip)
+    }
+    /// The TUN device takes the first host of the fake range (see the TUN
+    /// options in `set_tun`). Strict mode steers IPv4 sockets only, so an
+    /// IPv6 source is always the device's own.
+    fn is_tunnel_address(&self, ip: IpAddr) -> Option<bool> {
+        Some(match ip.to_canonical() {
+            IpAddr::V4(v4) => v4 == self.fake_gateway(),
+            IpAddr::V6(_) => true,
+        })
     }
     fn fake_to_domain(&self, ip: IpAddr) -> Option<String> {
         ferry_dns::Dns::fake_to_domain(self, ip)
@@ -454,6 +499,9 @@ impl Core {
             reload_lock: tokio::sync::Mutex::new(()),
             sysproxy_on: AtomicBool::new(false),
             sysproxy_turn: tokio::sync::Mutex::new(()),
+            sysproxy_seen: Mutex::new(None),
+            sysproxy_error: Mutex::new(None),
+            tun_check: Mutex::new(None),
             #[cfg(feature = "full")]
             dns,
             #[cfg(feature = "full")]
@@ -743,6 +791,26 @@ impl Core {
         rules: Option<&[String]>,
         fetched: Option<&crate::providers::Fetched>,
     ) -> CoreResult<Prepared> {
+        self.examine(source, rules, fetched, false)?.1
+    }
+
+    /// [`prepare_with`], and the compatibility report of what it built
+    /// (`compat`), also when the configuration is refused. The outer error
+    /// is for a stored profile that cannot be read; the inner result is the
+    /// configuration, or why it is refused (every blocking finding of the
+    /// report is one of those reasons). `probe_ports`: also look at which
+    /// ports are taken on this machine (a read of the socket table), for a
+    /// check the user asked for.
+    ///
+    /// [`prepare_with`]: Core::prepare_with
+    fn examine(
+        &self,
+        source: Source<'_>,
+        rules: Option<&[String]>,
+        fetched: Option<&crate::providers::Fetched>,
+        probe_ports: bool,
+    ) -> CoreResult<(crate::compat::Report, CoreResult<Prepared>)> {
+        use crate::compat::Report;
         let (id, text) = match source {
             Source::None => (None, None),
             Source::Stored(id) => {
@@ -761,15 +829,21 @@ impl Core {
         };
         let running = self.dispatcher.runtime.load_full();
         let profile = match &text {
-            Some(text) => Some(
-                crate::profiles::validate(text).map_err(|e| CoreError::BadRequest(explain_profile_error(text, &e)))?,
-            ),
+            Some(text) => match crate::profiles::validate(text) {
+                Ok(profile) => Some(profile),
+                Err(e) => {
+                    let why = explain_profile_error(text, &e);
+                    return Ok((Report::unreadable(&why), Err(CoreError::BadRequest(why))));
+                }
+            },
             None => None,
         };
+        // A DNS section that cannot be read refuses the profile; the rest is
+        // still built, for the report.
         #[cfg(feature = "full")]
-        let dns_plan = crate::dns::plan(profile.as_ref()).map_err(CoreError::BadRequest)?;
+        let dns_plan = crate::dns::plan(profile.as_ref());
         #[cfg(feature = "full")]
-        let dns_geosite = dns_plan.geosite.as_slice();
+        let dns_geosite = dns_plan.as_ref().map(|p| p.geosite.as_slice()).unwrap_or(&[]);
         #[cfg(not(feature = "full"))]
         let dns_geosite: &[String] = &[];
         let geoip = self.geoip();
@@ -787,26 +861,69 @@ impl Core {
             // and provider history carry over.
             previous: (id.is_some() && self.active_profile().as_deref() == id).then_some(&running.registry),
         };
-        let (loaded, geox, node_count, listeners) = match (&profile, &text) {
+        let (mut loaded, geox, node_count, listeners) = match (&profile, &text) {
             (Some(profile), Some(text)) => {
                 let loaded = loader::load(profile, &ctx);
-                if let Some(why) = &loaded.blocking {
-                    return Err(CoreError::BadRequest(why.clone()));
-                }
                 (loaded, profile.geox_url.mmdb.clone(), profile.proxies.len(), crate::listeners::parse(text))
             }
             _ => (loader::passthrough(&ctx), None, 0, Default::default()),
         };
+        let mut report = std::mem::take(&mut loaded.report);
+        if let Some(profile) = &profile {
+            report.extend(crate::compat::listener_refs(&listeners, &loaded.runtime.registry));
+            if probe_ports {
+                let settings = self.settings();
+                let overrides = self.listeners.overrides();
+                let running: Vec<(String, std::net::SocketAddr)> = self
+                    .listeners
+                    .statuses()
+                    .into_iter()
+                    .filter_map(|s| Some((s.name, s.address?.parse().ok()?)))
+                    .collect();
+                let ports = crate::compat::PortContext {
+                    mixed_port: settings.mixed_port,
+                    allow_lan: settings.allow_lan,
+                    overrides: &overrides,
+                    running: &running,
+                    pid: std::process::id(),
+                };
+                report.extend(crate::compat::ports(profile, &listeners, &ports, &crate::process::tcp_port_holders));
+            }
+        }
+        // The reasons to refuse, in the order they were always checked.
         #[cfg(feature = "full")]
-        let dns = self.prepare_dns(dns_plan, &loaded, geoip)?;
-        Ok(Prepared {
-            loaded,
-            geox,
-            node_count,
-            listeners,
-            #[cfg(feature = "full")]
-            dns,
-        })
+        let dns_plan = match dns_plan {
+            Ok(plan) => plan,
+            Err(why) => {
+                report.block(crate::compat::Category::Dns, &why);
+                return Ok((report, Err(CoreError::BadRequest(why))));
+            }
+        };
+        if let Some(why) = &loaded.blocking {
+            return Ok((report, Err(CoreError::BadRequest(why.clone()))));
+        }
+        #[cfg(feature = "full")]
+        let dns = match self.prepare_dns(dns_plan, &loaded, geoip) {
+            Ok(dns) => {
+                report.extend(dns.findings.iter().map(|p| crate::compat::dns_finding(p, false)));
+                dns
+            }
+            Err((why, blocking)) => {
+                report.extend(blocking.iter().map(|p| crate::compat::dns_finding(p, true)));
+                return Ok((report, Err(CoreError::BadRequest(why))));
+            }
+        };
+        Ok((
+            report,
+            Ok(Prepared {
+                loaded,
+                geox,
+                node_count,
+                listeners,
+                #[cfg(feature = "full")]
+                dns,
+            }),
+        ))
     }
 
     /// The DNS half of [`prepare`](Core::prepare): the hooks backed by the
@@ -824,7 +941,7 @@ impl Core {
         plan: crate::dns::Plan,
         loaded: &Loaded,
         geoip: Option<Arc<GeoIp>>,
-    ) -> CoreResult<PreparedDns> {
+    ) -> Result<PreparedDns, (String, Vec<ferry_dns::DnsProblem>)> {
         let hooks = ferry_dns::DnsHooks {
             dialer: Some(self.dns_dialer.clone()),
             domain_sets: Some(Arc::new(crate::dns::Sets {
@@ -836,7 +953,8 @@ impl Core {
         let report = plan.cfg.validate(&hooks);
         if !report.is_usable() {
             let reasons: Vec<String> = report.blocking.iter().map(crate::dns::describe).collect();
-            return Err(CoreError::BadRequest(format!("DNS 设置无法使用，这份配置不会启用：{}", reasons.join("；"))));
+            let why = format!("DNS 设置无法使用，这份配置不会启用：{}", reasons.join("；"));
+            return Err((why, report.blocking));
         }
         let pending = crate::dns::pending_notes(&plan, &loaded.rule_sets, loaded.geosite_missing);
         let mut findings = plan.notes;
@@ -1149,27 +1267,149 @@ impl Core {
         url: Option<String>,
         content: Option<String>,
     ) -> CoreResult<ProfileMeta> {
+        self.import_profile_checked(name, url, content).await.map(|(meta, _)| meta)
+    }
+
+    /// [`import_profile`], answering with the compatibility report as well.
+    /// A profile with warnings is imported, as it always was; the GUI asks
+    /// the user first, through [`check_profile`] and [`import_staged`].
+    ///
+    /// [`import_profile`]: Core::import_profile
+    /// [`check_profile`]: Core::check_profile
+    /// [`import_staged`]: Core::import_staged
+    pub async fn import_profile_checked(
+        self: &Arc<Self>,
+        name: Option<String>,
+        url: Option<String>,
+        content: Option<String>,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
         let (content, info) = match (content, &url) {
             (Some(text), _) => (text, SubscriptionInfo::default()),
             (None, Some(url)) => self.download_profile(url).await?,
             (None, None) => return Err(CoreError::BadRequest("需要订阅地址或配置内容".into())),
         };
-        // Checked before it is stored: text that is not a profile, or a
-        // profile that could carry nothing, leaves no file behind.
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
+        self.store_new(name, url, &content, &info, &fetched, false).await
+    }
+
+    /// Checks profile text and stores it as a new profile. Checked before it
+    /// is stored: text that is not a profile, or a profile that could carry
+    /// nothing, leaves no file behind. `confirm`: refuse (409) a profile the
+    /// report has warnings about; the caller asks the user and sends it again.
+    async fn store_new(
+        self: &Arc<Self>,
+        name: Option<String>,
+        url: Option<String>,
+        content: &str,
+        info: &SubscriptionInfo,
+        fetched: &crate::providers::Fetched,
+        confirm: bool,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let _guard = self.reload_lock.lock().await;
-        let prepared = self.prepare_with(Source::Text { id: None, text: &content }, None, Some(&fetched))?;
+        let (report, prepared) = self.examine(Source::Text { id: None, text: content }, None, Some(fetched), true)?;
+        let prepared = prepared?;
+        if confirm && report.verdict() == "warning" {
+            return Err(CoreError::Conflict(format!(
+                "这份配置有 {} 处兼容性问题，确认后才能导入",
+                report.count(crate::compat::Severity::Warning)
+            )));
+        }
         let meta = self
             .profiles
-            .add_checked(name, url, &content, &info, prepared.node_count)
+            .add_checked(name, url, content, info, prepared.node_count)
             .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
         // The first profile is put to use at once, and so is one imported
         // while nothing valid is running.
         if self.active_profile().is_none() || self.blocked().is_some() {
             self.commit(Some(meta.id.clone()), prepared, true);
         }
-        Ok(meta)
+        Ok((meta, report))
+    }
+
+    /// Checks a profile without storing or applying anything, and keeps
+    /// what was checked for [`import_staged`] / [`update_staged`] (the
+    /// returned token), unless it is refused. What is checked:
+    /// - `content` or `url`: a new import (the URL is downloaded);
+    /// - `id` with `update`: the profile's subscription as it is now, as an
+    ///   update; findings the stored version does not have are marked new;
+    /// - `id` alone: the stored profile.
+    ///
+    /// [`import_staged`]: Core::import_staged
+    /// [`update_staged`]: Core::update_staged
+    pub async fn check_profile(self: &Arc<Self>, request: CheckRequest) -> CoreResult<Checked> {
+        let url = request.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        let (content, info, url, target) = match (request.id, request.update) {
+            (Some(id), true) => {
+                let meta = self.profiles.get(&id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
+                let url = meta.url.ok_or_else(|| CoreError::BadRequest("这个订阅是从本地文件导入的，没有地址可更新".into()))?;
+                let (content, info) = self.download_profile(&url).await?;
+                (content, info, Some(url), Some(id))
+            }
+            (Some(id), false) => {
+                if self.profiles.get(&id).is_none() {
+                    return Err(CoreError::NotFound("没有这个订阅".into()));
+                }
+                let fetched = self.prefetch_stored(Some(&id)).await;
+                let _guard = self.reload_lock.lock().await;
+                let (report, _) = self.examine(Source::Stored(&id), None, Some(&fetched), true)?;
+                return Ok(Checked { report, stage: None });
+            }
+            (None, _) => match (request.content, &url) {
+                (Some(text), _) => (text, SubscriptionInfo::default(), url.clone(), None),
+                (None, Some(url)) => {
+                    let (content, info) = self.download_profile(url).await?;
+                    (content, info, Some(url.clone()), None)
+                }
+                (None, None) => return Err(CoreError::BadRequest("需要订阅地址、配置内容或订阅 id".into())),
+            },
+        };
+        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
+        let report = {
+            let _guard = self.reload_lock.lock().await;
+            let source = Source::Text { id: target.as_deref(), text: &content };
+            let (mut report, _) = self.examine(source, None, Some(&fetched), true)?;
+            if let Some(id) = &target {
+                report.mark_new(&self.stored_report(id));
+            }
+            report
+        };
+        let stage = (!report.is_blocking()).then(|| {
+            let staged = crate::profiles::Staged::new(content, info, url, request.name, target, fetched);
+            self.profiles.stage(staged)
+        });
+        Ok(Checked { report, stage })
+    }
+
+    /// The report of the stored profile `id` as it is (from the caches, no
+    /// downloads; ports looked at as for the new content, so that the two
+    /// compare); empty when it cannot be read.
+    fn stored_report(&self, id: &str) -> crate::compat::Report {
+        self.examine(Source::Stored(id), None, None, true).map(|(report, _)| report).unwrap_or_default()
+    }
+
+    /// Imports a profile [`check_profile`] kept. `accept`: the user saw the
+    /// report and wants it anyway; without it a profile with warnings is
+    /// refused (409) and stays staged.
+    ///
+    /// [`check_profile`]: Core::check_profile
+    pub async fn import_staged(
+        self: &Arc<Self>,
+        token: &str,
+        name: Option<String>,
+        accept: bool,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        let staged = self.profiles.take_staged(token).ok_or_else(stage_gone)?;
+        if staged.target.is_some() {
+            return Err(CoreError::BadRequest("这份检查结果是某个订阅的更新，不能当作新订阅导入".into()));
+        }
+        let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).or_else(|| staged.name.clone());
+        let result =
+            self.store_new(name, staged.url.clone(), &staged.content, &staged.info, &staged.fetched, !accept).await;
+        if matches!(result, Err(CoreError::Conflict(_))) {
+            self.profiles.restage(token, staged);
+        }
+        result
     }
 
     async fn download_profile(&self, url: &str) -> CoreResult<(String, SubscriptionInfo)> {
@@ -1185,6 +1425,16 @@ impl Core {
     }
 
     pub async fn update_profile(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
+        self.update_profile_checked(id).await.map(|(meta, _)| meta)
+    }
+
+    /// [`update_profile`], answering with the compatibility report as well.
+    ///
+    /// [`update_profile`]: Core::update_profile
+    pub async fn update_profile_checked(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
         let url = meta.url.ok_or_else(|| CoreError::BadRequest("这个订阅是从本地文件导入的，没有地址可更新".into()))?;
         // In this order, so that a failure at any step leaves both the stored
@@ -1193,8 +1443,45 @@ impl Core {
         // rename), swap the configuration in (cannot fail).
         let (content, info) = self.download_profile(&url).await?;
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
+        self.replace_content(id, &content, &info, &fetched, false).await
+    }
+
+    /// Updates profile `id` with content [`check_profile`] kept. `accept`:
+    /// the user saw the report; without it an update that brings problems
+    /// the stored version does not have is refused (409) and stays staged.
+    ///
+    /// [`check_profile`]: Core::check_profile
+    pub async fn update_staged(
+        self: &Arc<Self>,
+        id: &str,
+        token: &str,
+        accept: bool,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        let staged = self.profiles.take_staged(token).ok_or_else(stage_gone)?;
+        if staged.target.as_deref() != Some(id) {
+            return Err(CoreError::BadRequest("这份检查结果不是这个订阅的更新".into()));
+        }
+        let result = self.replace_content(id, &staged.content, &staged.info, &staged.fetched, !accept).await;
+        if matches!(result, Err(CoreError::Conflict(_))) {
+            self.profiles.restage(token, staged);
+        }
+        result
+    }
+
+    /// Checks new content for profile `id`, replaces the stored file and,
+    /// when it is the one in use, swaps the configuration in. `confirm`:
+    /// refuse (409) content with problems the stored version does not have.
+    async fn replace_content(
+        self: &Arc<Self>,
+        id: &str,
+        content: &str,
+        info: &SubscriptionInfo,
+        fetched: &crate::providers::Fetched,
+        confirm: bool,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let _guard = self.reload_lock.lock().await;
-        let prepared = match self.prepare_with(Source::Text { id: Some(id), text: &content }, None, Some(&fetched)) {
+        let (mut report, prepared) = self.examine(Source::Text { id: Some(id), text: content }, None, Some(fetched), true)?;
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 if self.active_profile().as_deref() == Some(id) {
@@ -1203,14 +1490,22 @@ impl Core {
                 return Err(e);
             }
         };
+        // Only when asked: it builds the stored version once more.
+        if confirm {
+            report.mark_new(&self.stored_report(id));
+        }
+        if confirm && report.has_new_problems() {
+            let new = report.findings.iter().filter(|f| f.new && f.severity != crate::compat::Severity::Info).count();
+            return Err(CoreError::Conflict(format!("这次更新带来 {new} 处新的兼容性问题，确认后才能更新")));
+        }
         let meta = self
             .profiles
-            .replace_checked(id, &content, &info, prepared.node_count)
+            .replace_checked(id, content, info, prepared.node_count)
             .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
         if self.active_profile().as_deref() == Some(id) {
             self.commit(Some(id.to_string()), prepared, false);
         }
-        Ok(meta)
+        Ok((meta, report))
     }
 
     pub async fn activate_profile(self: &Arc<Self>, id: &str) -> CoreResult<()> {
@@ -1347,10 +1642,33 @@ impl Core {
     /// service, read from the system. Runs a few dozen short commands: for
     /// on-demand use, not for the regular status poll.
     pub async fn sysproxy_status(&self) -> SysProxyStatus {
-        match self.sys(SysCall::Status { port: self.mixed_port() }).await {
+        let status = match self.sys(SysCall::Status { port: self.mixed_port() }).await {
             SysAnswer::Status(status) => status,
             _ => unreachable!("status answers with a status"),
+        };
+        // Kept for `features`, as what the system showed while Ferry held it.
+        if self.sysproxy_on.load(Ordering::Relaxed) {
+            *self.sysproxy_seen.lock() = Some((Instant::now(), status.clone()));
         }
+        status
+    }
+
+    /// Reads the system proxy back while Ferry holds it, for `features`:
+    /// the periodic check calls this after each reconcile.
+    async fn observe_sysproxy(&self) {
+        if !self.sysproxy_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let _turn = self.sysproxy_turn.lock().await;
+        if self.sysproxy_on.load(Ordering::Relaxed) {
+            self.sysproxy_status().await;
+        }
+    }
+
+    /// Ferry is about to change the system proxy: what was read back before
+    /// says nothing about what comes after.
+    fn forget_sysproxy_reading(&self) {
+        *self.sysproxy_seen.lock() = None;
     }
 
     fn log_takeover(&self, report: &TakeoverReport) {
@@ -1401,8 +1719,10 @@ impl Core {
     /// changed.
     pub async fn set_sysproxy(&self, enable: bool, force: bool) -> CoreResult<()> {
         let _turn = self.sysproxy_turn.lock().await;
+        self.forget_sysproxy_reading();
         if !enable {
             self.held_sysproxy.store(false, Ordering::Relaxed);
+            *self.sysproxy_error.lock() = None;
             let result = self.sys_restore().await;
             // Off either way: what could not be put back stays in the record,
             // and the next restore (at exit, or recover at the next start)
@@ -1430,7 +1750,9 @@ impl Core {
             return Err(CoreError::BadRequest(message));
         }
         if let Some(e) = self.listener_error() {
-            return Err(CoreError::Internal(format!("本地端口没有起来，不能把系统代理指过去：{e}")));
+            let message = format!("本地端口没有起来，不能把系统代理指过去：{e}");
+            *self.sysproxy_error.lock() = Some(message.clone());
+            return Err(CoreError::Internal(message));
         }
         match self.sys_take_over(self.mixed_port(), force).await {
             Ok(report) => self.log_takeover(&report),
@@ -1438,14 +1760,17 @@ impl Core {
                 self.sysproxy_on.store(false, Ordering::Relaxed);
                 if let Some(held) = e.downcast_ref::<HeldByOther>() {
                     warn!("{held}");
+                    *self.sysproxy_error.lock() = Some(held.to_string());
                     return Err(CoreError::Conflict(held.to_string()));
                 }
                 // Anything else was rolled back as a whole: Ferry holds nothing.
                 let message = format!("系统代理没能开启，已经改动的设置都已撤回：{e:#}");
                 error!("{message}");
+                *self.sysproxy_error.lock() = Some(message.clone());
                 return Err(CoreError::Internal(message));
             }
         }
+        *self.sysproxy_error.lock() = None;
         self.sysproxy_on.store(true, Ordering::Relaxed);
         self.update_settings(|s| s.sys_proxy = true);
         info!("系统代理已开启{}", if force { "（强制接管）" } else { "" });
@@ -1460,6 +1785,7 @@ impl Core {
         if !self.sysproxy_on.load(Ordering::Relaxed) {
             return Ok(());
         }
+        self.forget_sysproxy_reading();
         match self.sys_take_over(port, false).await {
             Ok(report) => {
                 self.log_takeover(&report);
@@ -1469,6 +1795,7 @@ impl Core {
                 self.sysproxy_on.store(false, Ordering::Relaxed);
                 let message = format!("端口已改成 {port}，但系统代理没能跟着改过去，现在没有指向 Ferry：{e:#}");
                 error!("{message}");
+                *self.sysproxy_error.lock() = Some(message.clone());
                 Err(CoreError::Internal(message))
             }
         }
@@ -1517,11 +1844,13 @@ impl Core {
             return;
         }
         warn!("系统代理的接管记录已被外部清除（比如在内核没响应时执行了 ferry sysproxy clear），重新接管");
+        self.forget_sysproxy_reading();
         match self.sys_take_over(port, false).await {
             Ok(report) => self.log_takeover(&report),
             Err(e) => {
                 self.sysproxy_on.store(false, Ordering::Relaxed);
                 warn!("重新接管系统代理没有成功，系统代理现在没有指向 Ferry：{e:#}");
+                *self.sysproxy_error.lock() = Some(format!("接管记录被外部清除后，重新接管没有成功：{e:#}"));
             }
         }
     }
@@ -1550,6 +1879,148 @@ impl Core {
         }
         status.strict.checked_ago = self.strict_checked.lock().map(|at| at.elapsed().as_secs());
         status
+    }
+
+    /// What each major feature is really doing, from what was observed and
+    /// never from the switches alone; see [`crate::features`] for what each
+    /// state means per feature. Runs no system command: it reads what the
+    /// periodic checks last read back.
+    pub fn features(&self) -> crate::features::Features {
+        use crate::features as f;
+        let settings = self.settings();
+        let rt = self.dispatcher.runtime.load();
+        let (held_sysproxy, held_tun) = self.held();
+        let now = Instant::now();
+        let age = |at: Instant| now.saturating_duration_since(at).as_secs();
+
+        let load_error = self.load_error().map(|e| e.message);
+        let failing_groups = rt
+            .registry
+            .group_order
+            .iter()
+            .filter_map(|name| rt.registry.group_status(name).map(|g| (name, g)))
+            .filter(|(_, g)| g.state != "ok")
+            .map(|(name, g)| (name.clone(), !g.by_policy))
+            .collect();
+        let config = f::config(&f::ConfigInputs {
+            selected: settings.active_profile.is_some(),
+            running: match &rt.state {
+                RuntimeState::Profile => f::Running::Profile,
+                RuntimeState::NoProfile => f::Running::NoProfile,
+                RuntimeState::Blocked(why) => f::Running::Blocked(why),
+            },
+            load_error: load_error.as_deref(),
+            failing_groups,
+        });
+
+        let listener_error = self.listener_error();
+        let sysproxy_error = self.sysproxy_error.lock().clone();
+        let seen = self.sysproxy_seen.lock().clone();
+        let sys_proxy = f::sys_proxy(&f::SysProxyInputs {
+            wanted: settings.sys_proxy,
+            holding: self.sysproxy_on(),
+            held_back: held_sysproxy,
+            error: sysproxy_error.as_deref(),
+            listener_error: listener_error.as_deref(),
+            seen: seen.as_ref().map(|(at, status)| f::Seen { age: age(*at), status }),
+            port: settings.mixed_port,
+        });
+
+        let tun_status = self.tun_status();
+        #[cfg(feature = "full")]
+        let running = match self.tun.try_lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|h| h.is_running()),
+            Err(_) => tun_status.running,
+        };
+        #[cfg(not(feature = "full"))]
+        let running = false;
+        let check = self.tun_check.lock().clone();
+        let strict_start_failed = self.strict_start_failed.load(Ordering::Relaxed);
+        let tun = f::tun(&f::TunInputs {
+            wanted: settings.tun,
+            privileged: self.privileged,
+            held_back: held_tun,
+            running,
+            device: tun_status.device.as_deref(),
+            error: tun_status.error.as_deref(),
+            retrying: cfg!(feature = "full") && self.privileged && self.blocked().is_none() && !strict_start_failed,
+            seen: check.as_ref().map(|(at, result)| f::TunSeen { age: age(*at), check: result.as_ref().map_err(|e| e.as_str()) }),
+        });
+        let strict = f::strict(&f::StrictInputs {
+            wanted: settings.tun_strict,
+            tun: &tun,
+            view: &tun_status.strict,
+            start_failed: strict_start_failed,
+        });
+
+        let statuses = self.listeners.statuses();
+        let problems: Vec<Option<String>> = statuses
+            .iter()
+            .map(|status| {
+                status.proxy.as_deref().and_then(|proxy| {
+                    rt.registry
+                        .target_problem(proxy)
+                        .or_else(|| rt.registry.group_status(proxy).filter(|g| g.state != "ok").and_then(|g| g.reason))
+                })
+            })
+            .collect();
+        let listeners = f::listeners(&f::ListenerInputs {
+            mixed_error: listener_error.as_deref(),
+            port: settings.mixed_port,
+            listeners: statuses
+                .iter()
+                .zip(problems)
+                .map(|(l, proxy_problem)| f::ListenerFact {
+                    name: &l.name,
+                    enabled: l.enabled,
+                    state: l.state,
+                    error: l.error.as_deref(),
+                    proxy_problem,
+                })
+                .collect(),
+        });
+
+        #[cfg(feature = "full")]
+        let dns = {
+            let state = self.dns_state.lock();
+            let stats = self.dns.stats();
+            Some(f::dns(&f::DnsInputs {
+                findings: state.findings.iter().map(crate::dns::describe).collect(),
+                error: state.error.as_deref(),
+                answered: stats.main.insertions + stats.main.hits,
+            }))
+        };
+        #[cfg(not(feature = "full"))]
+        let dns = None;
+
+        let provider_status: Vec<_> = rt.registry.providers.iter().map(|p| p.status.lock().clone()).collect();
+        let providers = f::providers(
+            &rt.registry
+                .providers
+                .iter()
+                .zip(&provider_status)
+                .map(|(p, st)| f::ProviderFact {
+                    name: &p.name,
+                    kind: &p.kind,
+                    usable: p.usable,
+                    nodes: p.nodes.len(),
+                    will_retry: st.updating || (p.kind == "http" && p.interval > 0),
+                    last_error: st.last_error.as_deref(),
+                    load_error: p.load_error.as_deref(),
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        f::Features {
+            config,
+            sys_proxy,
+            tun,
+            strict,
+            listeners,
+            dns,
+            providers,
+            service: f::service(crate::service::installed(), self.privileged),
+        }
     }
 
     /// Strict mode's programs and targets, as saved.
@@ -1713,6 +2184,7 @@ impl Core {
                             },
                         };
                         *slot = Some(handle);
+                        *self.tun_check.lock() = None;
                         // The strict mode loop confirms with pf right away.
                         self.strict_wake.notify_one();
                     }
@@ -1745,11 +2217,45 @@ impl Core {
             *self.strict_checked.lock() = None;
             let leftover = self.tun_status.lock().strict.leftover;
             *self.tun_status.lock() = TunStatus { strict: StrictView { leftover, ..Default::default() }, ..Default::default() };
+            *self.tun_check.lock() = None;
         }
         drop(slot);
         // Connections opened under the other capture mode would hang.
         self.stats.close_all();
+        if enable {
+            // Read the routes back at once rather than at the next check.
+            let core = self.clone();
+            tokio::spawn(async move { core.verify_tun().await });
+        }
         Ok(())
+    }
+
+    /// Reads back from the system whether the running tunnel's routes and
+    /// DNS are in place (see `ferry_tun::TunHandle::verify`), for
+    /// `features`. Does nothing without a running tunnel.
+    #[cfg(feature = "full")]
+    async fn verify_tun(&self) {
+        let slot = self.tun.clone().lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || slot.as_ref().filter(|h| h.is_running()).map(|h| h.verify()))
+            .await
+            .ok()
+            .flatten();
+        let Some(result) = result else { return };
+        let facts = result
+            .map(|c| crate::features::TunFacts {
+                installed: c.installed,
+                routes_present: c.routes_present,
+                routes_missing: c.routes_missing,
+                dns_service: c.dns_service,
+                dns_ours: c.dns_ours,
+            })
+            .map_err(|e| e.to_string());
+        if let Ok(facts) = &facts {
+            if !facts.routes_missing.is_empty() {
+                warn!("TUN 的路由 {} 不在虚拟网卡上了（被别的程序改动？）", facts.routes_missing.join("、"));
+            }
+        }
+        *self.tun_check.lock() = Some((Instant::now(), facts));
     }
 
     /// Records a TUN start that failed: TUN is not running, and says why.
@@ -1960,6 +2466,8 @@ async fn keep_tun_up(core: Arc<Core>) {
     let mut last_error = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
+        // What the running tunnel really has in place, for `features`.
+        core.verify_tun().await;
         // Not while the core has nothing to route by: see `set_tun`. Not
         // after strict mode could not be set up either: every try would
         // bring the tunnel up and tear it down again; the user decides
@@ -2037,6 +2545,7 @@ async fn keep_sysproxy(core: Arc<Core>) {
     loop {
         tokio::time::sleep(core.reconcile_every()).await;
         core.check_sysproxy(&mut last_error).await;
+        core.observe_sysproxy().await;
     }
 }
 
@@ -3098,6 +3607,121 @@ mod sysproxy_wiring_tests {
         let status = core.sysproxy_status().await;
         assert!(status.effective);
         assert_eq!(take(&core), [SysCall::Status { port: core.mixed_port() }]);
+        core.shutdown().await;
+    }
+
+    fn all_ours(effective: bool) -> SysProxyStatus {
+        use crate::sysproxy::{ServiceState, ServiceStatus};
+        let service = |name: &str, state| ServiceStatus { service: name.into(), state, detail: String::new(), recorded: true };
+        SysProxyStatus {
+            record: true,
+            holding: true,
+            effective,
+            services: vec![service("Wi-Fi", ServiceState::Ours), service("USB LAN", ServiceState::Ours)],
+            ..Default::default()
+        }
+    }
+
+    /// 14.4/14.5: the system proxy's reported state follows what was read
+    /// back from the system, and the switch alone never makes it effective.
+    #[tokio::test]
+    async fn the_feature_state_of_the_system_proxy_is_what_was_read_back() {
+        use crate::features::Phase;
+        let dir = TempDir::new("sys-features");
+        let core = start(&dir, json!({})).await;
+        take(&core);
+        let state = |core: &Core| core.features().sys_proxy;
+        assert_eq!((state(&core).configured, state(&core).state), (false, Phase::Off));
+        assert!(calls(&core).is_empty(), "the status report runs no system command");
+
+        // Taken over, nothing read back since: running, not effective.
+        core.set_sysproxy(true, false).await.unwrap();
+        take(&core);
+        let running = state(&core);
+        assert_eq!((running.configured, running.state, running.checked_ago), (true, Phase::Running, None));
+        assert!(calls(&core).is_empty());
+
+        // The read-back shows every service on Ferry: effective.
+        script_sysproxy(&dir, |s| s.status = Some(all_ours(true)));
+        core.sysproxy_status().await;
+        let effective = state(&core);
+        assert_eq!((effective.state, effective.checked_ago), (Phase::Effective, Some(0)));
+        // One service changed by another program: partly failing.
+        let mut changed = all_ours(true);
+        changed.services[1].state = crate::sysproxy::ServiceState::Other;
+        script_sysproxy(&dir, |s| s.status = Some(changed));
+        core.sysproxy_status().await;
+        assert_eq!(state(&core).state, Phase::Degraded);
+        assert!(state(&core).reason.unwrap().contains("「USB LAN」被其他程序占用"));
+
+        // Turning it off forgets the reading; a refused takeover is a failure
+        // the user asked for, with the reason, until turned off.
+        core.set_sysproxy(false, false).await.unwrap();
+        assert_eq!(state(&core).state, Phase::Off);
+        script_sysproxy(&dir, |s| s.take_over.push_back(Err(held_by_other())));
+        assert!(matches!(core.set_sysproxy(true, false).await, Err(CoreError::Conflict(_))));
+        let refused = state(&core);
+        assert_eq!((refused.configured, refused.state), (true, Phase::Failed));
+        assert!(refused.reason.unwrap().contains("10.0.0.2:3128"));
+        // A read-back while not holding is not kept as evidence.
+        core.sysproxy_status().await;
+        assert_eq!(state(&core).state, Phase::Failed);
+        core.set_sysproxy(false, false).await.unwrap();
+        assert_eq!((state(&core).configured, state(&core).state), (false, Phase::Off));
+        core.shutdown().await;
+    }
+
+    /// While Ferry holds the system proxy, the periodic check reads it back
+    /// as well, so the state becomes effective without the GUI asking.
+    #[tokio::test]
+    async fn the_periodic_check_reads_the_system_proxy_back() {
+        use crate::features::Phase;
+        let dir = TempDir::new("sys-observe");
+        script_sysproxy(&dir, |s| {
+            s.reconcile_every = Some(Duration::from_millis(40));
+            s.status = Some(all_ours(true));
+        });
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        until(|| calls(&core).iter().any(|c| matches!(c, SysCall::Status { .. }))).await;
+        until(|| core.features().sys_proxy.state == Phase::Effective).await;
+        // The system's own proxy is somebody else's now: no longer effective.
+        script_sysproxy(&dir, |s| s.status = Some(all_ours(false)));
+        until(|| core.features().sys_proxy.state == Phase::Degraded).await;
+        core.shutdown().await;
+    }
+
+    /// The other features, as far as they can be brought about here: TUN and
+    /// strict mode cannot start without root, which must show as such.
+    #[tokio::test]
+    async fn the_other_features_report_what_they_observe() {
+        use crate::features::Phase;
+        let dir = TempDir::new("features");
+        let core = start(&dir, json!({ "tun": true, "tunStrict": true })).await;
+        let f = core.features();
+        // No profile: pass-through, which is not "a configuration in effect".
+        assert_eq!((f.config.configured, f.config.state), (false, Phase::Off));
+        assert_eq!(f.listeners.state, Phase::Effective, "{:?}", f.listeners);
+        assert_eq!(f.providers.state, Phase::Off);
+        assert_eq!(f.service.state, if core.privileged { Phase::Effective } else { Phase::Off });
+        if !core.privileged {
+            // Asked for, refused for lack of rights: failed, never "on".
+            assert_eq!((f.tun.configured, f.tun.state), (true, Phase::Failed));
+            assert!(f.tun.reason.as_deref().unwrap().contains("管理员权限"));
+            assert_eq!((f.strict.configured, f.strict.state), (true, Phase::Failed));
+        }
+
+        // A profile with a group that cannot carry anything: partly failing.
+        let yaml = "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                    proxy-groups:\n  - {name: DEAD, type: select, proxies: [odd]}\n\
+                    rules:\n  - MATCH,DIRECT\n";
+        core.import_profile(None, None, Some(yaml.into())).await.unwrap();
+        let config = core.features().config;
+        assert_eq!((config.configured, config.state), (true, Phase::Degraded));
+        assert!(config.reason.unwrap().contains("「DEAD」"));
+        let plain = core.import_profile(None, None, Some("rules:\n  - MATCH,DIRECT\n".into())).await.unwrap();
+        core.activate_profile(&plain.id).await.unwrap();
+        let config = core.features().config;
+        assert_eq!(config.state, Phase::Effective, "{config:?}");
         core.shutdown().await;
     }
 }

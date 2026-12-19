@@ -16,6 +16,7 @@ use ferry_common::{BoxDatagram, BoxStream, Dialer, Outbound, ProxyConfig, Target
 use regex::Regex;
 use serde_json::Value;
 
+use crate::compat::{Facts, NodeFailure};
 use crate::config::{yaml_to_json, GroupConfig, Profile, ProxyProviderConfig};
 use crate::dispatcher::{Runtime, RuntimeState};
 use crate::geoip::GeoIp;
@@ -89,6 +90,9 @@ pub struct Loaded {
     pub geosite: HashMap<String, Arc<crate::geosite::GeoSiteSet>>,
     /// Whether the GEOSITE data file is missing (or unusable).
     pub geosite_missing: bool,
+    /// What in the profile does not take effect as written (`compat`),
+    /// without the DNS, port and listener findings, which the core adds.
+    pub report: crate::compat::Report,
 }
 
 #[cfg(feature = "full")]
@@ -109,6 +113,28 @@ fn build_node(cfg: &ProxyConfig, _dialer: &Dialer) -> io::Result<Arc<dyn Outboun
 #[cfg(not(feature = "full"))]
 fn builtins(dialer: &Dialer) -> (Arc<dyn Outbound>, Arc<dyn Outbound>) {
     (Arc::new(crate::builtin::Direct(dialer.clone())), Arc::new(crate::builtin::Reject))
+}
+
+#[cfg(feature = "full")]
+fn protocol_known(kind: &str) -> bool {
+    ferry_proxy::supports(kind)
+}
+
+#[cfg(not(feature = "full"))]
+fn protocol_known(_kind: &str) -> bool {
+    false
+}
+
+/// A node that could not be built, for the compatibility report.
+fn node_failure(cfg: &ProxyConfig, error: &io::Error, reason: &str, provider: Option<&str>) -> NodeFailure {
+    NodeFailure {
+        name: cfg.name.clone(),
+        kind: cfg.kind.clone(),
+        provider: provider.map(str::to_string),
+        unknown_protocol: !protocol_known(&cfg.kind),
+        unsupported: error.kind() == io::ErrorKind::Unsupported,
+        reason: reason.to_string(),
+    }
 }
 
 /// Whether a node configuration can be built, and if not, why (for the user).
@@ -280,6 +306,7 @@ fn load_provider(
     node_types: &mut HashMap<String, String>,
     warnings: &mut Vec<String>,
     cache_writes: &mut Vec<(PathBuf, Vec<u8>)>,
+    failures: &mut Vec<NodeFailure>,
 ) -> ProviderEntry {
     let (content, path, load_error) = provider_content(name, cfg, ctx, cache_writes);
     let status: Arc<parking_lot::Mutex<providers::ProviderStatus>> =
@@ -313,6 +340,7 @@ fn load_provider(
                 }
                 Err(e) => {
                     let reason = unusable_reason(&node, &e);
+                    failures.push(node_failure(&node, &e, &reason, Some(name)));
                     first_unusable.get_or_insert(reason.clone());
                     registry.add_unavailable(&node.name, &reason);
                 }
@@ -322,6 +350,14 @@ fn load_provider(
         }
         for (base, reason) in broken {
             let unique = take(&base, registry);
+            failures.push(NodeFailure {
+                name: unique.clone(),
+                kind: String::new(),
+                provider: Some(name.to_string()),
+                unknown_protocol: false,
+                unsupported: false,
+                reason: reason.clone(),
+            });
             first_unusable.get_or_insert(reason.clone());
             registry.add_unavailable(&unique, &reason);
             nodes.push(unique);
@@ -391,6 +427,7 @@ fn dialer_for<'c>(cfg: &ProxyConfig, ctx: &'c LoadContext<'_>) -> &'c Dialer {
 
 fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loaded {
     let mut warnings = profile.warnings.clone();
+    let mut facts = Facts::default();
     let mut registry = Registry::default();
     let mut cache_writes = Vec::new();
 
@@ -414,15 +451,18 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
                     node_types.insert(cfg.name.clone(), cfg.kind.clone());
                 } else {
                     skipped_nodes.push(format!("节点 {} 重名，只保留第一个", cfg.name));
+                    facts.duplicate_nodes.push(cfg.name.clone());
                 }
             }
             Err(e) => {
                 let reason = unusable_reason(cfg, &e);
                 if registry.add_unavailable(&cfg.name, &reason) {
                     skipped_nodes.push(format!("节点 {} 不可用：{reason}", cfg.name));
+                    facts.node_failures.push(node_failure(cfg, &e, &reason, None));
                     first_unusable.get_or_insert(reason);
                 } else {
                     skipped_nodes.push(format!("节点 {} 重名，只保留第一个", cfg.name));
+                    facts.duplicate_nodes.push(cfg.name.clone());
                 }
             }
         }
@@ -436,6 +476,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             let reason = format!("代理组类型 {} 暂不支持", cfg.kind);
             if registry.add_unavailable(&cfg.name, &reason) {
                 warnings.push(format!("代理组 {} 不可用：{reason}；指向它的规则会拒绝连接", cfg.name));
+                facts.unsupported_groups.push((cfg.name.clone(), cfg.kind.clone()));
             }
         }
     }
@@ -445,6 +486,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         let Some(kind) = GroupKind::parse(&cfg.kind) else { continue };
         if registry.declares(&cfg.name) || cfg.name == GLOBAL || planned.iter().any(|(other, _)| other.name == cfg.name) {
             warnings.push(format!("代理组 {} 与已有名字重复，已跳过", cfg.name));
+            facts.duplicate_groups.push(cfg.name.clone());
             continue;
         }
         planned.push((cfg, kind));
@@ -454,19 +496,46 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     // ---- proxy providers, after the groups have their names
     let reserved: HashSet<String> = group_names.iter().map(|n| n.to_string()).chain([GLOBAL.to_string()]).collect();
     for (name, cfg) in &profile.proxy_providers {
-        let entry =
-            load_provider(name, cfg, ctx, &mut registry, &reserved, &mut node_types, &mut warnings, &mut cache_writes);
+        let before = warnings.len();
+        let entry = load_provider(
+            name,
+            cfg,
+            ctx,
+            &mut registry,
+            &reserved,
+            &mut node_types,
+            &mut warnings,
+            &mut cache_writes,
+            &mut facts.node_failures,
+        );
+        // What the report does not work out from the entry itself.
+        let covered = [format!("节点集 {name} 没有节点"), format!("节点集 {name} 用的是之前的内容"), format!("节点集 {name} 是空的")];
+        for note in &warnings[before..] {
+            if !covered.iter().any(|c| note.starts_with(c.as_str())) && !note.contains("一个都用不了") {
+                facts.provider_notes.push((name.clone(), note.clone()));
+            }
+        }
         registry.providers.push(Arc::new(entry));
     }
+    facts.profile_nodes = profile_nodes.len();
     let provider_usable: usize = registry.providers.iter().map(|p| p.usable).sum();
 
-    let mut lists: Vec<Members> = planned
-        .iter()
-        .map(|(cfg, _)| group_members(cfg, &profile_nodes, &group_names, &registry, &node_types, &mut warnings))
-        .collect();
+    let mut lists: Vec<Members> = Vec::with_capacity(planned.len());
+    for (cfg, _) in &planned {
+        let before = warnings.len();
+        lists.push(group_members(cfg, &profile_nodes, &group_names, &registry, &node_types, &mut warnings));
+        // The filter notes; unusable members are reported member by member.
+        let summary = format!("代理组 {} 里有 ", cfg.name);
+        for note in &warnings[before..] {
+            if !note.starts_with(summary.as_str()) {
+                facts.group_notes.push((cfg.name.clone(), note.clone()));
+            }
+        }
+    }
     // Groups that refer to each other in a circle would never reach a node.
     for (at, member) in break_cycles(&group_names, &mut lists) {
         warnings.push(format!("代理组 {} 和 {member} 互相引用，已把 {member} 从 {} 的成员里去掉", group_names[at], group_names[at]));
+        facts.cycles.push((group_names[at].to_string(), member.clone()));
         lists[at].unavailable.push((member, "和这个代理组互相引用".to_string()));
     }
 
@@ -630,6 +699,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             other => problem = Some(format!("来源类型 {other} 不认识")),
         }
         if let Some(why) = problem {
+            facts.rule_sets.push((name.clone(), why.clone(), set.ready()));
             if set.ready() {
                 warnings.push(format!("规则集 {name} 用的是之前的内容：{why}"));
             } else {
@@ -652,6 +722,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     } else {
         let (data, problem) = crate::geosite::open(ctx.dir, &requests);
         if let Some(problem) = problem {
+            facts.geosite_problem = Some(problem.clone());
             warnings.push(problem);
         }
         data
@@ -701,7 +772,12 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         warnings.push(format!("有 {} 条规则指向用不了的策略：", their_refusing.len()));
         warnings.extend(summarize(their_refusing.iter().map(refusal).collect(), 8));
     }
-    if state == RuntimeState::Profile && !rules.rules().iter().any(|r| &*r.kind == "MATCH") {
+    facts.skipped = report.skipped.clone();
+    facts.refusing = report.refusing.clone();
+    facts.own_skipped = own_skipped.len();
+    facts.own_refusing = own_refusing.len();
+    facts.has_match = rules.rules().iter().any(|r| &*r.kind == "MATCH");
+    if state == RuntimeState::Profile && !facts.has_match {
         warnings.push("配置里没有兜底的 MATCH 规则：没有任何规则匹配的连接会被拒绝".to_string());
     }
     // For rules whose data is not loaded yet (see `rules`).
@@ -763,6 +839,18 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             blocking = Some(format!("{}；也没有任何规则能让连接出去，启用它只会让所有连接被拒绝", parts.join("，")));
         }
     }
+    facts.blocking = blocking.clone();
+    facts.geosite_pending = rules.wants_geosite();
+    facts.geoip_missing = rules.wants_geoip();
+    let report = match state {
+        RuntimeState::Profile => crate::compat::analyze(&crate::compat::Input {
+            profile,
+            registry: &registry,
+            facts: &facts,
+            extra_rules: ctx.extra_rules,
+        }),
+        _ => crate::compat::Report::default(),
+    };
 
     Loaded {
         wants_geoip: rules.wants_geoip(),
@@ -783,6 +871,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             crate::geosite::Data::Missing => HashMap::new(),
         },
         geosite_missing,
+        report,
     }
 }
 

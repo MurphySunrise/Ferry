@@ -35,7 +35,100 @@ pub struct Profile {
     pub geox_url: GeoxUrl,
     /// Human-readable notes about things that were skipped while parsing.
     pub warnings: Vec<String>,
+    /// Keys the profile writes that Ferry does not read (or reads from its
+    /// own settings instead), for the compatibility report. Keys of single
+    /// `proxies:` entries are not here: which ones a node reads depends on
+    /// its protocol (see `compat`).
+    pub unknown_keys: Vec<UnknownKey>,
+    /// The top-level keys as written, for checks on sections Ferry does not
+    /// keep (`tun:`, `hosts:`, the ports).
+    pub top_keys: Vec<String>,
 }
+
+/// Where an [`UnknownKey`] was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyScope {
+    /// The top level. `settings` is true for keys Ferry knows but takes
+    /// from its own settings instead (`mixed-port`, `mode`, `tun`, …).
+    Top { settings: bool },
+    Group(String),
+    RuleProvider(String),
+    ProxyProvider(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownKey {
+    pub scope: KeyScope,
+    pub key: String,
+}
+
+/// Top-level keys the loader reads. Keep in step with [`Profile::parse`],
+/// `dns::plan` (`dns`, `ipv6`) and `listeners::parse`.
+pub const TOP_KEYS: &[&str] = &[
+    "proxies",
+    "proxy-groups",
+    "rules",
+    "rule-providers",
+    "proxy-providers",
+    "sub-rules",
+    "dns",
+    "ipv6",
+    "geox-url",
+    "listeners",
+];
+
+/// Top-level keys that mean something to Clash but that Ferry takes from
+/// its own settings (or does not need): reported as such, not as unknown.
+pub const TOP_SETTINGS_KEYS: &[&str] = &[
+    "mixed-port",
+    "port",
+    "socks-port",
+    "allow-lan",
+    "bind-address",
+    "mode",
+    "log-level",
+    "tun",
+    "external-controller",
+    "external-ui",
+    "external-ui-name",
+    "external-ui-url",
+    "secret",
+    "profile",
+    "geodata-mode",
+    "geo-auto-update",
+    "geo-update-interval",
+    "unified-delay",
+    "tcp-concurrent",
+    "find-process-mode",
+    "keep-alive-interval",
+    "keep-alive-idle",
+    "disable-keep-alive",
+];
+
+/// The keys of a `proxy-groups:` entry that [`GroupConfig`] reads.
+pub const GROUP_KEYS: &[&str] = &[
+    "name",
+    "type",
+    "proxies",
+    "use",
+    "url",
+    "interval",
+    "tolerance",
+    "filter",
+    "exclude-filter",
+    "include-all",
+    "include-all-proxies",
+    "include-all-providers",
+    "exclude-type",
+    "on-failure",
+];
+
+/// The keys of a `rule-providers:` entry that [`RuleProviderConfig`] reads.
+pub const RULE_PROVIDER_KEYS: &[&str] = &["type", "behavior", "format", "url", "path", "interval", "payload"];
+
+/// The keys of a `proxy-providers:` entry that [`ProxyProviderConfig`] reads.
+pub const PROXY_PROVIDER_KEYS: &[&str] =
+    &["type", "url", "path", "interval", "filter", "exclude-filter", "exclude-type", "health-check", "override", "payload"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
@@ -68,6 +161,10 @@ pub struct DnsSection {
 pub struct TunSection {
     pub enable: Option<bool>,
     pub mtu: Option<u16>,
+    /// Not used (Ferry's TUN mode answers DNS itself); read for the
+    /// compatibility report.
+    #[serde(deserialize_with = "string_list")]
+    pub dns_hijack: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -312,8 +409,46 @@ impl Profile {
         }
 
         profile.warnings = warnings;
+        profile.top_keys = map.keys().cloned().collect();
+        profile.unknown_keys = unknown_keys(&map);
         Ok(profile)
     }
+}
+
+/// The keys of the profile that are not in the lists above.
+fn unknown_keys(map: &serde_json::Map<String, Value>) -> Vec<UnknownKey> {
+    let mut out = Vec::new();
+    for key in map.keys() {
+        if TOP_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        // Includes keys that only hold a YAML anchor (`pg: &pg {...}`): they
+        // are reported too, as information, since nothing tells them apart.
+        let settings = TOP_SETTINGS_KEYS.contains(&key.as_str());
+        out.push(UnknownKey { scope: KeyScope::Top { settings }, key: key.clone() });
+    }
+    let entry_keys = |item: &Value, known: &[&str], scope: KeyScope, out: &mut Vec<UnknownKey>| {
+        if let Value::Object(fields) = item {
+            for key in fields.keys().filter(|k| !known.contains(&k.as_str())) {
+                out.push(UnknownKey { scope: scope.clone(), key: key.clone() });
+            }
+        }
+    };
+    for item in list(map, "proxy-groups") {
+        let name = item.get("name").and_then(scalar_to_string).unwrap_or_default();
+        entry_keys(item, GROUP_KEYS, KeyScope::Group(name), &mut out);
+    }
+    for (section, known, scope) in [
+        ("rule-providers", RULE_PROVIDER_KEYS, KeyScope::RuleProvider as fn(String) -> KeyScope),
+        ("proxy-providers", PROXY_PROVIDER_KEYS, KeyScope::ProxyProvider as fn(String) -> KeyScope),
+    ] {
+        if let Some(Value::Object(entries)) = map.get(section) {
+            for (name, item) in entries {
+                entry_keys(item, known, scope(name.clone()), &mut out);
+            }
+        }
+    }
+    out
 }
 
 fn section<T: DeserializeOwned + Default>(

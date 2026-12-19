@@ -64,6 +64,7 @@ pub fn router(core: App) -> Router {
         .route("/rules", get(get_rules))
         .route("/connections", get(get_connections).delete(close_all_connections))
         .route("/connections/{id}", delete(close_connection))
+        .route("/ferry/connections/closed", get(get_closed_connections).delete(clear_closed_connections))
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs))
@@ -79,6 +80,7 @@ pub fn router(core: App) -> Router {
         .route("/ferry/listeners", get(get_listeners))
         .route("/ferry/listeners/{name}", put(set_listener))
         .route("/ferry/profiles", get(list_profiles).post(import_profile))
+        .route("/ferry/profiles/check", axum::routing::post(check_profile))
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
         .route("/ferry/profiles/{id}/update", axum::routing::post(update_profile))
@@ -421,76 +423,121 @@ async fn set_custom_rules(State(core): State<App>, Json(body): Json<CustomRules>
 /// The family of the address the application connected to: the
 /// destination's when it is an address, otherwise (a fake address turned
 /// back into its name) the family TUN received the connection in.
-fn ip_version(c: &crate::stats::Conn) -> &'static str {
+fn ip_version(session: &ferry_common::Session) -> &'static str {
     let family = |ip: std::net::IpAddr| if ip.to_canonical().is_ipv4() { "IPv4" } else { "IPv6" };
-    if let Some(addr) = c.session.target.socket_addr() {
+    if let Some(addr) = session.target.socket_addr() {
         return family(addr.ip());
     }
-    if c.session.inbound == ferry_common::InboundKind::Tun {
-        return family(c.session.source.ip());
+    if session.inbound == ferry_common::InboundKind::Tun {
+        return family(session.source.ip());
     }
-    c.session.resolved_ip.map(family).unwrap_or("")
+    session.resolved_ip.map(family).unwrap_or("")
+}
+
+/// One entry of the connection list in Clash's shape, with Ferry's
+/// additions (all of them under `metadata`, except `association` and the
+/// fields of ended entries).
+fn conn_json(c: &crate::stats::ConnView<'_>) -> Value {
+    let s = c.session;
+    let destination_ip =
+        s.target.socket_addr().map(|a| a.ip()).or(s.resolved_ip).map(|ip| ip.to_string()).unwrap_or_default();
+    // What the application asked for: the packet's destination under TUN
+    // (a fake address stays one here), the request's target otherwise.
+    let original = match s.addressed {
+        Some(addr) => addr.to_string(),
+        None => s.target.to_string(),
+    };
+    let mut entry = json!({
+        "id": c.id.to_string(),
+        "metadata": {
+            "network": s.network.as_str(),
+            "type": s.inbound.as_str(),
+            // Ferry extension: the address family the application
+            // used, `IPv4` or `IPv6` (empty when not known: a name
+            // asked for through the mixed port).
+            "ipVersion": ip_version(s),
+            "sourceIP": s.source.ip().to_string(),
+            "sourcePort": s.source.port().to_string(),
+            "destinationIP": destination_ip,
+            "destinationPort": s.target.port.to_string(),
+            "host": c.host,
+            "process": s.process.clone().unwrap_or_default(),
+            "processPath": s.process_path.clone().unwrap_or_default(),
+            "processOrigin": s.process_origin.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
+            "sniffHost": s.sniffed_host.clone().unwrap_or_default(),
+            // As mihomo: where the way out was actually dialled (the proxy
+            // server's address, or the destination's for a direct
+            // connection); empty until connected or when not known.
+            "remoteDestination": c.dialled.map(|d| d.addr.to_string()).unwrap_or_default(),
+            // Ferry extensions. `processState`: `ok`, `unknown` (no
+            // socket matched), `ambiguous` (sockets of several
+            // programs matched; `processCandidates` lists them, and
+            // program rules match none), `denied` (another user's
+            // process, without root) or `skipped` (not looked up).
+            "processState": s.process_state.as_str(),
+            "processCandidates": match &s.process_state {
+                ferry_common::ProcessState::Ambiguous(all) => all.clone(),
+                _ => Vec::new(),
+            },
+            "processPid": s.process_pid,
+            "processOriginPath": s.process_origin.as_ref().map(|(_, path)| path.clone()).unwrap_or_default(),
+            "inboundName": s.inbound_name.clone().unwrap_or_default(),
+            "specialProxy": s.special_proxy.clone().unwrap_or_default(),
+            // `mixed` (the mixed port: by the system proxy or set by hand,
+            // which cannot be told apart), `listener`, `tun` (by the
+            // routes), `tun-strict` (by strict mode's firewall rule) or
+            // `tun-unknown`.
+            "takeover": s.takeover().as_str(),
+            "inboundAddress": s.inbound_addr.map(|a| a.to_string()).unwrap_or_default(),
+            "controlSource": s.control_source.map(|a| a.to_string()).unwrap_or_default(),
+            "originalDestination": original,
+            // `connecting` until the way out is open, then `open`.
+            "phase": if c.connected { "open" } else { "connecting" },
+            // The session was an existing one (a pooled AnyTLS session).
+            "remoteReused": c.dialled.is_some_and(|d| d.reused),
+            // Set when the exit is DIRECT only by a group's failure
+            // policy: what failed.
+            "fallback": c.fallback.unwrap_or_default(),
+        },
+        "upload": c.upload,
+        "download": c.download,
+        "start": rfc3339(c.start),
+        "chains": c.chains,
+        "rule": c.rule,
+        "rulePayload": c.rule_payload,
+        // Ferry extension: the UDP association this destination
+        // belongs to; one association is listed once per destination.
+        "association": c.association.map(|id| id.to_string()),
+    });
+    if let Some((end, outcome, reason)) = c.ended {
+        entry["end"] = json!(rfc3339(end));
+        entry["outcome"] = json!(outcome.as_str());
+        entry["reason"] = json!(reason);
+    }
+    entry
 }
 
 fn connections_json(core: &Core) -> Value {
     let (up, down) = core.stats.totals();
-    let connections: Vec<Value> = core
-        .stats
-        .snapshot()
-        .iter()
-        .map(|c| {
-            let destination_ip = c
-                .session
-                .target
-                .socket_addr()
-                .map(|a| a.ip())
-                .or(c.session.resolved_ip)
-                .map(|ip| ip.to_string())
-                .unwrap_or_default();
-            json!({
-                "id": c.id.to_string(),
-                "metadata": {
-                    "network": c.session.network.as_str(),
-                    "type": c.session.inbound.as_str(),
-                    // Ferry extension: the address family the application
-                    // used, `IPv4` or `IPv6` (empty when not known: a name
-                    // asked for through the mixed port).
-                    "ipVersion": ip_version(c),
-                    "sourceIP": c.session.source.ip().to_string(),
-                    "sourcePort": c.session.source.port().to_string(),
-                    "destinationIP": destination_ip,
-                    "destinationPort": c.session.target.port.to_string(),
-                    "host": c.host,
-                    "process": c.session.process.clone().unwrap_or_default(),
-                    "processPath": c.session.process_path.clone().unwrap_or_default(),
-                    "processOrigin": c.session.process_origin.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
-                    "sniffHost": c.session.sniffed_host.clone().unwrap_or_default(),
-                    // Ferry extensions. `processState`: `ok`, `unknown` (no
-                    // socket matched), `ambiguous` (sockets of several
-                    // programs matched; `processCandidates` lists them, and
-                    // program rules match none), `denied` (another user's
-                    // process, without root) or `skipped` (not looked up).
-                    "processState": c.session.process_state.as_str(),
-                    "processCandidates": match &c.session.process_state {
-                        ferry_common::ProcessState::Ambiguous(all) => all.clone(),
-                        _ => Vec::new(),
-                    },
-                    "inboundName": c.session.inbound_name.clone().unwrap_or_default(),
-                    "specialProxy": c.session.special_proxy.clone().unwrap_or_default(),
-                },
-                "upload": c.upload.load(std::sync::atomic::Ordering::Relaxed),
-                "download": c.download.load(std::sync::atomic::Ordering::Relaxed),
-                "start": rfc3339(c.start),
-                "chains": c.chains,
-                "rule": c.rule,
-                "rulePayload": c.rule_payload,
-                // Ferry extension: the UDP association this destination
-                // belongs to; one association is listed once per destination.
-                "association": c.association.map(|id| id.to_string()),
-            })
-        })
-        .collect();
+    let connections: Vec<Value> = core.stats.snapshot().iter().map(|c| conn_json(&c.view())).collect();
     json!({ "uploadTotal": up, "downloadTotal": down, "connections": connections })
+}
+
+/// Ferry extension: the connections that ended recently, the last to end
+/// first, each with `end`, `outcome` (`closed`, `closedByRequest`, `error`,
+/// `failed`, `refused`, `rejected`) and `reason`. Bounded: see `stats`.
+fn closed_connections_json(core: &Core) -> Value {
+    let connections: Vec<Value> = core.stats.recent().iter().map(|c| conn_json(&c.view())).collect();
+    json!({ "connections": connections })
+}
+
+async fn get_closed_connections(State(core): State<App>) -> Json<Value> {
+    Json(closed_connections_json(&core))
+}
+
+async fn clear_closed_connections(State(core): State<App>) -> StatusCode {
+    core.stats.clear_recent();
+    StatusCode::NO_CONTENT
 }
 
 type MaybeWs = Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>;
@@ -503,7 +550,7 @@ async fn get_connections(State(core): State<App>, ws: MaybeWs) -> Response {
 }
 
 async fn close_all_connections(State(core): State<App>) -> StatusCode {
-    core.stats.close_all();
+    core.stats.close_all_by_user();
     StatusCode::NO_CONTENT
 }
 
@@ -645,6 +692,10 @@ async fn status(State(core): State<App>) -> Json<Value> {
     });
     Json(json!({
         "config": config,
+        // Per feature: what was asked for (`configured`) and what was
+        // observed (`state`: off, running, effective, degraded, failed,
+        // recovering), never the second from the first. See `features`.
+        "features": core.features(),
         "version": env!("CARGO_PKG_VERSION"),
         "uptime": core.started.elapsed().as_secs(),
         "privileged": core.privileged,
@@ -751,16 +802,61 @@ struct ImportBody {
     name: Option<String>,
     url: Option<String>,
     content: Option<String>,
+    /// The token of a profile checked with `/ferry/profiles/check`: import
+    /// exactly that. A profile with warnings then needs `accept`.
+    stage: Option<String>,
+    #[serde(default)]
+    accept: bool,
+}
+
+/// The profile, with the compatibility report of what was stored.
+fn profile_with_report(core: &Core, meta: &crate::profiles::ProfileMeta, report: &crate::compat::Report) -> Json<Value> {
+    let mut value = profile_json(core, meta);
+    value["report"] = report.to_json();
+    Json(value)
 }
 
 async fn import_profile(State(core): State<App>, Json(body): Json<ImportBody>) -> ApiResult<Json<Value>> {
-    let meta = core.import_profile(body.name, body.url, body.content).await?;
-    Ok(Json(profile_json(&core, &meta)))
+    let (meta, report) = match &body.stage {
+        Some(token) => core.import_staged(token, body.name, body.accept).await?,
+        None => core.import_profile_checked(body.name, body.url, body.content).await?,
+    };
+    Ok(profile_with_report(&core, &meta, &report))
 }
 
-async fn update_profile(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let meta = core.update_profile(&id).await?;
-    Ok(Json(profile_json(&core, &meta)))
+/// Checks a profile without storing or applying it: `{content}`, `{url}`,
+/// `{id}` (the stored one) or `{id, update: true}` (its subscription as an
+/// update). Answers with the report and, unless it is refused, a `stage`
+/// token for importing or updating with exactly what was checked.
+async fn check_profile(
+    State(core): State<App>,
+    Json(body): Json<crate::core::CheckRequest>,
+) -> ApiResult<Json<Value>> {
+    let checked = core.check_profile(body).await?;
+    Ok(Json(json!({ "report": checked.report.to_json(), "stage": checked.stage })))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateBody {
+    stage: Option<String>,
+    #[serde(default)]
+    accept: bool,
+}
+
+/// Downloads and applies the subscription, or, with `{stage}`, applies what
+/// `/ferry/profiles/check` downloaded (`accept` for new problems). The body
+/// may be empty.
+async fn update_profile(State(core): State<App>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let body: UpdateBody = if body.iter().all(u8::is_ascii_whitespace) {
+        UpdateBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| bad_request(format!("请求内容无法解析：{e}")))?
+    };
+    let (meta, report) = match &body.stage {
+        Some(token) => core.update_staged(&id, token, body.accept).await?,
+        None => core.update_profile_checked(&id).await?,
+    };
+    Ok(profile_with_report(&core, &meta, &report))
 }
 
 async fn activate_profile(State(core): State<App>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -991,6 +1087,29 @@ mod tests {
         assert_eq!((tcp["metadata"]["processState"].as_str(), tcp["metadata"]["process"].as_str()), (Some("denied"), Some("nobodyd")));
         assert_eq!(tcp["metadata"]["processCandidates"], json!([]));
         assert!(tcp["association"].is_null());
+        // 12.x: takeover, the destination as asked, and the way out.
+        assert_eq!((udp["metadata"]["takeover"].as_str(), tcp["metadata"]["takeover"].as_str()), (Some("listener"), Some("mixed")));
+        assert_eq!(tcp["metadata"]["originalDestination"], json!("a.test:443"));
+        assert_eq!((tcp["metadata"]["phase"].as_str(), tcp["metadata"]["remoteDestination"].as_str()), (Some("connecting"), Some("")));
+        _plain.set_connected(Some(ferry_common::DialNote { addr: "[2001:db8::7]:8443".parse().unwrap(), reused: true }));
+        let body = connections_json(&core);
+        let tcp = body["connections"].as_array().unwrap().iter().find(|c| c["metadata"]["network"] == "tcp").unwrap().clone();
+        assert_eq!((tcp["metadata"]["phase"].as_str(), tcp["metadata"]["remoteDestination"].as_str()), (Some("open"), Some("[2001:db8::7]:8443")));
+        assert_eq!(tcp["metadata"]["remoteReused"], json!(true));
+        assert!(tcp.get("outcome").is_none(), "live entries have no outcome");
+        // Ended ones are listed apart, with how they ended; the shape of
+        // `/connections` is unchanged.
+        _plain.finish(crate::stats::Outcome::Error, "传输中断：reset");
+        drop(_plain);
+        let Json(closed) = get_closed_connections(State(core.clone())).await;
+        let ended = &closed["connections"][0];
+        assert_eq!((ended["outcome"].as_str(), ended["reason"].as_str()), (Some("error"), Some("传输中断：reset")));
+        assert_eq!(ended["metadata"]["remoteDestination"], json!("[2001:db8::7]:8443"));
+        assert!(ended["end"].is_string() && ended["start"].is_string());
+        assert_eq!(connections_json(&core)["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(clear_closed_connections(State(core.clone())).await, StatusCode::NO_CONTENT);
+        let Json(closed) = get_closed_connections(State(core.clone())).await;
+        assert_eq!(closed["connections"], json!([]));
 
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let yaml = format!("proxy-groups:\n  - {{name: OPEN, type: select, proxies: [DIRECT]}}\nlisteners:\n  - {{name: work, type: http, port: {port}, proxy: OPEN}}\nrules:\n  - MATCH,REJECT\n");

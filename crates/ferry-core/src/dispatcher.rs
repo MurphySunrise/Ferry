@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::process::{Identity, Query};
 use crate::proxies::{Node, Registry, GLOBAL};
 use crate::rules::{MatchInput, RuleEngine};
-use crate::stats::{ConnGuard, Stats};
+use crate::stats::{ConnGuard, Outcome, Stats};
 
 /// Relay buffers start small, so the many connections that sit idle or only
 /// exchange keep-alives cost little. They grow while a transfer keeps filling
@@ -61,6 +61,16 @@ const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
 const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(5);
 /// Most distinct refusal reasons remembered for that.
 const REFUSAL_REASONS_MAX: usize = 256;
+/// A UDP destination that is refused (or cannot be carried) packet after
+/// packet is entered in the list of ended connections once in this long.
+const UDP_FAILURE_NOTE_EVERY: Duration = Duration::from_secs(30);
+/// Most destinations one UDP association remembers that for.
+const UDP_FAILURE_NOTES_MAX: usize = 256;
+
+/// Reasons in the list of ended connections.
+const EXPIRED_FAKE_IP: &str = "目标是已过期的假地址（fake-ip），查不到它代表哪个域名；程序重新解析域名后即可连接";
+const REJECTED: &str = "规则把它交给了 REJECT";
+const LAN_TO_LOCAL: &str = "局域网设备不能经代理访问本机自己的服务";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -148,6 +158,13 @@ impl Default for Runtime {
 pub trait FakeIp: Send + Sync {
     fn is_fake_ip(&self, ip: IpAddr) -> bool;
     fn fake_to_domain(&self, ip: IpAddr) -> Option<String>;
+    /// Whether `ip` is the TUN device's own address, which the source of
+    /// every connection the routes bring into the tunnel is. A connection
+    /// from another address of this machine came in by strict mode's
+    /// firewall rule. `None`: cannot tell.
+    fn is_tunnel_address(&self, _ip: IpAddr) -> Option<bool> {
+        None
+    }
 }
 
 pub struct Names {
@@ -204,6 +221,19 @@ struct Refusal {
     reason: String,
     /// The rule that sent the connection there, if one did.
     rule: Option<String>,
+    /// The same as (rule type, payload, policy), for the connection list.
+    decided: Option<(String, String, String)>,
+}
+
+impl Refusal {
+    /// Enters the refused connection in the list of ended connections.
+    fn record(&self, stats: &Stats, session: Session, association: Option<Uuid>) {
+        let (chains, kind, payload) = match &self.decided {
+            Some((kind, payload, policy)) => (vec![policy.clone()], kind.clone(), payload.clone()),
+            None => (Vec::new(), String::new(), String::new()),
+        };
+        stats.record_unrouted(session, chains, kind, payload, association, Outcome::Refused, &self.reason);
+    }
 }
 
 enum Decision {
@@ -314,7 +344,7 @@ impl Dispatcher {
     /// Whatever else cannot be routed is refused.
     async fn route(&self, rt: &Runtime, session: &mut Session) -> Decision {
         if let RuntimeState::Blocked(why) = &rt.state {
-            return Decision::Refuse(Refusal { reason: format!("没有可用的配置：{why}"), rule: None });
+            return Decision::Refuse(Refusal { reason: format!("没有可用的配置：{why}"), rule: None, decided: None });
         }
         let to = |name: &str, kind: &str, payload: &str| match rt.registry.route(name) {
             Ok(resolved) => Decision::Go(Route {
@@ -327,6 +357,7 @@ impl Dispatcher {
             Err(failure) => Decision::Refuse(Refusal {
                 reason: failure.reason,
                 rule: Some(if payload.is_empty() { format!("{kind} → {name}") } else { format!("{kind}({payload}) → {name}") }),
+                decided: Some((kind.to_string(), payload.to_string(), name.to_string())),
             }),
         };
         // A listener with its own proxy sends everything there, in every
@@ -397,6 +428,7 @@ impl Dispatcher {
                 _ => Decision::Refuse(Refusal {
                     reason: "没有规则匹配，配置里也没有兜底的 MATCH 规则".to_string(),
                     rule: None,
+                    decided: None,
                 }),
             },
         }
@@ -475,6 +507,7 @@ impl Dispatcher {
         let decides_route = self.mode() == Mode::Rule && session.special_proxy.is_none() && rt.rules.uses_process();
         session.process = None;
         session.process_path = None;
+        session.process_pid = None;
         session.process_origin = None;
         // Under TUN the lookup also guards against the loop described above,
         // so it is never skipped there.
@@ -512,12 +545,14 @@ impl Dispatcher {
         session.process_state = match found {
             Identity::Found(info) => {
                 session.process_origin = info.origin.map(|o| (o.name, o.path));
+                session.process_pid = Some(info.pid);
                 session.process = Some(info.name);
                 session.process_path = (!info.path.is_empty()).then_some(info.path);
                 ProcessState::Ok
             }
             Identity::Denied(info) => {
                 // The kernel's short name is certain; only the path is missing.
+                session.process_pid = Some(info.pid);
                 session.process = (!info.name.is_empty()).then_some(info.name);
                 ProcessState::Denied
             }
@@ -571,6 +606,17 @@ impl Dispatcher {
         }
     }
 
+    /// Notes how a TUN connection got into the tunnel (see
+    /// [`Session::steered`]).
+    fn note_takeover(&self, session: &mut Session) {
+        if session.inbound != InboundKind::Tun {
+            return;
+        }
+        session.addressed = session.target.socket_addr();
+        let names = self.names.load();
+        session.steered = names.fake.as_ref().and_then(|f| f.is_tunnel_address(session.source.ip())).map(|own| !own);
+    }
+
     fn log_route(session: &Session, route: &Route) {
         let via = route.chains.iter().rev().cloned().collect::<Vec<_>>().join(" → ");
         let rule = if route.payload.is_empty() {
@@ -612,11 +658,13 @@ impl InboundHandler for Dispatcher {
         let seen = Instant::now();
         // Where the application's socket is connected, as it addressed it.
         let addressed = session.target.socket_addr();
+        self.note_takeover(&mut session);
         match self.restore_domain(&session.target) {
             Ok(Some(target)) => session.target = target,
             Ok(None) => {}
             Err(()) => {
                 debug!("[TCP] {} → {} 是已过期的 fake-ip，丢弃", session.source, session.target);
+                self.stats.record_unrouted(session, Vec::new(), String::new(), String::new(), None, Outcome::Refused, EXPIRED_FAKE_IP);
                 return;
             }
         }
@@ -638,30 +686,44 @@ impl InboundHandler for Dispatcher {
             Decision::Go(route) => route,
             Decision::Refuse(refusal) => {
                 self.report_refusal(&session, &session.target, &refusal);
+                refusal.record(&self.stats, session, None);
                 return;
             }
         };
         Self::log_route(&session, &route);
         if route.node.outbound.kind() == "Reject" {
+            self.stats.record_unrouted(session, route.chains, route.rule, route.payload, None, Outcome::Rejected, REJECTED);
             return;
         }
         if self.forbidden_for_remote_client(&session, &route).await {
             warn!("[TCP] 拒绝局域网设备 {} 访问本机服务 {}", session.source, session.target);
+            self.stats.record_unrouted(session, route.chains, route.rule, route.payload, None, Outcome::Refused, LAN_TO_LOCAL);
             return;
         }
 
         let outbound = route.node.outbound.clone();
         let target = session.target.clone();
         let conn = self.stats.track(session, route.chains, route.rule, route.payload);
+        if let Some(why) = &route.fallback {
+            conn.set_fallback(why);
+        }
         let remote = tokio::select! {
-            r = tokio::time::timeout(CONNECT_TIMEOUT, outbound.connect_tcp(&target)) => match r {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
+            r = tokio::time::timeout(CONNECT_TIMEOUT, ferry_common::net::noting_dial(outbound.connect_tcp(&target))) => match r {
+                Ok((Ok(s), dialled)) => {
+                    conn.set_connected(dialled);
+                    s
+                }
+                Ok((Err(e), _)) => {
                     warn!("[TCP] 经 {} 连接 {} 失败：{}", outbound.name(), target, e);
+                    conn.finish(Outcome::Failed, &format!("经 {} 连接失败：{e}", outbound.name()));
                     return;
                 }
                 Err(_) => {
                     warn!("[TCP] 经 {} 连接 {} 超时", outbound.name(), target);
+                    conn.finish(
+                        Outcome::Failed,
+                        &format!("经 {} 连接超时：{} 秒内没有建立", outbound.name(), CONNECT_TIMEOUT.as_secs()),
+                    );
                     return;
                 }
             },
@@ -672,6 +734,7 @@ impl InboundHandler for Dispatcher {
             r = relay(stream, remote, &conn) => {
                 if let Err(e) = r {
                     debug!("[TCP] {} 结束：{}", target, e);
+                    conn.finish(Outcome::Error, &format!("传输中断：{e}"));
                 }
             }
             _ = conn.closed() => {}
@@ -683,6 +746,7 @@ impl InboundHandler for Dispatcher {
         let assoc: Arc<dyn UdpAssociation> = Arc::from(assoc);
         session.network = Network::Udp;
         let addressed = session.target.socket_addr();
+        self.note_takeover(&mut session);
         if !self.identify(&self.runtime.load_full(), &mut session, addressed, seen) {
             debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
             return;
@@ -705,6 +769,23 @@ impl InboundHandler for Dispatcher {
         let mut retry_at: HashMap<String, tokio::time::Instant> = HashMap::new();
         let mut readers = tokio::task::JoinSet::new();
         let mut swept_at = Instant::now();
+        // When a destination that is not carried was last entered in the
+        // list of ended connections: once in a while, not per packet.
+        let mut failure_notes: HashMap<Target, Instant> = HashMap::new();
+        let mut note_failure = |target: &Target| -> bool {
+            let now = Instant::now();
+            if failure_notes.get(target).is_some_and(|at| now.duration_since(*at) < UDP_FAILURE_NOTE_EVERY) {
+                return false;
+            }
+            if failure_notes.len() >= UDP_FAILURE_NOTES_MAX {
+                failure_notes.retain(|_, at| now.duration_since(*at) < UDP_FAILURE_NOTE_EVERY);
+                if failure_notes.len() >= UDP_FAILURE_NOTES_MAX {
+                    failure_notes.clear();
+                }
+            }
+            failure_notes.insert(target.clone(), now);
+            true
+        };
 
         loop {
             let (data, dst) = tokio::select! {
@@ -754,35 +835,54 @@ impl InboundHandler for Dispatcher {
                     info!("[UDP] {} 的所属程序变了：{} → {}", session.source, describe_owner(&before), describe_owner(&owner(&session)));
                     // Their entries name the old program; start them over.
                     for (_, flow) in flows.drain() {
+                        flow.conn.finish(Outcome::Closed, "这个端口的所属程序变了，之后的数据记在新的一行");
                         forget(&origins, &flow.conn);
                     }
                 }
             }
 
+            let mut packet_session = session.clone();
+            if packet_session.inbound == InboundKind::Tun {
+                packet_session.addressed = dst.socket_addr();
+            }
             let out_target = match self.restore_domain(&dst) {
                 Ok(Some(t)) => t,
                 Ok(None) => dst.clone(),
-                Err(()) => continue,
+                Err(()) => {
+                    if note_failure(&dst) {
+                        packet_session.target = dst.clone();
+                        self.stats.record_unrouted(packet_session, Vec::new(), String::new(), String::new(), Some(association), Outcome::Refused, EXPIRED_FAKE_IP);
+                    }
+                    continue;
+                }
             };
-            let mut packet_session = session.clone();
             packet_session.target = out_target.clone();
             let route = match self.route(&rt, &mut packet_session).await {
                 Decision::Go(route) => route,
                 Decision::Refuse(refusal) => {
                     self.report_refusal(&packet_session, &out_target, &refusal);
-                    drop_flow(&mut flows, &origins, &out_target);
+                    drop_flow(&mut flows, &origins, &out_target, "之后的数据被拒绝");
+                    if note_failure(&out_target) {
+                        refusal.record(&self.stats, packet_session, Some(association));
+                    }
                     continue;
                 }
             };
-            if route.node.outbound.kind() == "Reject"
-                || self.forbidden_for_remote_client(&packet_session, &route).await
-            {
-                drop_flow(&mut flows, &origins, &out_target);
-                continue;
-            }
-            if !route.node.outbound.supports_udp() {
+            let unrouted = if route.node.outbound.kind() == "Reject" {
+                Some((Outcome::Rejected, REJECTED.to_string()))
+            } else if self.forbidden_for_remote_client(&packet_session, &route).await {
+                Some((Outcome::Refused, LAN_TO_LOCAL.to_string()))
+            } else if !route.node.outbound.supports_udp() {
                 debug!("[UDP] {} 不支持 UDP，丢弃发往 {} 的数据", route.node.name, out_target);
-                drop_flow(&mut flows, &origins, &out_target);
+                Some((Outcome::Refused, format!("{} 不支持 UDP，数据被丢弃（不会改走直连）", route.node.name)))
+            } else {
+                None
+            };
+            if let Some((outcome, why)) = unrouted {
+                drop_flow(&mut flows, &origins, &out_target, "之后的数据不再转发");
+                if note_failure(&out_target) {
+                    self.stats.record_unrouted(packet_session, route.chains, route.rule, route.payload, Some(association), outcome, &why);
+                }
                 continue;
             }
 
@@ -792,21 +892,26 @@ impl InboundHandler for Dispatcher {
                     old.reader.abort();
                 }
             }
-            let (tunnel_id, socket, alive) = match tunnels.get(&name) {
-                Some(t) => (t.id, t.socket.clone(), t.alive.clone()),
+            let (tunnel_id, socket, alive, dialled) = match tunnels.get(&name) {
+                Some(t) => (t.id, t.socket.clone(), t.alive.clone(), t.dialled),
                 None => {
                     if retry_at.get(&name).is_some_and(|t| tokio::time::Instant::now() < *t) {
                         continue;
                     }
-                    let opened = tokio::time::timeout(CONNECT_TIMEOUT, route.node.outbound.connect_udp()).await;
-                    let socket: Arc<dyn OutboundDatagram> = match opened {
-                        Ok(Ok(s)) => Arc::from(s),
+                    let opened =
+                        tokio::time::timeout(CONNECT_TIMEOUT, ferry_common::net::noting_dial(route.node.outbound.connect_udp())).await;
+                    let (socket, dialled): (Arc<dyn OutboundDatagram>, _) = match opened {
+                        Ok((Ok(s), dialled)) => (Arc::from(s), dialled),
                         failed => {
-                            match failed {
-                                Ok(Err(e)) => warn!("[UDP] 经 {name} 建立通道失败：{e}"),
-                                _ => warn!("[UDP] 经 {name} 建立通道超时"),
-                            }
+                            let why = match failed {
+                                Ok((Err(e), _)) => format!("经 {name} 建立 UDP 通道失败：{e}"),
+                                _ => format!("经 {name} 建立 UDP 通道超时：{} 秒内没有建立", CONNECT_TIMEOUT.as_secs()),
+                            };
+                            warn!("[UDP] {why}");
                             retry_at.insert(name.clone(), tokio::time::Instant::now() + UDP_RETRY_AFTER);
+                            if note_failure(&out_target) {
+                                self.stats.record_unrouted(packet_session, route.chains, route.rule, route.payload, Some(association), Outcome::Failed, &why);
+                            }
                             continue;
                         }
                     };
@@ -824,9 +929,9 @@ impl InboundHandler for Dispatcher {
                     ));
                     tunnels.insert(
                         name.clone(),
-                        UdpTunnel { id, node: route.node.clone(), socket: socket.clone(), alive: alive.clone(), reader },
+                        UdpTunnel { id, node: route.node.clone(), socket: socket.clone(), alive: alive.clone(), reader, dialled },
                     );
-                    (id, socket, alive)
+                    (id, socket, alive, dialled)
                 }
             };
 
@@ -834,10 +939,10 @@ impl InboundHandler for Dispatcher {
             // replaced when it changes (rules, a reload, a selection).
             let same = flows.get(&out_target).is_some_and(|f| !f.conn.is_closed() && f.is(&route));
             if !same {
-                drop_flow(&mut flows, &origins, &out_target);
+                drop_flow(&mut flows, &origins, &out_target, "路由变了（规则、配置或选择），之后的数据记在新的一行");
                 if flows.len() >= UDP_FLOWS_MAX {
                     if let Some(oldest) = flows.iter().min_by_key(|(_, f)| f.last).map(|(t, _)| t.clone()) {
-                        drop_flow(&mut flows, &origins, &oldest);
+                        drop_flow(&mut flows, &origins, &oldest, "这个 UDP 套接字的目标太多，最久没有数据的移出列表");
                     }
                 }
                 Self::log_route(&packet_session, &route);
@@ -849,6 +954,10 @@ impl InboundHandler for Dispatcher {
                     association,
                     flow_closed.clone(),
                 ));
+                if let Some(why) = &route.fallback {
+                    conn.set_fallback(why);
+                }
+                conn.set_connected(dialled);
                 flows.insert(out_target.clone(), UdpFlow::new(&route, conn));
             }
             let Some(flow) = flows.get_mut(&out_target) else { continue };
@@ -879,7 +988,7 @@ impl InboundHandler for Dispatcher {
                 let idle: Vec<Target> =
                     flows.iter().filter(|(_, f)| f.last.elapsed() >= UDP_FLOW_IDLE).map(|(t, _)| t.clone()).collect();
                 for target in idle {
-                    drop_flow(&mut flows, &origins, &target);
+                    drop_flow(&mut flows, &origins, &target, "60 秒没有发出数据，移出列表（再有数据会重新出现）");
                 }
             }
         }
@@ -930,6 +1039,8 @@ struct UdpTunnel {
     socket: Arc<dyn OutboundDatagram>,
     alive: Arc<AtomicBool>,
     reader: tokio::task::AbortHandle,
+    /// The server address it was opened to, when known.
+    dialled: Option<ferry_common::DialNote>,
 }
 
 /// Removes every reply mapping that counts towards `conn`.
@@ -937,9 +1048,11 @@ fn forget(origins: &Origins, conn: &Arc<ConnGuard>) {
     origins.lock().retain(|_, (_, c)| !Arc::ptr_eq(c, conn));
 }
 
-/// Takes `target`'s entry out of the connection table, if it has one.
-fn drop_flow(flows: &mut HashMap<Target, UdpFlow>, origins: &Origins, target: &Target) {
+/// Takes `target`'s entry out of the connection table, if it has one;
+/// `why` goes with it into the list of ended connections.
+fn drop_flow(flows: &mut HashMap<Target, UdpFlow>, origins: &Origins, target: &Target, why: &str) {
     if let Some(flow) = flows.remove(target) {
+        flow.conn.finish(Outcome::Closed, why);
         forget(origins, &flow.conn);
     }
 }
@@ -1633,6 +1746,122 @@ mod tests {
         assert_eq!(talk(&d, Target::domain("site.test", 443)).await, "DIRECT|site.test:443|ping");
     }
 
+    /// A proxy node that dials its "server" (a local listener) with the
+    /// real dialer, so the dial is noted like any protocol's.
+    struct Dialling(std::net::SocketAddr);
+
+    #[async_trait]
+    impl Outbound for Dialling {
+        fn name(&self) -> &str {
+            "dialling"
+        }
+        fn kind(&self) -> &'static str {
+            "Trojan"
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            let dialer = ferry_common::Dialer::system();
+            Ok(Box::new(dialer.tcp(&Target::from(self.0)).await?))
+        }
+    }
+
+    /// 12.15 and 12.11: connections that are refused, rejected or fail are
+    /// listed with the reason, and a carried one with where it was dialled.
+    #[tokio::test]
+    async fn ended_connections_are_listed_with_their_reason_and_server_address() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let mut registry = echo_registry();
+        registry.add_node(Arc::new(Unreachable));
+        registry.add_node(Arc::new(Dialling(server_addr)));
+        registry.add_group(Group::new("EMPTY", GroupKind::Selector, vec![]));
+        let d = dispatcher_of(
+            registry,
+            &[
+                "DOMAIN-SUFFIX,ads.test,REJECT",
+                "DOMAIN-SUFFIX,empty.test,EMPTY",
+                "DOMAIN-SUFFIX,down.test,down",
+                "DOMAIN-SUFFIX,via.test,dialling",
+            ],
+            RuntimeState::Profile,
+        );
+        assert_eq!(talk(&d, Target::domain("x.ads.test", 443)).await, "");
+        assert_eq!(talk(&d, Target::domain("x.empty.test", 443)).await, "");
+        assert_eq!(talk(&d, Target::domain("x.down.test", 443)).await, "");
+        assert_eq!(talk(&d, Target::domain("nothing.test", 443)).await, "");
+        assert_eq!(talk(&d, Target::domain("x.via.test", 443)).await, "ping");
+
+        let recent = d.stats.recent();
+        let of = |host: &str| recent.iter().find(|e| e.host == host).unwrap_or_else(|| panic!("{host} not listed")).clone();
+        let rejected = of("x.ads.test");
+        assert_eq!((rejected.outcome, rejected.rule.as_str(), rejected.chains.clone()), (Outcome::Rejected, "DOMAIN-SUFFIX", vec!["REJECT".to_string()]));
+        let refused = of("x.empty.test");
+        assert_eq!(refused.outcome, Outcome::Refused);
+        assert_eq!((refused.rule.as_str(), refused.rule_payload.as_str(), refused.chains.clone()), ("DOMAIN-SUFFIX", "empty.test", vec!["EMPTY".to_string()]));
+        assert!(!refused.reason.is_empty());
+        let unmatched = of("nothing.test");
+        assert_eq!(unmatched.outcome, Outcome::Refused);
+        assert!(unmatched.reason.contains("MATCH"), "{}", unmatched.reason);
+        let failed = of("x.down.test");
+        assert_eq!(failed.outcome, Outcome::Failed);
+        assert!(failed.reason.contains("down") && !failed.connected, "{}", failed.reason);
+        let carried = of("x.via.test");
+        assert_eq!((carried.outcome, carried.connected), (Outcome::Closed, true));
+        assert_eq!(carried.dialled.map(|n| (n.addr, n.reused)), Some((server_addr, false)), "the server address actually dialled");
+        assert_eq!((carried.upload, carried.download), (4, 4));
+        assert_eq!(d.stats.count(), 0);
+    }
+
+    struct TunFake;
+    impl FakeIp for TunFake {
+        fn is_fake_ip(&self, ip: IpAddr) -> bool {
+            OneFake.is_fake_ip(ip)
+        }
+        fn fake_to_domain(&self, ip: IpAddr) -> Option<String> {
+            OneFake.fake_to_domain(ip)
+        }
+        fn is_tunnel_address(&self, ip: IpAddr) -> Option<bool> {
+            Some(ip == "198.18.0.1".parse::<IpAddr>().unwrap())
+        }
+    }
+
+    /// 12.12 and 12.6: how TUN took a connection over, and the destination
+    /// as the application addressed it (a fake address stays one).
+    #[tokio::test]
+    async fn tun_connections_tell_routes_from_strict_mode_and_keep_the_fake_address() {
+        let d = dispatcher_of(echo_registry(), &["MATCH,DIRECT"], RuntimeState::Profile);
+        d.names.store(Arc::new(Names { resolver: Arc::new(SystemResolver), fake: Some(Arc::new(TunFake)) }));
+        let fake = Target::from("198.18.0.5:80".parse::<std::net::SocketAddr>().unwrap());
+        assert_eq!(talk_from(&d, "198.18.0.1:40001", InboundKind::Tun, fake.clone()).await, "DIRECT|blocked.test:80|");
+        assert_eq!(talk_from(&d, "192.0.2.7:40002", InboundKind::Tun, fake).await, "DIRECT|blocked.test:80|");
+        let expired = Target::from("198.18.0.9:80".parse::<std::net::SocketAddr>().unwrap());
+        assert_eq!(talk_from(&d, "198.18.0.1:40003", InboundKind::Tun, expired).await, "");
+        assert_eq!(talk_from(&d, "127.0.0.1:40004", InboundKind::Socks5, Target::domain("a.test", 80)).await, "DIRECT|a.test:80|");
+
+        let recent = d.stats.recent();
+        let by_port = |port: u16| recent.iter().find(|e| e.session.source.port() == port).unwrap().clone();
+        let routed = by_port(40001);
+        assert_eq!(routed.session.takeover(), ferry_common::Takeover::Tun);
+        assert_eq!(routed.session.addressed, Some("198.18.0.5:80".parse().unwrap()));
+        assert_eq!(routed.host, "blocked.test");
+        assert_eq!(by_port(40002).session.takeover(), ferry_common::Takeover::TunStrict);
+        let gone = by_port(40003);
+        assert_eq!((gone.outcome, gone.reason.as_str()), (Outcome::Refused, EXPIRED_FAKE_IP));
+        assert_eq!(by_port(40004).session.takeover(), ferry_common::Takeover::MixedPort);
+        assert_eq!(by_port(40004).session.addressed, None);
+    }
+
     #[test]
     fn refusals_are_logged_once_per_reason_every_few_seconds() {
         let d = dispatcher_of(echo_registry(), &[], RuntimeState::Profile);
@@ -1681,6 +1910,16 @@ mod tests {
         }
         assert_eq!(opened.load(Ordering::SeqCst), 0, "no direct socket was opened for them");
         assert_eq!(d.refused(), 2);
+        // 12.15: listed as refused, once per destination however many
+        // packets follow.
+        for _ in 0..5 {
+            app_tx.send((bytes::Bytes::from_static(b"x"), Target::from_host_port("9.9.9.9", 443))).unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(150), app_rx.recv()).await.is_err());
+        let recent = d.stats.recent();
+        assert_eq!(recent.len(), 2, "{:?}", recent.iter().map(|e| e.session.target.to_string()).collect::<Vec<_>>());
+        assert!(recent.iter().all(|e| e.outcome == Outcome::Refused && e.association.is_some() && e.session.network == Network::Udp));
+        assert!(recent.iter().any(|e| e.session.target.port == 443 && e.chains == ["EMPTY"]));
         // The rule that says DIRECT works on the same association.
         app_tx.send((bytes::Bytes::from_static(b"y"), Target::from_host_port("9.9.9.9", 53))).unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(1), app_rx.recv()).await.unwrap().unwrap();

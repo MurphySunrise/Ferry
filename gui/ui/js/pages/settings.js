@@ -1,7 +1,8 @@
 import { api, apiBase, invoke, tauri } from '../api.js';
 import { on, refreshStatus, state, use } from '../store.js';
-import { attempt, busy, toast, toggle } from '../ui.js';
-import { h, spanText } from '../util.js';
+import { attempt, busy, confirmButton, toast, toggle } from '../ui.js';
+import { h, icon, spanText } from '../util.js';
+import { feature, stateLine, troubled } from '../features.js';
 
 const PROTOS = [['both', 'TCP+UDP'], ['udp', 'UDP'], ['tcp', 'TCP']];
 const splitList = (text) => text.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
@@ -18,6 +19,12 @@ function row(label, detail, control) {
 function group(title, ...rows) {
   return h('section', { class: 'settings-group' }, h('h2', { text: title }), h('div', { class: 'panel list' }, rows));
 }
+/** A slot for a feature's observed state, refilled on every status. */
+function stateSlot() {
+  const el = h('div', { class: 'state-slot' });
+  el.show = (f) => el.replaceChildren(...(f ? [stateLine(f)] : []));
+  return el;
+}
 function fact(label) {
   const value = h('div', { class: 'fact-value', text: '—' });
   return { el: h('div', { class: 'list-row fact' }, h('div', { class: 'setting-label', text: label }), value), value };
@@ -26,7 +33,7 @@ function fact(label) {
 export default {
   id: 'settings',
   title: '设置',
-  mount(root) {
+  mount(root, _actions, { go }) {
     let alive = true;
     const patch = async (body) => {
       await attempt(() => api('PATCH', '/configs', body));
@@ -83,8 +90,7 @@ export default {
     }
 
     // ---- TUN service
-    const serviceState = h('span');
-    const serviceDot = h('span', { class: 'dot' });
+    const serviceState = stateSlot();
     const serviceButton = h('button', { class: 'btn small', type: 'button' });
     let installed = false;
     let serviceBusy = false;
@@ -105,7 +111,7 @@ export default {
         await refreshStatus();
       },
     });
-    const strictState = h('div', { class: 'service-state' });
+    const strictState = stateSlot();
 
     // ---- strict mode's scope (shown while strict mode is on)
     let scope = { apps: [], targets: [] }; // as saved in the core
@@ -254,8 +260,8 @@ export default {
     // What pf really does: never "in effect" from the switch alone.
     const strictStatus = h('div', { class: 'strict-status' });
     const strictPanel = h('div', { class: 'strict-scope', hidden: true },
-      h('div', { class: 'scope-block' },
-        h('div', { class: 'scope-title', text: '实际状态' }),
+      h('div', { class: 'scope-block strict-seen' },
+        h('div', { class: 'scope-title', text: '系统防火墙里的规则' }),
         strictStatus,
       ),
       h('div', { class: 'scope-block' },
@@ -277,36 +283,17 @@ export default {
       const s = t.strict || {};
       strictPanel.hidden = !s.enabled;
       if (s.enabled && !scopeLoaded) loadScope();
-      // One line under the switch.
-      let line = '';
-      let tone = '';
-      if (s.switchedOff) {
-        line = s.switchedOff;
-        tone = 'bad';
-      } else if (s.enabled && t.running) {
-        line = s.inEffect ? `正在生效（${s.rules} 条规则）` : '未生效';
-        tone = s.inEffect ? 'ok' : 'bad';
-      } else if (s.enabled) {
-        line = t.enabled ? '未生效：TUN 没有运行' : '未生效：TUN 开启后才会起作用';
-        tone = t.enabled ? 'bad' : '';
-      } else if (s.leftover) {
-        line = '防火墙规则还在，但虚拟网卡没有运行，这类流量可能发不出去；关闭 TUN 可以移除规则';
-        tone = 'bad';
-      }
-      strictState.textContent = line;
-      strictState.className = `service-state ${tone}`;
+      // One line under the switch: what was observed, never the switch.
+      const fstrict = feature(state.status, 'strict');
+      strictState.show(fstrict && (fstrict.configured || fstrict.state !== 'off') ? fstrict : null);
       if (!s.enabled) return;
 
+      // Whether it is in effect is the line under the switch (from the
+      // core's feature state); here only what pf was found to steer.
       const parts = [];
-      if (!t.running) {
-        parts.push(h('div', { class: 'status-line bad', text: `未生效：${t.enabled ? (s.error || t.error || 'TUN 没有运行') : 'TUN 没有开启'}` }));
-      } else if (s.inEffect) {
-        parts.push(h('div', { class: 'status-line ok', text: `正在生效（${s.rules} 条规则）` }));
-        if (!s.rules) parts.push(h('div', { class: 'muted', text: s.apps || s.targetCount ? '所选程序现在没有绑在物理网卡地址上的连接，也没有目标规则，暂时没有要导入的流量。' : '还没有选择程序或目标，什么都不会导入。' }));
-      } else {
-        parts.push(h('div', { class: 'status-line bad', text: `未生效：${s.error || '系统防火墙没有确认这些规则'}` }));
+      if (t.running && s.inEffect && !s.rules) {
+        parts.push(h('div', { class: 'muted', text: s.apps || s.targetCount ? '所选程序现在没有绑在物理网卡地址上的连接，也没有目标规则，暂时没有要导入的流量。' : '还没有选择程序或目标，什么都不会导入。' }));
       }
-      if (s.checkedAgo != null && t.running) parts.push(h('div', { class: 'muted small', text: `${s.checkedAgo} 秒前向系统防火墙确认` }));
       if (s.sockets?.length) {
         parts.push(h('div', { class: 'scope-sub', text: `导入的连接（${s.sockets.length}）` }),
           h('div', { class: 'socket-list' }, s.sockets.map((x) => h('div', { class: 'socket' },
@@ -320,6 +307,7 @@ export default {
         parts.push(h('div', { class: 'scope-sub', text: `没有导入（${s.skipped.length}）` }), h('div', { class: 'skipped-list' }, s.skipped.map((x) => h('div', { class: 'skipped', text: x }))));
       }
       strictStatus.replaceChildren(...parts);
+      strictStatus.closest('.strict-seen').hidden = !parts.length;
     }
 
     // ---- listeners: the profile's `listeners:`, each with its own switch
@@ -422,8 +410,10 @@ export default {
         flushButton));
     let dnsAt = 0;
     const count = (n) => (n == null ? '—' : Number(n).toLocaleString());
+    const ipv6Value = h('span', { class: 'fact-value', text: '—' });
     function renderDns(d) {
       if (!alive || !d) return;
+      ipv6Value.textContent = IPV6[d.ipv6Policy] || d.ipv6Policy || '—';
       const c = d.config || {};
       const m = d.stats?.main || {};
       dnsFacts.servers.value.textContent = (c.nameserver || []).join('，') || '—';
@@ -445,7 +435,8 @@ export default {
       dnsFindings.replaceChildren(...(lines.length ? lines : [h('div', { class: 'setting-detail', text: 'DNS 设置全部生效。' })]));
     }
     async function loadDns(force = false) {
-      if (!dnsBox.open || (!force && Date.now() - dnsAt < 2000)) return;
+      // Only while someone looks: the advanced area open, the counters every few seconds.
+      if (!advanced.open || (!force && Date.now() - dnsAt < (dnsBox.open ? 2000 : 15000))) return;
       dnsAt = Date.now();
       try {
         renderDns(await api('GET', '/ferry/dns'));
@@ -475,29 +466,78 @@ export default {
       if (alive) render();
     }
 
+    // ---- what only some people need: folded away (14.2, 14.3)
+    const forceTakeover = confirmButton('强制接管', '再点一次确认接管', async (button) => {
+      await busy(button, '接管中…', () => attempt(() => api('PUT', '/ferry/sysproxy', { enable: true, force: true }), '已强制接管系统代理'));
+      refreshStatus();
+    });
+    forceTakeover.classList.replace('quiet', 'small');
+    const sysProxyState = stateSlot();
+    const mixedState = stateSlot();
+    const listenersState = stateSlot();
+    const dnsState = stateSlot();
+    const providersState = stateSlot();
+    const advancedNote = h('span', { class: 'summary-note' });
+    const advanced = h('details', { class: 'advanced-settings' },
+      h('summary', {}, icon('chevron', 14), h('span', { text: '高级设置' }), advancedNote));
+    advanced.open = localStorage.getItem('ferry.settings.advanced') === 'open';
+    advanced.addEventListener('toggle', () => {
+      localStorage.setItem('ferry.settings.advanced', advanced.open ? 'open' : 'closed');
+      loadDns(true);
+    });
+
+    const sections = {
+      service: group('管理员服务',
+        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', serviceState], serviceButton)),
+      strict: group('TUN 严格模式',
+        row('严格模式', ['开启后，TUN 运行时用系统防火墙把下面所选程序绑在物理网卡上、本会绕过虚拟网卡的连接，以及列出的目标，导入虚拟网卡按规则分流；其他流量不受影响。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些规则。', strictState], strict),
+        strictPanel),
+      listeners: h('section', { class: 'settings-group' },
+        h('h2', { text: '独立监听端口' }),
+        h('div', { class: 'setting-detail listener-intro' }, '配置文件 listeners 里的端口，每个有自己的地址、代理和认证。没写地址时只在本机监听；写了局域网地址也要打开「允许局域网连接」才会对外。开关的选择会保存，不随订阅更新改变。', listenersState),
+        h('div', { class: 'panel list' }, listenerList)),
+      dns: h('section', { class: 'settings-group' },
+        h('h2', { text: 'DNS 与 IPv6' }),
+        h('div', { class: 'setting-detail listener-intro' }, 'DNS 和 IPv6 策略按当前订阅的 dns 部分工作，这里只显示，不能修改。', dnsState),
+        h('div', { class: 'panel list' },
+          h('div', { class: 'list-row fact' }, h('div', { class: 'setting-label', text: 'IPv6 策略' }), ipv6Value)),
+        dnsBox),
+    };
+
+    advanced.append(h('div', { class: 'advanced-body' },
+      sections.strict,
+      group('系统代理',
+        row('被其他程序占用时', ['别的代理软件占着系统代理时，Ferry 默认不改动它。强制接管会先记下它的设置，Ferry 关闭系统代理或退出时原样恢复；开了认证的代理不会被接管。', sysProxyState], forceTakeover),
+        row('代理组失败时', '代理组里没有可用节点时，默认拒绝连接，不会自动改为直连；可以在「代理」页给单个代理组改成直连。',
+          h('button', { class: 'btn small', type: 'button', text: '去代理页', onClick: () => go('proxies') }))),
+      sections.listeners,
+      sections.dns,
+      group('日志', row('日志级别', '内核记录日志的详细程度', logLevel)),
+    ));
+
     root.append(
       group('端口与网络',
-        row('混合端口', 'HTTP 和 SOCKS5 共用这一个本地端口', portForm),
+        row('混合端口', ['HTTP 和 SOCKS5 共用这一个本地端口', mixedState], portForm),
         row('允许局域网连接', '打开后，同一网络里的其他设备可以把这台电脑当作代理', lan),
-        row('日志级别', '内核记录日志的详细程度', logLevel),
       ),
-      h('section', { class: 'settings-group' },
-        h('h2', { text: '独立监听端口' }),
-        h('div', { class: 'setting-detail listener-intro', text: '配置文件 listeners 里的端口，每个有自己的地址、代理和认证。没写地址时只在本机监听；写了局域网地址也要打开「允许局域网连接」才会对外。开关的选择会保存，不随订阅更新改变。' }),
-        h('div', { class: 'panel list' }, listenerList)),
-      h('section', { class: 'settings-group' },
-        h('h2', { text: 'DNS（高级）' }),
-        h('div', { class: 'setting-detail listener-intro', text: 'DNS 按当前订阅的 dns 部分工作，这里只显示，不能修改。' }),
-        dnsBox),
-      group('订阅', row('自动更新订阅', '按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', autoUpdate)),
+      group('订阅', row('自动更新订阅', ['按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', providersState], autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
-      group('TUN 服务',
-        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
-        row('严格模式', ['开启后，TUN 运行时用系统防火墙把下面所选程序绑在物理网卡上、本会绕过虚拟网卡的连接，以及列出的目标，导入虚拟网卡按规则分流；其他流量不受影响。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些规则。', strictState], strict),
-        strictPanel,
-      ),
+      sections.service,
+      advanced,
       group('关于', Object.values(facts).map((f) => f.el)),
     );
+
+    // Arrived from the overview's state grid: open where that feature is set.
+    const focus = sessionStorage.getItem('ferry.settings.focus');
+    sessionStorage.removeItem('ferry.settings.focus');
+    if (focus && sections[focus]) {
+      if (focus !== 'service') advanced.open = true;
+      requestAnimationFrame(() => {
+        sections[focus].scrollIntoView({ block: 'start' });
+        sections[focus].classList.add('focus');
+        setTimeout(() => sections[focus].classList.remove('focus'), 1600);
+      });
+    }
 
     function render() {
       const status = state.status;
@@ -509,9 +549,12 @@ export default {
         if (document.activeElement !== logLevel) logLevel.value = configs['log-level'];
       }
       if (status) autoUpdate.set(status.autoUpdate !== false);
-      installed = !!status?.privileged;
-      serviceDot.className = `dot ${installed ? 'on' : ''}`;
-      serviceState.textContent = !status ? '未连接内核' : installed ? '已安装，内核正以管理员权限运行' : '未安装';
+      const privileged = !!status?.privileged;
+      // Installed is what is on disk (the core looks for the launchd file);
+      // privileged is whether this core really runs as root. They differ
+      // when the service is installed but not the one answering.
+      installed = feature(status, 'service')?.configured ?? privileged;
+      renderStates(status);
       if (!serviceBusy) {
         serviceButton.textContent = installed ? '卸载服务' : '安装服务';
         serviceButton.disabled = !tauri;
@@ -519,13 +562,31 @@ export default {
       }
       const t = status?.tun || {};
       strict.set(!!t.strict?.enabled);
-      strict.lock(!installed, installed ? '' : '需要先安装服务');
+      strict.lock(!privileged, privileged ? '' : '需要先安装服务');
       renderStrict(t);
       facts.version.value.textContent = status?.version || '—';
       facts.uptime.value.textContent = status ? spanText(status.uptime) : '—';
       facts.api.value.textContent = apiBase() || '—';
-      facts.runner.value.textContent = !status ? '未连接' : installed ? '系统服务（管理员权限）' : coreInfo?.spawned ? '由 Ferry 应用启动（普通权限）' : '独立运行（普通权限）';
+      facts.runner.value.textContent = !status ? '未连接' : privileged ? '系统服务（管理员权限）' : coreInfo?.spawned ? '由 Ferry 应用启动（普通权限）' : '独立运行（普通权限）';
       facts.dir.value.textContent = coreInfo?.dataDir || '~/Library/Application Support/Ferry';
+    }
+
+    /** Each switch's observed state next to it (14.4); the reason when it is not effective. */
+    function renderStates(status) {
+      const f = (key) => feature(status, key);
+      serviceState.show(f('service') || (status ? null : { configured: false, state: 'off', reason: '未连接内核' }));
+      const fsys = f('sysProxy');
+      sysProxyState.show(fsys && fsys.state !== 'off' ? fsys : null);
+      const fl = f('listeners');
+      // The mixed port is what fails the listeners as a whole; the rest is in the advanced area.
+      mixedState.show(fl && fl.state === 'failed' ? fl : null);
+      listenersState.show(fl);
+      dnsState.show(f('dns'));
+      const fp = f('providers');
+      providersState.show(fp && fp.configured ? fp : null);
+      const attention = ['strict', 'listeners', 'dns'].filter((key) => troubled(f(key)));
+      advancedNote.textContent = attention.length ? `${attention.length} 项需要注意` : '严格模式、监听端口、DNS、日志等';
+      advancedNote.className = `summary-note${attention.length ? ' warn' : ''}`;
     }
 
     const offs = [on('status', render), on('status', () => loadListeners()), on('status', () => loadDns()), on('connections', renderPicker)];

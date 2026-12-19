@@ -66,6 +66,32 @@ fn stays_local(ip: IpAddr) -> bool {
     ip.to_canonical().is_loopback()
 }
 
+/// TCP keepalive on outgoing connections: the first probe after this long
+/// without traffic in either direction…
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// …then one probe this often…
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// …and the connection is given up after this many unanswered probes.
+pub const KEEPALIVE_PROBES: u32 = 4;
+
+/// Probes an idle outgoing connection, so that one whose path died (the
+/// proxy server went away, a NAT on the way forgot the mapping, the network
+/// changed under it) fails within about two minutes instead of the system's
+/// two hours, and the connection or pooled session on it is released. A
+/// server that is merely quiet answers the probes from its kernel, so a
+/// quiet connection is kept as long as both ends want it. The same values
+/// as the mixed port's inbound side.
+fn keep_alive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_PROBES);
+    if SockRef::from(stream).set_tcp_keepalive(&keepalive).is_err() {
+        // At least the system's default timing.
+        let _ = SockRef::from(stream).set_keepalive(true);
+    }
+}
+
 /// Connects a TCP socket to `addr`, pinned to the outbound interface unless
 /// `addr` is on this machine.
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
@@ -77,7 +103,7 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect to {addr} timed out")))??;
     stream.set_nodelay(true)?;
-    let _ = SockRef::from(&stream).set_keepalive(true);
+    keep_alive(&stream);
     Ok(stream)
 }
 
@@ -151,6 +177,41 @@ pub async fn with_pinned_ip<F: Future>(ip: IpAddr, fut: F) -> F::Output {
 /// The address pinned with [`with_pinned_ip`] for the current task, if any.
 pub fn pinned_ip() -> Option<IpAddr> {
     PINNED_IP.try_with(|ip| *ip).ok()
+}
+
+/// Where a connection's way out was actually dialled: the address of the
+/// proxy server (or, for a direct connection, of the destination) that the
+/// socket ended up connected to, after name resolution and address racing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialNote {
+    pub addr: SocketAddr,
+    /// No new connection was made: an existing one to `addr` was reused
+    /// (a pooled AnyTLS session).
+    pub reused: bool,
+}
+
+tokio::task_local! {
+    static DIAL_NOTE: Arc<Mutex<Option<DialNote>>>;
+}
+
+/// Runs `fut` and reports where it dialled out to, as noted by
+/// [`note_dial`] in the same task (the dialer does it for every connection
+/// it makes and every UDP socket it opens for a server). When several dials
+/// happen, the last one counts: an encrypted DNS upstream asked for the
+/// server's name is dialled before the server itself.
+pub async fn noting_dial<F: Future>(fut: F) -> (F::Output, Option<DialNote>) {
+    let note = Arc::new(Mutex::new(None));
+    let out = DIAL_NOTE.scope(note.clone(), fut).await;
+    let dialled = *note.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (out, dialled)
+}
+
+/// Records, for [`noting_dial`], that the current task's connection went
+/// out through `addr`. Does nothing outside `noting_dial`.
+pub fn note_dial(addr: SocketAddr, reused: bool) {
+    let _ = DIAL_NOTE.try_with(|note| {
+        *note.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(DialNote { addr, reused });
+    });
 }
 
 /// At most this many addresses are tried for one connection.
@@ -448,7 +509,10 @@ impl Dialer {
             self.book().connected(host, &tried, won, &all, ttl, Instant::now());
         }
         match winner {
-            Some((_, stream)) => Ok(stream),
+            Some((addr, stream)) => {
+                note_dial(addr, false);
+                Ok(stream)
+            }
             None => Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address to connect to"))),
         }
     }
@@ -457,7 +521,9 @@ impl Dialer {
     /// matching family together with that address.
     pub async fn udp(&self, target: &Target) -> io::Result<(UdpSocket, SocketAddr)> {
         let addr = self.resolve(target).await?[0];
-        Ok((bind_udp_for(addr)?, addr))
+        let socket = bind_udp_for(addr)?;
+        note_dial(addr, false);
+        Ok((socket, addr))
     }
 }
 
@@ -477,6 +543,46 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// Outgoing connections probe an idle peer after a minute instead of the
+    /// system's two hours.
+    #[tokio::test]
+    async fn outgoing_connections_use_short_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_tcp(listener.local_addr().unwrap()).await.unwrap();
+        let sock = SockRef::from(&stream);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
+        assert_eq!(sock.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), KEEPALIVE_PROBES);
+    }
+
+    /// The address a connection ended up on is reported to whoever asked
+    /// with `noting_dial`, and only to it.
+    #[tokio::test]
+    async fn the_address_dialled_is_noted_for_the_caller() {
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = good.local_addr().unwrap().port();
+        // Nothing listens on the first address; the dial falls through to
+        // the second, and that is the one noted.
+        let dialer = Dialer::new(Arc::new(Fixed(vec![ip("127.0.0.3"), ip("127.0.0.1")])));
+        let target = Target::domain("server.test", port);
+        let (stream, noted) = noting_dial(dialer.tcp(&target)).await;
+        let stream = stream.unwrap();
+        assert_eq!(noted, Some(DialNote { addr: stream.peer_addr().unwrap(), reused: false }));
+        assert_eq!(noted.unwrap().addr.port(), port);
+        // Outside `noting_dial` nothing is kept anywhere.
+        dialer.tcp(&target).await.unwrap();
+        let ((), noted) = noting_dial(async {}).await;
+        assert_eq!(noted, None);
+        // UDP sockets for a server are noted too.
+        let ((socket, addr), noted) = {
+            let (r, n) = noting_dial(dialer.udp(&target)).await;
+            (r.unwrap(), n)
+        };
+        drop(socket);
+        assert_eq!(noted.map(|n| n.addr), Some(addr));
     }
 
     /// Loopback must stay reachable while outgoing sockets are pinned to a

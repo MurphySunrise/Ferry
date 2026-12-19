@@ -487,15 +487,21 @@ impl Dns {
     /// Otherwise A and AAAA are asked at the same time, and the preferred
     /// family (IPv4 unless `prefer_ipv6` is set) decides when the result is
     /// returned:
-    /// - the preferred family has addresses: at once, with the other
-    ///   family's addresses added only if they are already there;
+    /// - the preferred family has addresses from the cache: at once, with
+    ///   the other family's addresses added only if they are already there;
+    /// - the preferred family has addresses just fetched: after the other
+    ///   family answered, or after `dual_stack_grace_ms`, whichever comes
+    ///   first (RFC 8305's "resolution delay": the two answers usually
+    ///   arrive a few milliseconds apart, and a caller that tests every
+    ///   address of a server needs both);
     /// - only the other family has addresses: after the preferred one
     ///   answered, or after `dual_stack_grace_ms`, whichever comes first;
     /// - one family failed or is empty: when the other one is done.
     ///
     /// The preferred family comes first in the result. A lookup whose answer
     /// was not waited for still finishes and fills the cache, so the next
-    /// call usually gets both.
+    /// call usually gets both. A family that never answers costs the grace
+    /// once per fetch of the other family, not on every call.
     ///
     /// A lookup that would need itself to finish (a nameserver reached
     /// through a proxy whose own name is resolved through that nameserver)
@@ -561,6 +567,8 @@ impl Dns {
         let ttl = std::sync::atomic::AtomicU32::new(u32::MAX);
         // Never hand a fake address back as if it were real (an upstream that
         // is itself behind a fake-IP resolver could do that).
+        // Whether the preferred family's answer came from the cache.
+        let preferred_cached = std::sync::atomic::AtomicBool::new(false);
         let real = |answer: io::Result<Answer>| -> io::Result<Vec<IpAddr>> {
             let answer = answer?;
             let parsed = message::parse_response(&answer.response);
@@ -592,14 +600,26 @@ impl Dns {
             while first.is_none() || second.is_none() {
                 tokio::select! {
                     biased;
-                    answer = &mut preferred, if first.is_none() => first = Some(real(answer)),
+                    answer = &mut preferred, if first.is_none() => {
+                        let cached = answer.as_ref().is_ok_and(|a| a.remaining.is_some());
+                        preferred_cached.store(cached, Ordering::Relaxed);
+                        first = Some(real(answer));
+                    }
                     answer = &mut other, if second.is_none() => second = Some(real(answer)),
                 }
                 if usable(&first) {
-                    // The preferred family is in: the other one is added only
-                    // if it is already there too.
+                    // The preferred family is in. The other one is added if
+                    // it is there too; when the preferred answer was just
+                    // fetched, the other one (asked at the same moment) gets
+                    // the grace to catch up. A cached preferred answer does
+                    // not wait: an AAAA that never comes must not slow every
+                    // lookup down.
                     if second.is_none() {
-                        if let Some(answer) = futures_util::FutureExt::now_or_never(&mut other) {
+                        if preferred_cached.load(Ordering::Relaxed) {
+                            if let Some(answer) = futures_util::FutureExt::now_or_never(&mut other) {
+                                second = Some(real(answer));
+                            }
+                        } else if let Ok(answer) = tokio::time::timeout(engine.dual_stack_grace, &mut other).await {
                             second = Some(real(answer));
                         }
                     }

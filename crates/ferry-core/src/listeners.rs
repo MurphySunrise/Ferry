@@ -400,6 +400,11 @@ impl Listeners {
         *self.section.lock() = section;
     }
 
+    /// The user's on/off choices, by listener name.
+    pub fn overrides(&self) -> BTreeMap<String, bool> {
+        self.overrides.lock().clone()
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.section.lock().specs.iter().any(|s| s.name == name)
     }

@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 pub use strict::{
     strict_active, strict_clear, strict_loaded, SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus,
 };
-pub use sys::{CommandRunner, SystemRunner};
+pub use sys::{CommandRunner, SystemRunner, TunCheck};
 
 /// The IPv6 range the device takes when IPv6 is captured and neither
 /// [`TunOptions::address6`] nor the DNS layer names one.
@@ -287,6 +287,22 @@ impl TunHandle {
             status.error = Some("the tunnel has stopped; rules that are still loaded point at a device that is gone".to_string());
         }
         status
+    }
+
+    /// Reads back from the system whether the tunnel's host changes are in
+    /// place: its split routes in the routing table on this device, and the
+    /// taken-over service's DNS servers (see [`TunCheck`]). Changes nothing.
+    /// Runs `netstat` and `networksetup` (a few short commands, so call it
+    /// from a blocking context). Errors when the tunnel has stopped or a
+    /// read fails.
+    pub fn verify(&self) -> io::Result<TunCheck> {
+        if !self.is_running() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "the tunnel has stopped"));
+        }
+        match &self.system {
+            Some(system) => system.verify(),
+            None => Ok(TunCheck::default()),
+        }
     }
 
     /// Removes the strict mode rules (and the pf states of the flows they

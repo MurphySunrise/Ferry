@@ -336,6 +336,12 @@ pub(crate) fn configure_device6(runner: &dyn CommandRunner, device: &str, v6: &I
     Ok(())
 }
 
+/// `128.0.0.0/1` -> (128.0.0.0, 1), as Ferry records its split routes.
+fn parse_route4(route: &str) -> Option<(Ipv4Addr, u8)> {
+    let (network, prefix) = route.split_once('/')?;
+    Some((network.parse().ok()?, prefix.parse().ok()?))
+}
+
 /// `8000::/1` -> (8000::, 1).
 fn parse_route6(route: &str) -> Option<(Ipv6Addr, u8)> {
     let (network, prefix) = route.split_once('/')?;
@@ -836,6 +842,90 @@ impl System {
             _ => Ok(()),
         }
     }
+
+    /// Reads back from the system what [`install`](Self::install) changed,
+    /// and changes nothing: the routing table (`netstat -rn`, once per
+    /// address family in use) for each split route recorded, on this device;
+    /// and the DNS servers of the service that was taken over
+    /// (`networksetup -getdnsservers`), which must still be exactly the
+    /// tunnel's address. A command that fails is an error: nothing could be
+    /// confirmed then, which is not the same as something being missing.
+    pub fn verify(&self) -> io::Result<TunCheck> {
+        let inner = self.inner.lock().unwrap();
+        let mut check = TunCheck { installed: inner.installed, ..TunCheck::default() };
+        if !inner.installed {
+            return Ok(check);
+        }
+        let device = inner.state.device.as_str();
+        let (wanted6, wanted4): (Vec<&String>, Vec<&String>) = inner.state.routes.iter().partition(|r| is_ipv6_route(r));
+        if !wanted4.is_empty() {
+            let table = parse_routes4(&self.runner.run(NETSTAT, &["-rn", "-f", "inet"])?);
+            for route in wanted4 {
+                let found = parse_route4(route)
+                    .is_some_and(|(network, prefix)| table.iter().any(|(n, p, netif)| (*n, *p) == (network, prefix) && netif == device));
+                if found { &mut check.routes_present } else { &mut check.routes_missing }.push(route.clone());
+            }
+        }
+        if !wanted6.is_empty() {
+            let table = parse_routes6(&self.runner.run(NETSTAT, &["-rn", "-f", "inet6"])?);
+            for route in wanted6 {
+                let found = parse_route6(route)
+                    .is_some_and(|(network, prefix)| table.iter().any(|(n, p, netif)| (*n, *p) == (network, prefix) && netif == device));
+                if found { &mut check.routes_present } else { &mut check.routes_missing }.push(route.clone());
+            }
+        }
+        if let Some(dns) = &inner.state.dns {
+            let out = self.runner.run(NETWORKSETUP, &["-getdnsservers", &dns.service])?;
+            let ours = if dns.ours.is_empty() { self.dns_address.to_string() } else { dns.ours.clone() };
+            check.dns_service = Some(dns.service.clone());
+            check.dns_ours = Some(is_only(&parse_dns_servers(&out), &ours));
+        }
+        Ok(check)
+    }
+}
+
+/// What [`System::verify`] read back: the host changes of a running TUN as
+/// the system has them now, not as Ferry recorded making them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunCheck {
+    /// Routes and DNS were installed (`auto_route`); when false there was
+    /// nothing to read back.
+    pub installed: bool,
+    /// Split routes Ferry added that the routing table has, on the device.
+    pub routes_present: Vec<String>,
+    /// Split routes Ferry added that the routing table no longer has on the
+    /// device (deleted, or taken by another interface).
+    pub routes_missing: Vec<String>,
+    /// The network service whose DNS was pointed at the tunnel; `None` when
+    /// no service was found for the default interface and DNS was left alone.
+    pub dns_service: Option<String>,
+    /// Whether that service still lists exactly the tunnel's DNS address.
+    pub dns_ours: Option<bool>,
+}
+
+/// Every IPv4 network route in `netstat -rn -f inet` output, as (network,
+/// prefix length, interface). macOS shortens networks by dropping trailing
+/// zero octets (`0/1`, `128.0/1`, `198.18/15`); entries without a prefix
+/// (hosts, `default`) are left out.
+pub(crate) fn parse_routes4(netstat: &str) -> Vec<(Ipv4Addr, u8, String)> {
+    netstat
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let [destination, _gateway, _flags, netif, ..] = cols.as_slice() else { return None };
+            let (network, prefix) = destination.split_once('/')?;
+            let mut octets = [0u8; 4];
+            let parts: Vec<&str> = network.split('.').collect();
+            if parts.is_empty() || parts.len() > 4 {
+                return None;
+            }
+            for (slot, part) in octets.iter_mut().zip(&parts) {
+                *slot = part.parse().ok()?;
+            }
+            let prefix: u8 = prefix.parse().ok()?;
+            (prefix <= 32).then(|| (Ipv4Addr::from(octets), prefix, netif.to_string()))
+        })
+        .collect()
 }
 
 /// Name of the interface carrying the default route, via `runner`.
@@ -1046,6 +1136,85 @@ pub(crate) mod tests {
         // A second rollback does nothing.
         sys.rollback().unwrap();
         assert!(runner.take_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `netstat -rn -f inet` with both split routes on utun7, in macOS's
+    /// shortened notation.
+    const NETSTAT_OURS: &str = "Routing tables\n\nInternet:\n\
+        Destination        Gateway            Flags               Netif Expire\n\
+        0/1                198.18.0.1         UGSc                utun7       \n\
+        default            192.168.1.1        UGScg                 en0       \n\
+        127                127.0.0.1          UCS                   lo0       \n\
+        127.0.0.1          127.0.0.1          UH                    lo0       \n\
+        128.0/1            198.18.0.1         UGSc                utun7       \n\
+        198.18/15          link#24            UCS                 utun7      !\n\
+        192.168.1          link#11            UCS                   en0      !\n";
+
+    #[test]
+    fn ipv4_routes_are_read_in_the_short_notation() {
+        let routes = parse_routes4(NETSTAT_OURS);
+        let ours: Vec<_> = routes.iter().filter(|(_, _, netif)| netif == "utun7").map(|(n, p, _)| (n.to_string(), *p)).collect();
+        assert_eq!(ours, vec![("0.0.0.0".into(), 1), ("128.0.0.0".into(), 1), ("198.18.0.0".into(), 15)]);
+        // Hosts, `default` and classful entries without a prefix are not network routes.
+        assert!(!routes.iter().any(|(_, _, netif)| netif == "lo0"));
+        assert!(parse_routes4("1.2.3.4.5/8 x UGSc en0\n300/8 x UGSc en0\n10/40 x U en0\n").is_empty());
+    }
+
+    /// 14.4: whether TUN is in effect is read back from the routing table
+    /// and the DNS setting, never taken from what install recorded.
+    #[test]
+    fn verify_reads_routes_and_dns_back_from_the_system() {
+        let dir = temp_dir("verify");
+        let runner = runner_with_wifi();
+        let sys = system(&runner, &dir);
+        // Nothing installed: nothing to read back, and nothing is run.
+        assert_eq!(sys.verify().unwrap(), TunCheck::default());
+        assert!(runner.take_log().is_empty());
+
+        sys.install("en0").unwrap();
+        runner.take_log();
+        runner.reply("netstat -rn -f inet", NETSTAT_OURS);
+        let check = sys.verify().unwrap();
+        assert_eq!(runner.take_log(), vec!["netstat -rn -f inet", "networksetup -getdnsservers Wi-Fi"], "reads only");
+        assert!(check.installed);
+        assert_eq!(check.routes_present, vec!["0.0.0.0/1", "128.0.0.0/1"]);
+        assert!(check.routes_missing.is_empty());
+        assert_eq!((check.dns_service.as_deref(), check.dns_ours), (Some("Wi-Fi"), Some(true)));
+
+        // One route gone, the other moved to another interface; DNS changed by hand.
+        runner.reply(
+            "netstat -rn -f inet",
+            "Destination Gateway Flags Netif Expire\n0/1 192.168.1.1 UGSc en0\n128.1/16 198.18.0.1 UGSc utun7\n",
+        );
+        runner.set_dns_by_hand("Wi-Fi", &["1.1.1.1"]);
+        let check = sys.verify().unwrap();
+        assert!(check.routes_present.is_empty());
+        assert_eq!(check.routes_missing, vec!["0.0.0.0/1", "128.0.0.0/1"]);
+        assert_eq!(check.dns_ours, Some(false));
+
+        // A read that fails confirms nothing: an error, not "missing".
+        runner.fail("netstat -rn -f inet", "netstat: sysctl: Operation not permitted");
+        assert!(sys.verify().is_err());
+        sys.rollback().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_covers_the_ipv6_routes_when_ipv6_is_captured() {
+        let dir = temp_dir("verify6");
+        let runner = runner_with_wifi();
+        runner.reply("ifconfig utun7 inet6", IFCONFIG6_OURS);
+        let sys = system6(&runner, &dir);
+        sys.install("en0").unwrap();
+        // Replies match by prefix, later ones first: inet before inet6.
+        runner.reply("netstat -rn -f inet", NETSTAT_OURS);
+        runner.reply("netstat -rn -f inet6", NETSTAT6_OURS);
+        let check = sys.verify().unwrap();
+        assert_eq!(check.routes_present, vec!["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+        runner.reply("netstat -rn -f inet6", &NETSTAT6_OURS.replace("\n8000::/1 ", "\n8000::/2 "));
+        assert_eq!(sys.verify().unwrap().routes_missing, vec!["8000::/1"]);
+        sys.rollback().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

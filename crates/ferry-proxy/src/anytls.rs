@@ -1051,6 +1051,9 @@ impl Pool {
                 link.state.poolable.store(false, Ordering::SeqCst);
             }
             let assign = link.assign.clone();
+            // For the connection list: which server address this stream's
+            // session is on, and whether it was reused rather than dialled.
+            ferry_common::net::note_dial(link.state.peer, reused);
             assignment.reused = reused;
             assignment.link = Some(link);
             match assign.try_send(assignment) {

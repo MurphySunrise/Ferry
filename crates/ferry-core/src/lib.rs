@@ -4,11 +4,13 @@
 pub mod api;
 #[cfg(not(feature = "full"))]
 mod builtin;
+pub mod compat;
 pub mod config;
 pub mod core;
 pub mod dispatcher;
 #[cfg(feature = "full")]
 pub mod dns;
+pub mod features;
 pub mod fsutil;
 pub mod geoip;
 pub mod geosite;

@@ -14,9 +14,9 @@ pub mod session;
 pub use addr::{Host, Target};
 pub use config::ProxyConfig;
 pub use inbound::{InboundHandler, UdpAssociation};
-pub use net::{with_pinned_ip, Dialer, Resolver, SystemResolver};
+pub use net::{with_pinned_ip, DialNote, Dialer, Resolver, SystemResolver};
 pub use outbound::{BoxDatagram, Outbound, OutboundDatagram};
-pub use session::{InboundKind, Network, ProcessState, Session};
+pub use session::{InboundKind, Network, ProcessState, Session, Takeover};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 

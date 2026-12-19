@@ -597,7 +597,7 @@ async fn ipv6_fake_addresses_are_stable_reversible_and_survive() {
 // ---- 7.8 dual stack -------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dual_stack_waits_only_for_the_preferred_family() {
+async fn dual_stack_waits_at_most_the_grace_for_a_slow_family() {
     // (A delay, AAAA delay) in ms per name.
     let up = fake(|q| {
         let (a, aaaa) = match q.name.as_str() {
@@ -624,10 +624,10 @@ async fn dual_stack_waits_only_for_the_preferred_family() {
         (addrs, started.elapsed())
     };
 
-    // Preferred family first: back at once, without waiting for the other.
+    // Preferred family first: the other one gets the grace, no more.
     let (addrs, took) = timed(v4.clone(), "slow6.test").await;
     assert_eq!(addrs, vec![ip("10.0.0.1")]);
-    assert!(took < Duration::from_millis(250), "{took:?}");
+    assert!(took >= Duration::from_millis(290) && took < Duration::from_millis(800), "{took:?}");
     // Only the other family: it waits the grace, then goes without IPv4.
     let (addrs, took) = timed(v4.clone(), "slow4.test").await;
     assert_eq!(addrs, vec![ip("2001:db8::1")]);
@@ -640,7 +640,7 @@ async fn dual_stack_waits_only_for_the_preferred_family() {
     let v6 = Dns::new(cfg(true)).unwrap();
     let (addrs, took) = timed(v6.clone(), "slow4.test").await;
     assert_eq!(addrs, vec![ip("2001:db8::1")]);
-    assert!(took < Duration::from_millis(250), "{took:?}");
+    assert!(took >= Duration::from_millis(290) && took < Duration::from_millis(800), "{took:?}");
     let (addrs, _) = timed(v6.clone(), "plain.test").await;
     assert_eq!(addrs[0], ip("2001:db8::1"));
 
@@ -648,6 +648,46 @@ async fn dual_stack_waits_only_for_the_preferred_family() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(timed(v4.clone(), "slow6.test").await.0, vec![ip("10.0.0.1"), ip("2001:db8::1")]);
     assert_eq!(timed(v6.clone(), "slow4.test").await.0, vec![ip("2001:db8::1"), ip("10.0.0.1")]);
+}
+
+/// The first lookup of a name gets both families when they arrive close
+/// together. It used to return as soon as A was in and keep AAAA only if it
+/// had arrived first; an AAAA answer a millisecond behind was left out until
+/// the next lookup, so the first test of a proxy server's addresses missed
+/// its IPv6 ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_lookup_waits_briefly_for_the_other_family() {
+    let up = fake(|q| {
+        let aaaa = match q.name.as_str() {
+            "behind.test" => 15,
+            "silent6.test" => 5_000,
+            _ => 0,
+        };
+        let delay = if q.qtype == TYPE_A { 0 } else { aaaa };
+        (Reply::Addrs(vec![ip("10.0.0.1"), ip("2001:db8::1")], 300), delay)
+    })
+    .await;
+    let dns = Dns::new(DnsConfig {
+        nameservers: vec![up.udp()],
+        ipv6_policy: Some(Ipv6Policy::Direct),
+        dual_stack_grace_ms: 200,
+        ..base()
+    })
+    .unwrap();
+    let both = vec![ip("10.0.0.1"), ip("2001:db8::1")];
+    assert_eq!(dns.resolve("together.test").await.unwrap(), both);
+    assert_eq!(dns.resolve("behind.test").await.unwrap(), both, "AAAA 15 ms behind A is still taken");
+    assert_eq!(dns.resolve_proxy_server("behind2.test").await.unwrap(), both);
+
+    // An AAAA answer that does not come costs the grace once: the lookup
+    // goes out with A, and the next one (A now cached) does not wait again.
+    let started = Instant::now();
+    assert_eq!(dns.resolve("silent6.test").await.unwrap(), vec![ip("10.0.0.1")]);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(190) && took < Duration::from_millis(1500), "{took:?}");
+    let started = Instant::now();
+    assert_eq!(dns.resolve("silent6.test").await.unwrap(), vec![ip("10.0.0.1")]);
+    assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
 }
 
 // ---- 7.9 leak prevention -----------------------------------------------------------

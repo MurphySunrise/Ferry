@@ -23,6 +23,21 @@
 //   {"sysPartial":true}       one service no longer points at Ferry
 //   {"strictFail":true}       pf does not act on the rules (not in effect)
 //   {"strictStartFail":true}  strict mode cannot be set up: TUN does not start
+//
+// Per-feature state (`features` in /ferry/status: off, running, effective,
+// degraded, failed, recovering), derived from the above like the core does,
+// plus:
+//   {"tunRetry":true}         TUN cannot start (no network) and is retried
+//   {"tunRoutesMissing":true} a TUN route is no longer on the device
+//   {"serviceBroken":true}    the service is installed but does not answer
+//   {"mixedConflict":true}    the mixed port could not be bound
+//   {"features":{"dns":"failed","tun":null}}  force a feature into a state
+//                             (canned reason), null to stop forcing it;
+//                             {"features":null} stops forcing all
+//   {"preset":"good"}         everything as it should be: profile without
+//                             failing groups, providers, DNS findings
+//   {"conns":1500}            keep about that many live connections (0: the
+//                             usual few dozen); also MOCK_CONNS=1500
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -57,7 +72,18 @@ const runtime = {
   strictFail: false,
   strictStartFail: false,
   strictLeftover: false,
+  // Per-feature state.
+  sysError: null, // why the last enable failed (a 409, say)
+  sysEnabledAt: 0, // read back a few seconds after enabling, like the core's check,
+  sysReadAt: 0, // ... or at once when the GUI asks for the real state
+  tunStartedAt: 0,
+  tunRetry: false,
+  tunRoutesMissing: false,
+  serviceBroken: false,
+  mixedConflict: false,
+  good: false, // preset: hide the profile's deliberately broken parts
 };
+const forced = {}; // feature -> state, through /mock
 // The sockets the mock's "socket tables" hold that strict mode could steer.
 const steerable = [
   { program: 'zoom.us', proto: 'udp', local: '192.168.1.20:49980' },
@@ -412,15 +438,34 @@ function resolveChain(name) {
   return r.failure ? null : r.chain; // leaf first, like Clash
 }
 /** Who is behind a connection, with the states the core reports (8.8). */
+const PROCESS_PATHS = {
+  cargo: '/Users/dev/.cargo/bin/cargo', git: '/usr/bin/git',
+  'Google Chrome Helper': '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/131.0.6778.86/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper',
+  'Code Helper': '/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper',
+};
+const PIDS = Object.fromEntries(processes.filter(Boolean).map((name, i) => [name, 410 + i * 977]));
 function processFields() {
   const name = pick(processes);
-  const none = { process: '', processPath: '', processOrigin: '', processCandidates: [] };
-  if (name) return { ...none, process: name, processState: 'ok' };
+  const none = { process: '', processPath: '', processOrigin: '', processOriginPath: '', processCandidates: [], processPid: null };
+  if (name) {
+    const origin = name === 'Google Chrome Helper' && Math.random() < 0.3 ? { processOrigin: 'Google Chrome', processOriginPath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' } : {};
+    return { ...none, process: name, processState: 'ok', processPid: PIDS[name], processPath: PROCESS_PATHS[name] || `/Applications/${name}.app/Contents/MacOS/${name}`, ...origin };
+  }
   const roll = Math.random();
   if (roll < 0.45) return { ...none, processState: 'unknown' };
   if (roll < 0.75) return { ...none, processState: 'ambiguous', processCandidates: ['Discord Helper (5112)', 'node (6230)'] };
-  if (roll < 0.9) return { ...none, process: 'mDNSResponder', processState: 'denied' };
+  if (roll < 0.9) return { ...none, process: 'mDNSResponder', processState: 'denied', processPid: 187 };
   return { ...none, processState: 'skipped' };
+}
+const randIp = () => `${randInt(1, 223)}.${randInt(0, 255)}.${randInt(0, 255)}.${randInt(1, 254)}`;
+const hostPort = (ip, port) => (String(ip).includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`);
+/** Where the way out of a connection was dialled, as the core reports it (12.11). */
+function entryOf(node, destinationIP, port, udp) {
+  if (node === 'DIRECT') return udp ? '' : hostPort(destinationIP || randIp(), port);
+  const p = proxies[node];
+  if (!p) return '';
+  const ip = p.pool ? pick(p.pool) : `198.51.100.${(nodeNames.indexOf(node) * 13) % 250 + 1}`;
+  return hostPort(ip, p.type === 'Shadowsocks' ? 8388 : 443);
 }
 function newConnection() {
   const host = pick(hosts);
@@ -432,20 +477,39 @@ function newConnection() {
     : direct ? ['DIRECT'] : resolveChain(/openai/.test(host) ? 'AI 服务' : /netflix|ytimg/.test(host) ? '流媒体' : '节点选择');
   if (!chains) return null; // refused: never shows up as a connection
   const listenerFields = viaListener ? { inboundName: viaListener.name, specialProxy: viaListener.proxy } : { inboundName: '', specialProxy: '' };
+  // Under TUN a few sockets come in by strict mode's pf rule, from the
+  // physical interface's address rather than the tunnel's.
+  const steered = viaTun && runtime.strict.enabled && Math.random() < 0.3;
+  const v6 = viaTun && !steered && Math.random() < 0.12;
+  const sniffed = viaTun && Math.random() < 0.2;
+  const port = udp ? '443' : pick(['443', '443', '443', '80']);
+  const fake = v6 ? `fdfe:dcba:9876::${randInt(2, 4000).toString(16)}` : `198.18.${randInt(0, 3)}.${randInt(2, 250)}`;
+  const destinationIP = direct ? randIp() : sniffed ? randIp() : '';
+  const fields = processFields();
+  const type = viaTun ? 'Tun' : pick(['HTTP', 'Socks5']);
+  const phase = Math.random() < 0.03 ? 'connecting' : 'open';
   return {
     id: randomUUID(),
     metadata: {
       network: udp ? 'udp' : 'tcp',
-      type: viaTun ? 'Tun' : pick(['HTTP', 'Socks5']),
-      ipVersion: direct || viaTun ? 'IPv4' : '',
-      sourceIP: viaTun ? '198.18.0.1' : '127.0.0.1',
+      type,
+      ipVersion: viaTun ? (v6 ? 'IPv6' : 'IPv4') : direct ? 'IPv4' : '',
+      sourceIP: viaTun ? (steered ? '192.168.1.23' : v6 ? 'fdfe:dcba:9876::1' : '198.18.0.1') : '127.0.0.1',
       sourcePort: String(randInt(49152, 65535)),
-      destinationIP: direct ? `${randInt(1, 223)}.${randInt(0, 255)}.${randInt(0, 255)}.${randInt(1, 254)}` : '',
-      destinationPort: udp ? '443' : pick(['443', '443', '443', '80']),
-      host,
-      ...processFields(),
+      destinationIP,
+      destinationPort: port,
+      host: sniffed ? '' : host,
+      ...fields,
       ...listenerFields,
-      sniffHost: '',
+      sniffHost: sniffed ? host : '',
+      takeover: viaTun ? (steered ? 'tun-strict' : 'tun') : viaListener ? 'listener' : 'mixed',
+      inboundAddress: viaTun ? '' : viaListener ? viaListener.address : `127.0.0.1:${configs['mixed-port']}`,
+      controlSource: udp && type === 'Socks5' ? `127.0.0.1:${randInt(49152, 65535)}` : '',
+      originalDestination: viaTun ? hostPort(sniffed ? destinationIP : fake, port) : `${host}:${port}`,
+      remoteDestination: phase === 'open' ? entryOf(chains[0], destinationIP, port, udp) : '',
+      remoteReused: phase === 'open' && chains[0] !== 'DIRECT' && Math.random() < 0.4,
+      phase,
+      fallback: chains[0] === 'DIRECT' && chains.length > 1 && chains.includes('欧洲备用') ? '欧洲备用 的成员都测不通' : '',
     },
     upload: 0,
     download: 0,
@@ -459,6 +523,50 @@ function newConnection() {
 computeListeners();
 for (let i = 0; i < 14; i++) connections.push(newConnection());
 connections = connections.filter(Boolean);
+
+// ---- ended connections (12.15), like GET /ferry/connections/closed --------
+// The core keeps 250 closed, 200 failed or refused and 50 rejected.
+const ENDED_MAX = { closed: 250, failed: 200, rejected: 50 };
+const shelfOf = (outcome) => (['failed', 'refused'].includes(outcome) ? 'failed' : outcome === 'rejected' ? 'rejected' : 'closed');
+let ended = [];
+function endConnection(c, outcome, reason = '') {
+  ended.push({ ...c, end: new Date().toISOString(), outcome, reason });
+  for (const shelf of Object.keys(ENDED_MAX)) {
+    const on = ended.filter((e) => shelfOf(e.outcome) === shelf);
+    if (on.length > ENDED_MAX[shelf]) {
+      const drop = new Set(on.slice(0, on.length - ENDED_MAX[shelf]));
+      ended = ended.filter((e) => !drop.has(e));
+    }
+  }
+}
+/** A connection that never got going: refused, rejected or failed to dial. */
+function failedConnection() {
+  const c = newConnection();
+  if (!c) return;
+  const roll = Math.random();
+  const meta = { ...c.metadata, remoteDestination: '', remoteReused: false, phase: 'connecting' };
+  const to = (host) => ({ ...meta, host, sniffHost: '', originalDestination: meta.type === 'Tun' ? meta.originalDestination : `${host}:${meta.destinationPort}` });
+  if (roll < 0.35) {
+    endConnection({ ...c, metadata: to('store.steampowered.com'), chains: ['游戏'], rule: 'DOMAIN-SUFFIX', rulePayload: 'steampowered.com' }, 'refused',
+      groupStatus(proxies['游戏']).reason || '游戏 当前选中的成员不可用');
+  } else if (roll < 0.6) {
+    endConnection({ ...c, metadata: to(pick(['ads.example.com', 'tracker.example.net', 'telemetry.example.org'])), chains: ['REJECT', '广告拦截'], rule: 'GEOSITE', rulePayload: 'category-ads-all' }, 'rejected', '规则把它交给了 REJECT');
+  } else if (roll < 0.8) {
+    endConnection({ ...c, metadata: meta }, 'failed', pick([
+      `经 ${c.chains[0]} 连接失败：Connection refused (os error 61)`,
+      `经 ${c.chains[0]} 连接超时：10 秒内没有建立`,
+      `经 ${c.chains[0]} 连接失败：TLS handshake failed: invalid peer certificate: UnknownIssuer`,
+    ]));
+  } else if (roll < 0.9) {
+    endConnection({ ...c, metadata: { ...meta, host: '', sniffHost: '', destinationIP: '', type: 'Tun', takeover: 'tun', inboundAddress: '', inboundName: '', specialProxy: '', controlSource: '', sourceIP: '198.18.0.1', ipVersion: 'IPv4', originalDestination: '198.18.3.77:443' }, chains: [], rule: '', rulePayload: '' }, 'refused',
+      '目标是已过期的假地址（fake-ip），查不到它代表哪个域名；程序重新解析域名后即可连接');
+  } else {
+    endConnection({ ...c, metadata: to('unlisted.example'), chains: [], rule: '', rulePayload: '' }, 'refused', '没有规则匹配，配置里也没有兜底的 MATCH 规则');
+  }
+}
+for (let i = 0; i < 40; i++) failedConnection();
+/** How many live connections the mock keeps around (PUT /mock {"conns": n}). */
+let connTarget = Number(process.env.MOCK_CONNS || 0);
 
 const levels = ['debug', 'info', 'warning', 'error'];
 function logLine() {
@@ -528,8 +636,30 @@ setInterval(() => {
   if (blocked()) connections = [];
   else for (let i = randInt(0, 3); i > 0; i--) connections.push(newConnection());
   connections = connections.filter(Boolean);
-  connections = connections.filter(() => Math.random() > 0.07);
-  if (connections.length > 60) connections.splice(0, connections.length - 60);
+  if (connTarget > 0) {
+    // A big table: top it up and let a few percent end each second.
+    while (connections.length < connTarget) {
+      const c = newConnection();
+      if (!c) break;
+      connections.push(c);
+    }
+  }
+  const churn = connTarget > 0 ? 0.02 : 0.07;
+  connections = connections.filter((c) => {
+    if (Math.random() > churn) return true;
+    const roll = Math.random();
+    endConnection(c, roll < 0.1 ? 'error' : roll < 0.15 ? 'closedByRequest' : 'closed', roll < 0.1 ? '传输中断：Connection reset by peer (os error 54)' : roll < 0.15 ? '在界面里手动关闭' : '');
+    return false;
+  });
+  const cap = Math.max(60, connTarget);
+  if (connections.length > cap) connections.splice(0, connections.length - cap);
+  if (!blocked() && Math.random() < 0.3) failedConnection();
+  for (const c of connections) {
+    if (c.metadata.phase === 'connecting' && Math.random() < 0.5) {
+      c.metadata.phase = 'open';
+      c.metadata.remoteDestination = entryOf(c.chains[0], c.metadata.destinationIP, c.metadata.destinationPort, c.metadata.network === 'udp');
+    }
+  }
   let up = 0, down = 0;
   for (const c of connections) {
     const burst = Math.random() < 0.2 ? rand(50e3, 900e3) : rand(0, 20e3);
@@ -617,6 +747,12 @@ function setTun(enable) {
     return message;
   }
   runtime.strictStartError = null;
+  if (enable && runtime.tunRetry) {
+    const message = 'TUN 启动失败：没有默认路由（网络还没有连上）';
+    runtime.tun = { enabled: true, running: false, error: message };
+    return message;
+  }
+  if (enable && !runtime.tun.running) runtime.tunStartedAt = Date.now();
   runtime.tun = enable ? { enabled: true, running: true, device: 'utun7' } : { enabled: false, running: false };
   return null;
 }
@@ -723,7 +859,10 @@ function setConfig(value) {
   } else {
     const held = runtime.held;
     runtime.held = { sysProxy: false, tun: false };
-    if (held.sysProxy) runtime.sysProxy = true;
+    if (held.sysProxy) {
+      runtime.sysProxy = true;
+      runtime.sysEnabledAt = Date.now();
+    }
     if (held.tun) setTun(true);
   }
   profiles.forEach((p) => { p.active = value !== 'none' && p.id === 'p1'; });
@@ -764,6 +903,109 @@ function dnsView() {
   };
 }
 
+// ---- per-feature state, as the core reports it (features.rs) ----------------
+
+const fstate = (configured, state, reason = null, detail = null, checkedAgo = null) => ({ configured, state, reason, detail, checkedAgo });
+const CANNED = {
+  off: null,
+  running: '已启动，但还没有从系统读回确认（模拟）',
+  effective: null,
+  degraded: '读回发现有一部分没有生效（模拟）',
+  failed: '没能启动，需要处理（模拟）',
+  recovering: '暂时不可用，Ferry 会自动重试（模拟）',
+};
+const secondsSince = (t) => Math.floor((Date.now() - t) / 1000);
+const quoted = (list) => list.map((n) => `「${n}」`).join('、');
+function features() {
+  const out = {};
+  const port = configs['mixed-port'];
+  // Configuration.
+  if (runtime.config === 'none') out.config = fstate(false, 'off', '还没有选择订阅：所有连接都直连');
+  else if (blocked()) out.config = fstate(true, 'failed', `没有可用的配置，所有连接都会被拒绝：${BLOCKED_REASON}`);
+  else {
+    const problems = [];
+    if (runtime.config === 'error') problems.push(`最近一次载入失败，仍在使用之前的配置：${LOAD_ERROR.message}`);
+    if (!runtime.good) {
+      const refusing = groupOrder.filter((g) => route(g).failure);
+      const direct = groupOrder.filter((g) => route(g).fallback);
+      if (refusing.length) problems.push(`代理组${quoted(refusing)}现在没有可用的节点，经过的连接会被拒绝`);
+      if (direct.length) problems.push(`代理组${quoted(direct)}没有可用的节点，按失败策略改为直连`);
+    }
+    out.config = fstate(true, problems.length ? 'degraded' : 'effective', problems.join('；') || null, '内核正按这份配置分流');
+  }
+  // System proxy.
+  const sys = runtime;
+  if (sys.held.sysProxy && !sys.sysProxy) out.sysProxy = fstate(true, 'recovering', '现在没有可用的配置，接管系统代理只会让所有程序断网；配置恢复后自动开启');
+  else if (!sys.sysProxy) out.sysProxy = sys.sysError ? fstate(true, 'failed', sys.sysError) : fstate(false, 'off');
+  else if (sys.mixedConflict) out.sysProxy = fstate(true, 'failed', `系统代理指向的本地端口没有在监听，经系统代理的程序都连不上：端口 ${port} 无法监听（被占用）`);
+  else if (Date.now() - sys.sysEnabledAt < 5000 && sys.sysReadAt < sys.sysEnabledAt) out.sysProxy = fstate(true, 'running', '已接管，每项设置写入后都读回核对过；还没有重新读取系统的整体状态');
+  else {
+    const ago = secondsSince(sys.sysEnabledAt) % 30;
+    const detail = `读回：${sys.sysPartial ? 1 : 2}/2 个启用的网络服务指向 127.0.0.1:${port}`;
+    out.sysProxy = sys.sysPartial
+      ? fstate(true, 'degraded', '「USB 10/100/1000 LAN」只有部分代理指向 Ferry', detail, ago)
+      : fstate(true, 'effective', null, `${detail}；系统当前使用的代理也是它`, ago);
+  }
+  // TUN.
+  const t = runtime.tun;
+  const tunWanted = t.enabled || runtime.held.tun;
+  if (!tunWanted) out.tun = fstate(false, 'off', runtime.privileged ? null : '需要管理员权限：先在设置里安装服务');
+  else if (!t.running && runtime.held.tun) out.tun = fstate(true, 'recovering', '现在没有可用的配置，接管全部流量只会让所有程序断网；配置恢复后自动开启');
+  else if (!t.running && !runtime.privileged) out.tun = fstate(true, 'failed', 'TUN 模式需要管理员权限：请先在设置里安装服务');
+  else if (!t.running && runtime.tunRetry && !runtime.strictStartError) out.tun = fstate(true, 'recovering', `${t.error || '虚拟网卡没有运行'}；每 10 秒自动重试`);
+  else if (!t.running) out.tun = fstate(true, 'failed', t.error || '虚拟网卡没有运行');
+  else if (Date.now() - runtime.tunStartedAt < 5000) out.tun = fstate(true, 'running', 'utun7 已创建；路由和 DNS 还没有从系统读回确认');
+  else if (runtime.tunRoutesMissing) out.tun = fstate(true, 'degraded', '路由 128.0.0.0/1 不在 utun7 上了', '读回：1 条接管路由在 utun7 上，「Wi-Fi」的 DNS 指向 Ferry', secondsSince(runtime.tunStartedAt) % 10);
+  else out.tun = fstate(true, 'effective', null, '读回：2 条接管路由在 utun7 上，「Wi-Fi」的 DNS 指向 Ferry', secondsSince(runtime.tunStartedAt) % 10);
+  // Strict mode.
+  const v = strictView();
+  const tunState = out.tun.state;
+  const leftover = v.leftover ? '；上次的防火墙规则还在，这些流量可能发不出去' : '';
+  if (!v.enabled) out.strict = v.leftover ? fstate(false, 'degraded', '上次留下的严格模式防火墙规则还在，但虚拟网卡没有运行，这些流量可能发不出去；关闭 TUN 可以移除') : fstate(false, 'off');
+  else if (!out.tun.configured) out.strict = fstate(true, 'off', 'TUN 开启后才会起作用');
+  else if (runtime.strictStartError) out.strict = fstate(true, 'failed', runtime.strictStartError);
+  else if (tunState === 'recovering') out.strict = fstate(true, 'recovering', `TUN 没有运行，恢复后再生效${leftover}`);
+  else if (tunState === 'off' || tunState === 'failed') out.strict = fstate(true, 'failed', `TUN 没有运行${leftover}`);
+  else if (!v.inEffect) out.strict = fstate(true, 'recovering', `${v.error || '系统防火墙没有确认这些规则'}；每秒重试`, null, v.checkedAgo);
+  else out.strict = fstate(true, 'effective', null, v.rules ? `pf 读回一致：${v.rules} 条规则，${v.sockets.length} 个连接端口` : 'pf 读回一致；现在没有要导入的流量', v.checkedAgo);
+  // Listeners.
+  if (runtime.mixedConflict) out.listeners = fstate(true, 'failed', `混合端口没有起来：端口 ${port} 无法监听：Address already in use（可能被别的代理软件占用）`);
+  else {
+    const list = blocked() || runtime.config === 'none' ? [] : computeListeners().filter((l) => (l.enabled || l.state === 'unsupported') && !(runtime.good && l.state !== 'running'));
+    const problems = [];
+    for (const l of list) {
+      if (l.state !== 'running') problems.push(`「${l.name}」没有启动：${l.error || l.state}`);
+      else if (l.proxyProblem && !runtime.good) problems.push(`「${l.name}」的代理现在不能用（${l.proxyProblem}），连接会被拒绝`);
+    }
+    const bound = list.filter((l) => l.state === 'running').length;
+    out.listeners = fstate(true, problems.length ? 'degraded' : 'effective', problems.join('；') || null,
+      list.length ? `混合端口 ${port} 和 ${bound}/${list.length} 个独立端口已绑定` : `混合端口 ${port} 已绑定`);
+  }
+  // DNS.
+  const findings = runtime.config === 'ok' || runtime.config === 'error' ? DNS_FINDINGS.length : 0;
+  out.dns = findings && !runtime.good
+    ? fstate(true, 'degraded', `${findings} 项 DNS 设置没有按写的生效`)
+    : fstate(true, 'effective', null, '按订阅的 dns 设置工作，已在应答查询');
+  // Proxy providers.
+  const plist = blocked() || runtime.config === 'none' ? [] : providers.filter((p) => !runtime.good || p.usable);
+  if (!plist.length) out.providers = fstate(false, 'off');
+  else {
+    const usable = plist.reduce((sum, p) => sum + p.usable, 0);
+    const problems = plist.filter((p) => !p.usable).map((p) => `「${p.name}」没有可用节点（${p.lastError || p.loadError || '节点都不可用'}）`);
+    out.providers = fstate(true, problems.length ? 'degraded' : 'effective', problems.join('；') || null, `${plist.length} 个节点集，共 ${usable} 个可用节点`);
+  }
+  // The privileged service.
+  if (runtime.privileged) out.service = fstate(true, 'effective', null, '内核正以管理员权限运行（就是已安装的系统服务）');
+  else if (runtime.serviceBroken) out.service = fstate(true, 'failed', '系统服务已安装，但现在应答的内核没有管理员权限：服务可能没有在运行，可以卸载后重新安装');
+  else out.service = fstate(false, 'off');
+
+  for (const [key, state] of Object.entries(forced)) {
+    const was = out[key];
+    out[key] = fstate(state === 'off' ? false : was?.configured ?? true, state, CANNED[state], state === 'effective' ? '（模拟）读回一致' : null, state === 'off' ? null : 3);
+  }
+  return out;
+}
+
 function status() {
   const config = {
     state: runtime.config === 'error' ? 'ok' : runtime.config,
@@ -776,6 +1018,7 @@ function status() {
   };
   return {
     config,
+    features: features(),
     version: '0.1.0',
     uptime: Math.round((Date.now() - STARTED) / 1000),
     privileged: runtime.privileged,
@@ -888,7 +1131,19 @@ async function handle(req, res) {
   if (seg[0] === 'connections') {
     if (method === 'GET') return send(res, 200, snapshot());
     if (method === 'DELETE') {
-      connections = seg[1] ? connections.filter((c) => c.id !== seg[1]) : [];
+      const reason = seg[1] ? '在界面里手动关闭' : '在界面里关闭全部';
+      connections = connections.filter((c) => {
+        if (seg[1] && c.id !== seg[1]) return true;
+        endConnection(c, 'closedByRequest', reason);
+        return false;
+      });
+      return send(res, 204);
+    }
+  }
+  if (seg[0] === 'ferry' && seg[1] === 'connections' && seg[2] === 'closed') {
+    if (method === 'GET') return send(res, 200, { connections: [...ended].reverse() });
+    if (method === 'DELETE') {
+      ended = [];
       return send(res, 204);
     }
   }
@@ -906,6 +1161,7 @@ async function handle(req, res) {
     }
     if (sub === 'GET /sysproxy') {
       await later(300); // a few dozen networksetup calls
+      if (runtime.sysProxy) runtime.sysReadAt = Date.now(); // kept as evidence, like the core
       return send(res, 200, sysproxyView());
     }
     if (sub === 'PUT /sysproxy') {
@@ -916,6 +1172,7 @@ async function handle(req, res) {
         return fail(res, 400, `现在没有可用的配置（${BLOCKED_REASON}），系统代理先不开启；配置恢复后会自动开启`);
       }
       if (enable && runtime.sysHeld && !body.force && !runtime.sysForced) {
+        runtime.sysError = '系统代理已被其他程序占用：「Wi-Fi」的HTTP 代理指向 10.0.0.2:3128';
         return fail(res, 409, '系统代理已被其他程序占用：「Wi-Fi」的HTTP 代理指向 10.0.0.2:3128。Ferry 没有改动任何设置；确认要接管的话请选择强制接管，Ferry 退出时会把它们恢复成现在的样子');
       }
       await later(400);
@@ -925,6 +1182,8 @@ async function handle(req, res) {
         runtime.sysForced = false; // restored: the other program's settings are back
         runtime.sysPartial = false;
       }
+      if (enable && !runtime.sysProxy) runtime.sysEnabledAt = Date.now();
+      runtime.sysError = null;
       runtime.sysProxy = enable;
       return send(res, 204);
     }
@@ -1015,8 +1274,58 @@ async function handle(req, res) {
       }
     }
     if (sub === 'GET /profiles') return send(res, 200, profiles);
-    if (sub === 'POST /profiles') {
+    // Compatibility check (see compatReport at the end of this file).
+    if (sub === 'POST /profiles/check') {
       const body = await readJson(req);
+      if (body.id) {
+        const target = profiles.find((p) => p.id === body.id);
+        if (!target) return fail(res, 404, '没有这个订阅');
+        if (!body.update) {
+          await later(300);
+          return send(res, 200, { report: compatReport(target.id === 'p1' ? 'warning' : 'clean'), stage: null });
+        }
+        if (!target.url) return fail(res, 400, '这个订阅是从本地文件导入的，没有地址可更新');
+        await later(900);
+        const kind = target.id === 'p1' ? 'update-new' : target.id === 'p2' ? 'update-same' : 'clean';
+        const stage = randomUUID();
+        compatStaged.set(stage, { kind, target: target.id });
+        return send(res, 200, { report: compatReport(kind), stage });
+      }
+      if (!body.url && !body.content) return fail(res, 400, '需要订阅地址、配置内容或订阅 id');
+      await later(body.url ? 900 : 200);
+      let kind = 'clean';
+      if (body.url) kind = /block/i.test(body.url) ? 'blocking' : /clean/i.test(body.url) ? 'clean' : 'warning';
+      else if (!/^\s*(proxies|rules|proxy-groups)\s*:/m.test(body.content)) kind = 'unreadable';
+      else if (/hysteria|tuic|wireguard|relay/i.test(body.content)) kind = 'warning';
+      const stage = kind === 'blocking' || kind === 'unreadable' ? null : randomUUID();
+      if (stage) compatStaged.set(stage, { kind, body });
+      return send(res, 200, { report: compatReport(kind), stage });
+    }
+    if (sub === 'POST /profiles' && (await bodyOf(req)).stage) {
+      const body = await bodyOf(req);
+      const staged = compatStaged.get(body.stage);
+      if (!staged || staged.target) return fail(res, 400, '检查结果已过期（保留 15 分钟），请重新检查');
+      if (staged.kind === 'warning' && !body.accept) return fail(res, 409, 'mock: 这份配置有兼容性问题，确认后才能导入');
+      compatStaged.delete(body.stage);
+      await later(300);
+      const source = staged.body;
+      let name = body.name || source.name;
+      if (!name && source.url) {
+        try { name = new URL(source.url).hostname; } catch { name = '未命名'; }
+      }
+      const profile = {
+        id: randomUUID().slice(0, 8),
+        name: name || '未命名',
+        url: source.url ?? null,
+        updatedAt: new Date().toISOString(),
+        nodeCount: source.content ? (source.content.match(/^\s*-\s*\{?\s*name:/gm) || []).length : randInt(8, 80),
+        active: false,
+      };
+      profiles.push(profile);
+      return send(res, 200, { ...profile, report: compatReport(staged.kind) });
+    }
+    if (sub === 'POST /profiles') {
+      const body = await bodyOf(req);
       if (!body.url && !body.content) return fail(res, 400, '需要订阅链接或配置内容');
       await later(body.url ? 900 : 100);
       let name = body.name;
@@ -1046,9 +1355,20 @@ async function handle(req, res) {
       }
       if (method === 'POST' && seg[3] === 'update') {
         if (!profile.url) return fail(res, 400, '本地配置没有订阅链接，无法更新');
-        await later(900);
+        const body = await readJson(req).catch(() => ({}));
+        let kind = 'clean';
+        if (body?.stage) {
+          const staged = compatStaged.get(body.stage);
+          if (!staged || staged.target !== profile.id) return fail(res, 400, '检查结果已过期（保留 15 分钟），请重新检查');
+          if (staged.kind === 'update-new' && !body.accept) return fail(res, 409, 'mock: 这次更新带来新的兼容性问题，确认后才能更新');
+          compatStaged.delete(body.stage);
+          kind = staged.kind;
+          await later(300);
+        } else {
+          await later(900);
+        }
         profile.updatedAt = new Date().toISOString();
-        return send(res, 200, profile);
+        return send(res, 200, { ...profile, report: compatReport(kind) });
       }
       if (method === 'DELETE' && seg.length === 3) {
         profiles = profiles.filter((p) => p !== profile);
@@ -1061,8 +1381,16 @@ async function handle(req, res) {
   if (route === 'PUT /mock') {
     const body = await readJson(req);
     if (body.privileged !== undefined) runtime.privileged = !!body.privileged;
-    for (const key of ['sysHeld', 'sysPartial', 'strictFail', 'strictStartFail', 'strictLeftover']) {
+    for (const key of ['sysHeld', 'sysPartial', 'strictFail', 'strictStartFail', 'strictLeftover', 'tunRetry', 'tunRoutesMissing', 'serviceBroken', 'mixedConflict']) {
       if (body[key] !== undefined) runtime[key] = !!body[key];
+    }
+    if (body.preset !== undefined) runtime.good = body.preset === 'good';
+    if (body.conns !== undefined) connTarget = Math.max(0, Number(body.conns) || 0);
+    if (body.features === null) for (const key of Object.keys(forced)) delete forced[key];
+    for (const [key, state] of Object.entries(body.features || {})) {
+      if (state === null) delete forced[key];
+      else if (['off', 'running', 'effective', 'degraded', 'failed', 'recovering'].includes(state)) forced[key] = state;
+      else return fail(res, 400, `未知的状态：${state}`);
     }
     if (body.config !== undefined) {
       if (!['ok', 'none', 'error', 'blocked'].includes(body.config)) return fail(res, 400, 'config 只能是 ok、none、error 或 blocked');
@@ -1072,6 +1400,82 @@ async function handle(req, res) {
   }
 
   fail(res, 404, `No route for ${method} ${path}`);
+}
+
+// ---- compatibility report -------------------------------------------------
+// What /ferry/profiles/check answers, in the core's shape (compat.rs). The
+// kind is chosen from the request: a URL with "block" is refused, one with
+// "clean" has nothing to decide, any other URL has warnings; file content
+// with hysteria/tuic/relay has warnings. Updating 主力订阅 brings new
+// problems (asks first); 备用线路 only old ones (updates at once).
+const compatStaged = new Map();
+/** The request's JSON body, read once (two handlers look at it). */
+async function bodyOf(req) {
+  if (!('ferryBody' in req)) req.ferryBody = await readJson(req);
+  return req.ferryBody;
+}
+const COMPAT_CATEGORIES = [
+  ['nodes', '13.1', '节点加载'], ['protocols', '13.2', '不支持的协议'], ['fields', '13.3', '不生效的设置项'],
+  ['rules', '13.4', '未生效的规则'], ['references', '13.5', '缺失的代理组、节点集'], ['empty-groups', '13.6', '空代理组'],
+  ['cycles', '13.7', '循环引用'], ['dns', '13.8', 'DNS 设置'], ['ports', '13.9', '端口冲突'],
+  ['direct', '13.10', '可能意外直连'], ['outage', '13.11', '可能导致断网'],
+].map(([key, item, title]) => ({ key, item, title }));
+
+function compatReport(kind) {
+  const item = (category) => COMPAT_CATEGORIES.find((c) => c.key === category).item;
+  const f = (severity, category, message, extra = {}) => ({ severity, category, item: item(category), message, ...extra });
+  const names = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix} ${String(i + 1).padStart(2, '0')}`);
+  let findings = [];
+  let summary = { nodesDeclared: 86, nodesLoaded: 86, providers: 0, providerNodes: 0, providerNodesLoaded: 0, groups: 9, groupsEmpty: 0, rules: 1240, rulesSkipped: 0, rulesRefusing: 0 };
+  if (kind === 'unreadable') {
+    summary = { nodesDeclared: 0, nodesLoaded: 0, providers: 0, providerNodes: 0, providerNodesLoaded: 0, groups: 0, groupsEmpty: 0, rules: 0, rulesSkipped: 0, rulesRefusing: 0 };
+    findings = [f('blocking', 'fields', '配置无法读取，不会生效：内容不是 Clash 格式的配置（第 1 行：顶层不是键值表）')];
+  } else if (kind === 'blocking') {
+    summary = { ...summary, nodesDeclared: 24, nodesLoaded: 0, groupsEmpty: 9, rulesRefusing: 1240 };
+    findings = [
+      f('blocking', 'outage', '这份配置不会启用：配置里的 24 个节点一个都用不了，例如：hysteria2 协议或它的某个选项暂不支持；也没有任何规则能让连接出去，启用它只会让所有连接被拒绝'),
+      f('warning', 'protocols', '不支持 hysteria2 协议：24 个节点用不了；它们不会被选用，也不会改成直连', { location: 'proxies', items: names('香港 Hy2', 24) }),
+      f('warning', 'empty-groups', '代理组 节点选择 没有可用成员：香港 Hy2 01 等 24 个成员用不了（hysteria2 协议或它的某个选项暂不支持）；发往它的连接会被拒绝（失败策略可以在代理页修改）', { location: 'proxy-groups › 节点选择' }),
+      f('info', 'fields', '这些设置由 Ferry 自己的设置决定（设置页），配置里写的不生效', { location: '顶层', items: ['mixed-port', 'mode', 'log-level'] }),
+    ];
+  } else if (kind === 'warning' || kind === 'update-new' || kind === 'update-same') {
+    summary = { nodesDeclared: 86, nodesLoaded: 74, providers: 1, providerNodes: 12, providerNodesLoaded: 10, groups: 11, groupsEmpty: 1, rules: 1240, rulesSkipped: 3, rulesRefusing: 2 };
+    findings = [
+      f('warning', 'nodes', '1 个节点的写法无法读取，已跳过', { location: 'proxies', items: ['第 37 个节点无法解析，已跳过：invalid port: "abc"'] }),
+      f('info', 'nodes', '节点集 自建 用的是之前的内容：下载失败（服务器返回 404 Not Found）', { location: 'proxy-providers › 自建' }),
+      f('warning', 'protocols', '不支持 hysteria2 协议：8 个节点用不了；它们不会被选用，也不会改成直连', { location: 'proxies', items: names('香港 Hy2', 8) }),
+      f('warning', 'protocols', 'vless 协议或它的某个选项暂不支持（flow `xtls-rprx-vision` is not supported yet）：3 个节点用不了；它们不会被选用，也不会改成直连', { location: 'proxies', items: names('日本 Vision', 3) }),
+      f('warning', 'fields', 'hosts 里的静态解析不生效，这些域名会按 DNS 正常解析', { location: 'hosts' }),
+      f('info', 'fields', '这些设置由 Ferry 自己的设置决定（设置页），配置里写的不生效', { location: '顶层', items: ['mixed-port', 'allow-lan', 'mode', 'log-level', 'external-controller'] }),
+      f('info', 'fields', '节点设置 client-fingerprint 不生效（74 个节点）', { location: 'proxies', items: names('香港', 30), count: 74 }),
+      f('info', 'fields', '代理组的测速设置 lazy 不生效，按 Ferry 的默认方式测速', { location: 'proxy-groups', items: ['自动选择', '故障转移'] }),
+      f('warning', 'rules', '不支持 IP-ASN 类型的规则：3 条规则不生效，命中它们的连接交给后面的规则', { items: ['rules #212：IP-ASN,13335,节点选择', 'rules #213：IP-ASN,15169,节点选择', 'rules #214：IP-ASN,32934,节点选择'] }),
+      f('info', 'rules', '还没有 GeoIP 数据库（会自动下载）：下载完成前 GEOIP 规则匹配不到，这些连接按后面的规则走'),
+      f('warning', 'references', '规则指向的 Disney 在配置里没有（不是节点也不是代理组）：2 条规则命中的连接会被拒绝', { items: ['rules #88：DOMAIN-SUFFIX,disneyplus.com,Disney', 'rules #89：DOMAIN-SUFFIX,bamgrid.com,Disney'] }),
+      f('warning', 'empty-groups', '代理组 Hysteria 专线 没有可用成员：香港 Hy2 01 等 8 个成员用不了（hysteria2 协议或它的某个选项暂不支持）；发往它的连接会被拒绝（失败策略可以在代理页修改）', { location: 'proxy-groups › Hysteria 专线' }),
+      f('info', 'dns', 'DNS：listen 不生效：Ferry 只在 TUN 模式里应答 DNS（listen 0.0.0.0:1053）', { location: 'dns' }),
+      f('warning', 'dns', 'DNS：enhanced-mode 只支持 fake-ip，这项设置不生效（redir-host）', { location: 'dns' }),
+      f('info', 'ports', '配置写的 mixed-port 7890 不生效，Ferry 的混合端口是设置里的 9790', { location: 'mixed-port' }),
+      f('info', 'direct', '代理组 故障转移 的代理成员都不可用时会改走直连（配置把直连列为后备）', { location: 'proxy-groups › 故障转移' }),
+      f('info', 'direct', '兜底规则是 MATCH,DIRECT：没有匹配到其他规则的连接都直连', { location: 'rules #1240' }),
+    ];
+    if (kind === 'update-new') {
+      findings.push(f('warning', 'direct', '代理组 自动选择 是自动测速组，成员里有直连（DIRECT）：它可能自己选中直连', { location: 'proxy-groups › 自动选择', new: true }));
+      findings.push(f('warning', 'cycles', '代理组 欧洲备用 和 德国自动 互相引用（可能经过其他代理组），已把 德国自动 从 欧洲备用 的成员里去掉', { location: 'proxy-groups › 欧洲备用', new: true }));
+    }
+  } else {
+    findings = [
+      f('info', 'fields', '这些设置由 Ferry 自己的设置决定（设置页），配置里写的不生效', { location: '顶层', items: ['mixed-port', 'mode'] }),
+      f('info', 'rules', '还没有 GeoIP 数据库（会自动下载）：下载完成前 GEOIP 规则匹配不到，这些连接按后面的规则走'),
+    ];
+  }
+  const order = COMPAT_CATEGORIES.map((c) => c.key);
+  const rank = { blocking: 0, warning: 1, info: 2 };
+  findings.sort((a, b) => order.indexOf(a.category) - order.indexOf(b.category) || rank[a.severity] - rank[b.severity]);
+  const counts = { blocking: 0, warning: 0, info: 0 };
+  for (const x of findings) counts[x.severity]++;
+  const verdict = counts.blocking ? 'blocking' : counts.warning ? 'warning' : 'ok';
+  return { verdict, counts, summary, categories: COMPAT_CATEGORIES, findings };
 }
 
 // MOCK_LOG=1 prints one line per request, with the caller's Origin: a quick

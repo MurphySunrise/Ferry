@@ -1,7 +1,7 @@
 //! Stored profiles (subscriptions) and the HTTP client that downloads them.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
@@ -195,7 +195,42 @@ impl ProfileMeta {
 pub struct ProfileStore {
     dir: PathBuf,
     index: Mutex<Vec<ProfileMeta>>,
+    /// Profiles checked and not stored yet, by token (see [`Staged`]).
+    staged: Mutex<Vec<(String, Staged)>>,
 }
+
+/// Profile text that was checked (`POST /ferry/profiles/check`) and is kept
+/// for a while, so that importing it once the user has seen the report
+/// stores exactly what was checked, without downloading it again.
+pub struct Staged {
+    pub content: String,
+    pub info: SubscriptionInfo,
+    pub url: Option<String>,
+    pub name: Option<String>,
+    /// The profile this is new content for (an update); `None`: an import.
+    pub target: Option<String>,
+    /// What the check downloaded for its providers and rule sets.
+    pub fetched: crate::providers::Fetched,
+    at: Instant,
+}
+
+impl Staged {
+    pub fn new(
+        content: String,
+        info: SubscriptionInfo,
+        url: Option<String>,
+        name: Option<String>,
+        target: Option<String>,
+        fetched: crate::providers::Fetched,
+    ) -> Staged {
+        Staged { content, info, url, name, target, fetched, at: Instant::now() }
+    }
+}
+
+/// How long a checked profile waits for the user.
+const STAGE_TTL: Duration = Duration::from_secs(15 * 60);
+/// At most this many are kept; the oldest goes first.
+const MAX_STAGED: usize = 4;
 
 impl ProfileStore {
     pub fn open(dir: &Path) -> Result<ProfileStore> {
@@ -204,7 +239,33 @@ impl ProfileStore {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(_) => Vec::new(),
         };
-        Ok(ProfileStore { dir: dir.to_path_buf(), index: Mutex::new(index) })
+        Ok(ProfileStore { dir: dir.to_path_buf(), index: Mutex::new(index), staged: Mutex::new(Vec::new()) })
+    }
+
+    /// Keeps a checked profile and returns the token to import it with.
+    pub fn stage(&self, staged: Staged) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        self.restage(&token, staged);
+        token
+    }
+
+    /// Puts a staged profile back under its token (an import that the user
+    /// still has to confirm).
+    pub fn restage(&self, token: &str, staged: Staged) {
+        let mut list = self.staged.lock();
+        list.retain(|(_, s)| s.at.elapsed() < STAGE_TTL);
+        while list.len() >= MAX_STAGED {
+            list.remove(0);
+        }
+        list.push((token.to_string(), staged));
+    }
+
+    /// Takes the staged profile with this token, if it is still there.
+    pub fn take_staged(&self, token: &str) -> Option<Staged> {
+        let mut list = self.staged.lock();
+        list.retain(|(_, s)| s.at.elapsed() < STAGE_TTL);
+        let at = list.iter().position(|(t, _)| t == token)?;
+        Some(list.remove(at).1)
     }
 
     fn save_index(&self, index: &[ProfileMeta]) -> Result<()> {

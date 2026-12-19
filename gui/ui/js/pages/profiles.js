@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import { on, refreshStatus, state } from '../store.js';
 import { attempt, busy, confirmButton, emptyState, toast } from '../ui.js';
-import { clear, formatBytes, fullTime, h, relTime } from '../util.js';
+import { clear, formatBytes, fullTime, h, icon, relTime } from '../util.js';
 
 /** Subscription links carry a token; show only where they point. */
 function sourceOf(profile) {
@@ -129,6 +129,142 @@ function providerRow(provider, reload) {
   );
 }
 
+// ---- compatibility report ---------------------------------------------------
+//
+// The core checks a profile before it is used (POST /ferry/profiles/check)
+// and answers with a report: blocking findings (it cannot be used),
+// warnings (the user decides) and information. Shown on import and update;
+// a profile with warnings is imported only after "仍然导入".
+
+const SEVERITY = {
+  blocking: { tone: 'bad', label: '严重' },
+  warning: { tone: 'warn', label: '警告' },
+  info: { tone: '', label: '提示' },
+};
+
+/** Calls the API; on failure shows the message and resolves to null. */
+async function call(method, path, body) {
+  try {
+    return await api(method, path, body);
+  } catch (error) {
+    toast(error?.message || String(error), 'error');
+    return null;
+  }
+}
+
+const newProblems = (report) => report.findings.filter((f) => f.new && f.severity !== 'info').length;
+
+/** The numbers at the top: nodes, providers, groups, rules. */
+function statsLine(summary) {
+  const s = summary || {};
+  const parts = [];
+  if (s.nodesDeclared) parts.push(`节点 ${s.nodesLoaded} / ${s.nodesDeclared} 可用`);
+  if (s.providers) parts.push(`节点集 ${s.providers} 个，节点 ${s.providerNodesLoaded} / ${s.providerNodes} 可用`);
+  if (s.groups) parts.push(`代理组 ${s.groups} 个${s.groupsEmpty ? `（${s.groupsEmpty} 个没有可用成员）` : ''}`);
+  if (s.rules || s.rulesSkipped) {
+    const notes = [s.rulesSkipped ? `${s.rulesSkipped} 条未生效` : '', s.rulesRefusing ? `${s.rulesRefusing} 条会拒绝连接` : ''].filter(Boolean);
+    parts.push(`规则 ${s.rules} 条${notes.length ? `（${notes.join('，')}）` : ''}`);
+  }
+  return parts;
+}
+
+function verdictText(report, mode) {
+  const c = report.counts;
+  if (report.verdict === 'blocking') {
+    const keep = mode === 'update' ? '仍在使用原来的版本。' : mode === 'view' ? '' : '没有保存。';
+    return { tone: 'bad', text: `有 ${c.blocking} 个严重问题，这份配置不能启用。${keep}` };
+  }
+  if (mode === 'update' && newProblems(report)) {
+    return { tone: 'warn', text: `这次更新带来 ${newProblems(report)} 处新的兼容性问题（标“新”的）。用不了的部分会被拒绝，不会改成直连。确认后再更新。` };
+  }
+  if (report.verdict === 'warning') {
+    const ask = mode === 'import' ? '确认后再导入。' : '';
+    return { tone: 'warn', text: `有 ${c.warning} 处兼容性问题：这些部分不会照写的生效（用不了的会被拒绝，不会改成直连）。${ask}` };
+  }
+  return { tone: '', text: c.info ? `没有需要处理的问题，另有 ${c.info} 条提示。` : '没有发现兼容性问题。' };
+}
+
+function findingRow(f) {
+  const sev = SEVERITY[f.severity] || SEVERITY.info;
+  const total = f.count || f.items?.length || 0;
+  const items = f.items?.length
+    ? h('details', { class: 'compat-items' },
+      h('summary', { text: `涉及 ${total} 项${f.count ? `（列出前 ${f.items.length} 项）` : ''}` }),
+      h('div', { class: 'compat-item-list' }, f.items.map((item) => h('div', { class: 'compat-item', text: item }))))
+    : null;
+  return h('div', { class: `compat-finding ${f.severity}` },
+    h('span', { class: `dot ${sev.tone || 'none'}`, title: sev.label }),
+    h('div', { class: 'compat-body' },
+      h('div', { class: 'compat-msg' }, h('span', { text: f.message }), f.new ? h('span', { class: 'badge warn', text: '新' }) : null),
+      f.location ? h('div', { class: 'compat-loc', text: f.location }) : null,
+      items,
+    ),
+  );
+}
+
+/**
+ * The report as a panel. mode: 'import' | 'update' | 'view'. actions:
+ * { apply(button) } for import / update; close() always.
+ */
+function reportPanel(report, { title, subtitle, mode, apply, close }) {
+  const verdict = verdictText(report, mode);
+  const counts = report.counts;
+  const chips = [
+    counts.blocking ? h('span', { class: 'badge bad', text: `严重 ${counts.blocking}` }) : null,
+    counts.warning ? h('span', { class: 'badge warn', text: `警告 ${counts.warning}` }) : null,
+    counts.info ? h('span', { class: 'badge', text: `提示 ${counts.info}` }) : null,
+  ];
+  const titles = Object.fromEntries((report.categories || []).map((c) => [c.key, c]));
+  // A few problems are shown at once; more are folded into their items,
+  // whose headers carry the counts.
+  const fewProblems = counts.warning + counts.blocking <= 4;
+  const order = (report.categories || []).map((c) => c.key);
+  const groups = order
+    .map((key) => [key, report.findings.filter((f) => f.category === key)])
+    .filter(([, list]) => list.length)
+    .map(([key, list]) => {
+      const n = (sev) => list.filter((f) => f.severity === sev).length;
+      const serious = n('blocking') + n('warning');
+      const details = h('details', { class: 'compat-group' },
+        h('summary', {},
+          icon('chevron', 12),
+          h('span', { class: 'compat-item-no', text: titles[key]?.item || '' }),
+          h('span', { class: 'compat-group-title', text: titles[key]?.title || key }),
+          n('blocking') ? h('span', { class: 'badge bad', text: `严重 ${n('blocking')}` }) : null,
+          n('warning') ? h('span', { class: 'badge warn', text: `警告 ${n('warning')}` }) : null,
+          n('info') ? h('span', { class: 'badge', text: `提示 ${n('info')}` }) : null,
+          list.some((f) => f.new && f.severity !== 'info') ? h('span', { class: 'badge warn', text: '新' }) : null,
+        ),
+        h('div', { class: 'compat-findings' }, list.map(findingRow)),
+      );
+      // What needs a look is open; pure information stays folded.
+      const fresh = list.some((f) => f.new && f.severity !== 'info');
+      details.open = n('blocking') > 0 || fresh || (serious > 0 && fewProblems);
+      return details;
+    });
+
+  const actions = [];
+  if (apply && report.verdict !== 'blocking') {
+    const label = mode === 'update' ? '仍然更新' : '仍然导入';
+    const go = h('button', { class: 'btn primary', type: 'button', text: label, onClick: () => apply(go) });
+    actions.push(go);
+  }
+  actions.push(h('button', { class: 'btn', type: 'button', text: apply && report.verdict !== 'blocking' ? '取消' : '关闭', onClick: close }));
+
+  const stats = statsLine(report.summary);
+  return h('section', { class: 'panel compat', 'aria-label': '兼容性检查' },
+    h('div', { class: 'compat-head' },
+      h('div', { class: 'compat-title' }, h('span', { text: title }), subtitle ? h('span', { class: 'muted', text: subtitle }) : null),
+      h('div', { class: 'compat-chips' }, chips),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': '关闭', title: '关闭', onClick: close }, icon('close', 14)),
+    ),
+    h('div', { class: `note-bar ${verdict.tone}`, text: verdict.text }),
+    stats.length ? h('div', { class: 'compat-stats' }, stats.map((t) => h('span', { class: 'num', text: t }))) : null,
+    groups.length ? h('div', { class: 'compat-groups' }, groups) : null,
+    h('div', { class: 'compat-actions' }, actions),
+  );
+}
+
 export default {
   id: 'profiles',
   title: '订阅',
@@ -156,12 +292,14 @@ export default {
       }
       const body = { url };
       if (nameInput.value.trim()) body.name = nameInput.value.trim();
-      const ok = await busy(importButton, '导入中…', () => attempt(() => api('POST', '/ferry/profiles', body), '订阅已导入'));
-      if (ok) {
+      let host = url;
+      try {
+        host = new URL(url).hostname;
+      } catch { /* shown as typed */ }
+      await checkThenImport(importButton, body, body.name || host, () => {
         urlInput.value = '';
         nameInput.value = '';
-        load();
-      }
+      });
     });
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files[0];
@@ -169,16 +307,92 @@ export default {
       if (!file) return;
       const content = await file.text();
       const name = file.name.replace(/\.(ya?ml|txt)$/i, '');
-      const ok = await busy(fileButton, '导入中…', () => attempt(() => api('POST', '/ferry/profiles', { name, content }), `已导入 ${name}`));
-      if (ok) load();
+      await checkThenImport(fileButton, { name, content }, name);
     });
+
+    // The compatibility report of what is being imported or updated.
+    const reportBox = h('div', { class: 'compat-box', hidden: true });
+    function closeReport() {
+      clear(reportBox);
+      reportBox.hidden = true;
+    }
+    function showReport(panel) {
+      clear(reportBox);
+      reportBox.append(panel);
+      reportBox.hidden = false;
+      reportBox.scrollIntoView({ block: 'nearest' });
+    }
+
+    /** Checks first; a clean profile is imported at once, anything else
+     * is shown and imported only when the user says so. */
+    async function checkThenImport(button, body, label, onDone) {
+      closeReport();
+      const checked = await busy(button, '检查中…', () => call('POST', '/ferry/profiles/check', body));
+      if (!checked) return false;
+      const { report, stage } = checked;
+      const store = async (accept, btn) => {
+        const done = await busy(btn, '导入中…', () => call('POST', '/ferry/profiles', { stage, accept, name: body.name }));
+        if (!done) return false;
+        closeReport();
+        onDone?.();
+        toast(`已导入 ${done.name}`, 'ok');
+        await refreshStatus();
+        load();
+        return true;
+      };
+      if (report.verdict === 'ok' && stage) return store(false, button);
+      showReport(reportPanel(report, {
+        title: `导入「${label}」`,
+        subtitle: '兼容性检查',
+        mode: 'import',
+        apply: stage ? (btn) => store(true, btn) : null,
+        close: closeReport,
+      }));
+      return false;
+    }
+
+    /** An update: checked against the subscription as it is now. Problems
+     * the stored version already had need no new answer. */
+    async function checkThenUpdate(profile, button) {
+      closeReport();
+      const checked = await busy(button, '检查中…', () => call('POST', '/ferry/profiles/check', { id: profile.id, update: true }));
+      if (!checked) return;
+      const { report, stage } = checked;
+      const apply = async (accept, btn) => {
+        const done = await busy(btn, '更新中…', () => call('POST', `/ferry/profiles/${encodeURIComponent(profile.id)}/update`, { stage, accept }));
+        if (!done) return;
+        closeReport();
+        const left = done.report?.counts?.warning || 0;
+        toast(left ? `${profile.name} 已更新，仍有 ${left} 处兼容性问题（点“检查”查看）` : `${profile.name} 已更新`, 'ok');
+        await refreshStatus();
+        load();
+      };
+      if (report.verdict !== 'blocking' && !newProblems(report) && stage) {
+        await apply(false, button);
+        return;
+      }
+      showReport(reportPanel(report, {
+        title: `更新「${profile.name}」`,
+        subtitle: '兼容性检查',
+        mode: 'update',
+        apply: stage ? (btn) => apply(true, btn) : null,
+        close: closeReport,
+      }));
+    }
+
+    /** The stored profile's report, to look at. */
+    async function showStored(profile, button) {
+      const checked = await busy(button, '检查中…', () => call('POST', '/ferry/profiles/check', { id: profile.id }));
+      if (!checked) return;
+      showReport(reportPanel(checked.report, { title: profile.name, subtitle: '兼容性检查', mode: 'view', close: closeReport }));
+    }
 
     const listEl = h('div', { class: 'panel list' });
     // The active profile's proxy providers; hidden when it has none.
     const providersTitle = h('h2', { class: 'section-title', text: '节点集（当前订阅的 proxy-providers）' });
     const providersEl = h('div', { class: 'panel list' });
     const providersBox = h('section', { class: 'providers', hidden: true }, providersTitle, providersEl);
-    root.append(form, listEl, providersBox);
+    root.append(form, reportBox, listEl, providersBox);
 
     function row(profile) {
       const activate = h('button', {
@@ -193,13 +407,11 @@ export default {
       });
       const update = h('button', {
         class: 'btn small quiet', type: 'button', text: '更新',
-        onClick: async () => {
-          const ok = await busy(update, '更新中…', () => attempt(() => api('POST', `/ferry/profiles/${encodeURIComponent(profile.id)}/update`), `${profile.name} 已更新`));
-          if (ok) {
-            await refreshStatus();
-            load();
-          }
-        },
+        onClick: () => checkThenUpdate(profile, update),
+      });
+      const check = h('button', {
+        class: 'btn small quiet', type: 'button', text: '检查', title: '查看这份配置的兼容性检查结果',
+        onClick: () => showStored(profile, check),
       });
       const remove = confirmButton('删除', '确认删除', async () => {
         const ok = await attempt(() => api('DELETE', `/ferry/profiles/${encodeURIComponent(profile.id)}`));
@@ -250,6 +462,7 @@ export default {
         h('div', { class: 'row-actions' },
           profile.active ? h('span', { class: 'btn small slot', text: '启用' }) : activate,
           profile.url ? update : h('span', { class: 'btn small slot', text: '更新' }),
+          check,
           remove),
       );
     }
