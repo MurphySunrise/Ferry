@@ -880,7 +880,7 @@ async fn socks5_udp_is_offered_only_when_the_node_asks_for_it() {
 /// protocol as the client: these tests show self-consistency and the
 /// client's handling of situations a real server is hard to bring into. The
 /// checks against a real server are in `sing_box_tests`.
-mod anytls_server {
+pub(crate) mod anytls_server {
     use super::*;
     use crate::anytls::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -904,6 +904,11 @@ mod anytls_server {
         /// for; sing-box closes the stream on those.
         pub wrong_family_on_the_shared_stream: usize,
         pub sessions_ended: usize,
+        /// Every SYN: the session (numbered by its settings frame) and how
+        /// many streams that session had carried before.
+        pub syn_positions: Vec<(usize, usize)>,
+        /// Heart requests from the client.
+        pub heart_requests: usize,
     }
 
     #[derive(Clone, Default)]
@@ -921,6 +926,14 @@ mod anytls_server {
         pub die_after_replies: Option<usize>,
         /// Close a UoT stream whose request has not come after this long.
         pub uot_patience: Option<Duration>,
+        /// Close the session on this many SYNs that are not a session's first.
+        pub drop_reused_syns: Arc<std::sync::atomic::AtomicUsize>,
+        /// Close the session as soon as data (past the destination) comes on
+        /// a stream that is not the session's first.
+        pub die_on_reused_data: bool,
+        /// After a session's first stream ends, stop reading and answering
+        /// (but keep the connection open), like a server that hangs.
+        pub freeze_after_fin: bool,
         pub seen: Arc<Mutex<Seen>>,
     }
 
@@ -976,7 +989,11 @@ mod anytls_server {
             let kill = Arc::new(Notify::new());
             let mut buf = BytesMut::new();
             let mut settled = false;
-            let closed = Arc::new(AtomicBool::new(false));
+            let mut streams = 0usize;
+            let mut session_no = usize::MAX;
+            let mut stream_psh = 0usize;
+            // Whether the client has sent FIN for the stream being carried.
+            let mut closed = Arc::new(AtomicBool::new(false));
             loop {
                 let Some(frame) = take_frame(&mut buf) else {
                     tokio::select! {
@@ -991,7 +1008,11 @@ mod anytls_server {
                     CMD_SETTINGS => {
                         let text = String::from_utf8(frame.data.to_vec()).unwrap();
                         let theirs = text.lines().find_map(|l| l.strip_prefix("padding-md5=")).unwrap().to_owned();
-                        self.seen.lock().unwrap().settings.push(text);
+                        {
+                            let mut seen = self.seen.lock().unwrap();
+                            session_no = seen.settings.len();
+                            seen.settings.push(text);
+                        }
                         settled = true;
                         if let Some(alert) = self.alert {
                             send(&writer, CMD_ALERT, 0, alert.as_bytes()).await?;
@@ -1014,11 +1035,22 @@ mod anytls_server {
                     }
                     CMD_SYN => {
                         assert!(settled, "SYN before the settings");
+                        self.seen.lock().unwrap().syn_positions.push((session_no, streams));
+                        streams += 1;
+                        stream_psh = 0;
+                        if streams > 1 && self.drop_reused_syns.load(Ordering::SeqCst) > 0 {
+                            self.drop_reused_syns.fetch_sub(1, Ordering::SeqCst);
+                            // Gone with the request unread, as a server that
+                            // restarts at the wrong moment.
+                            let _ = writer.lock().await.shutdown().await;
+                            return Ok(());
+                        }
                         if let Some(reason) = self.refuse {
                             send(&writer, CMD_SYNACK, frame.stream, reason.as_bytes()).await?;
                             send(&writer, CMD_FIN, frame.stream, &[]).await?;
                             continue;
                         }
+                        closed = Arc::new(AtomicBool::new(false));
                         let (ours, theirs) = tokio::io::duplex(256 * 1024);
                         let (mut from_stream, into_stream) = tokio::io::split(ours);
                         *to_stream = Some(into_stream);
@@ -1042,6 +1074,11 @@ mod anytls_server {
                         });
                     }
                     CMD_PSH => {
+                        stream_psh += 1;
+                        if self.die_on_reused_data && streams > 1 && stream_psh > 1 {
+                            let _ = writer.lock().await.shutdown().await;
+                            return Ok(());
+                        }
                         if let Some(stream) = to_stream.as_mut() {
                             stream.write_all(&frame.data).await?;
                         }
@@ -1052,8 +1089,15 @@ mod anytls_server {
                         if let Some(mut stream) = to_stream.take() {
                             let _ = stream.shutdown().await;
                         }
+                        if self.freeze_after_fin {
+                            std::future::pending::<()>().await;
+                        }
                     }
                     CMD_HEART_RESPONSE => self.seen.lock().unwrap().heart_responses += 1,
+                    CMD_HEART_REQUEST => {
+                        self.seen.lock().unwrap().heart_requests += 1;
+                        send(&writer, CMD_HEART_RESPONSE, frame.stream, &[]).await?;
+                    }
                     CMD_WASTE => assert!(frame.data.iter().all(|b| *b == 0)),
                     other => panic!("command {other} from a client"),
                 }
@@ -1151,7 +1195,7 @@ fn anytls_node(port: u16, password: &str) -> Arc<dyn Outbound> {
     node(json!({
         "name": "at", "type": "anytls", "server": "127.0.0.1", "port": port, "password": password,
         "sni": "proxy.test", "skip-cert-verify": true, "udp": true,
-        // Accepted from Clash configs; sessions are not pooled.
+        // Accepted from Clash configs (client-fingerprint is not acted on).
         "client-fingerprint": "chrome", "idle-session-check-interval": 30, "idle-session-timeout": 30,
         "min-idle-session": 2, "alpn": ["h2", "http/1.1"],
     }))
@@ -1403,16 +1447,22 @@ async fn anytls_adopts_the_padding_scheme_the_server_sends() {
     let server = AnyTlsServer { scheme: Some(SCHEME), ..AnyTlsServer::new("p") };
     let out = anytls_node(anytls_serve(&server).await.port(), "p");
     // The first session starts with the built-in scheme and is sent the
-    // server's in the middle; the second starts with the server's.
+    // server's in the middle; it goes on, and is reused. A second session,
+    // needed while the first is busy, starts with the server's scheme.
     check_tcp(&out, &echo).await;
+    let busy = out.connect_tcp(&echo).await.unwrap();
     check_tcp(&out, &echo).await;
+    drop(busy);
     check_udp(&out, &[ip_target(udp_echo().await)]).await;
     let seen = server.seen.lock().unwrap();
     let digest = crate::crypto::hex(&crate::crypto::md5(&[SCHEME.as_bytes()]));
+    // (A session goes back to the pool a moment after its stream is dropped,
+    // so the UDP socket may or may not have found one idle.)
+    assert!(seen.settings.len() >= 2, "{:?}", seen.settings);
     assert!(seen.settings[0].ends_with("padding-md5=75cff2ad89aadf5e257059ee571ebe11"));
-    assert!(seen.settings[1].ends_with(&format!("padding-md5={digest}")), "{:?}", seen.settings);
-    assert!(seen.settings[2].ends_with(&format!("padding-md5={digest}")));
-    assert_eq!(seen.auth_padding, [30, 11, 11]);
+    assert!(seen.settings[1..].iter().all(|s| s.ends_with(&format!("padding-md5={digest}"))), "{:?}", seen.settings);
+    assert_eq!(seen.auth_padding[0], 30);
+    assert!(seen.auth_padding[1..].iter().all(|n| *n == 11), "{:?}", seen.auth_padding);
 }
 
 /// Forwards one connection to `server` and notes the plaintext length of

@@ -6,13 +6,27 @@
 //! all big-endian. A session starts with a settings frame; a stream is opened
 //! with SYN and its first data is the destination in SOCKS5 address form.
 //!
-//! Every connection gets a TLS connection and a session of its own, with one
-//! stream in it. Idle sessions are not kept for reuse, so the
-//! `idle-session-*` and `min-idle-session` options are accepted and unused.
+//! Sessions are reused the way the reference client (anytls-go, and mihomo's
+//! port of it) reuses them: a session carries one stream at a time. Opening a
+//! stream takes the most recently used idle session of the node, or opens a
+//! new one; when the stream ends the session goes back to the node's idle
+//! pool. Idle sessions are checked every `idle-session-check-interval`
+//! seconds: those idle longer than `idle-session-timeout` are closed, except
+//! the `min-idle-session` most recently used. One stream per session means a
+//! stream that is not being read holds back nobody but itself.
+//!
+//! A session is never handed out once its connection has ended, a write on
+//! it has failed or the server has sent an alert; idle sessions of a version 2
+//! server are also sent heart requests, and one that leaves a request
+//! unanswered is closed. Should a reused session turn out dead after a stream
+//! was put on it, but before any of the application's data went out and
+//! before the server sent any data for it, the stream is moved to a new
+//! session, once.
 //!
 //! A stream has no half-close: FIN ends both directions at once (the server
 //! drops what it still had to send). Shutting the write side down therefore
-//! sends nothing, and the stream ends when it is dropped.
+//! sends nothing; the stream ends, with a FIN, when it is dropped, after
+//! everything written to it has gone out.
 //!
 //! UDP rides on streams to [`UOT_MAGIC`], in sing-box's UDP-over-TCP version 2
 //! framing. Destinations given as addresses share one stream, each packet
@@ -26,21 +40,26 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ferry_common::{BoxDatagram, BoxStream, Dialer, Host, Outbound, OutboundDatagram, ProxyConfig, Target};
+use serde::de::Deserializer;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::sync::mpsc::OwnedPermit;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::time::Instant;
 
 use crate::crypto::{fast_random, hex, md5, sha256};
-use crate::transport::{check_target, invalid, lenient_bool, options, string_list, StreamOpts, Transport};
+use crate::tls::parse_fingerprint;
+use crate::transport::{check_target, invalid, lenient_bool, options, string_list, unsupported, StreamOpts, Transport};
 use crate::udp::{Connect, PerTargetDatagram};
 
 pub(crate) const CMD_WASTE: u8 = 0;
@@ -60,8 +79,6 @@ const HEADER_LEN: usize = 7;
 const MAX_FRAME_DATA: usize = u16::MAX as usize;
 const READ_CHUNK: usize = 32 * 1024;
 
-/// The only stream of a session. Ids count up from 1.
-const STREAM_ID: u32 = 1;
 /// Most that one `write` takes; more is left for the next call.
 const MAX_WRITE: usize = 2 * MAX_FRAME_DATA;
 /// Writes (TCP) or packets (UDP) that may wait for the connection.
@@ -69,6 +86,22 @@ const TCP_QUEUE: usize = 8;
 const UDP_QUEUE: usize = 128;
 /// Received chunks that may wait for the application.
 const INBOX: usize = 16;
+/// Heart responses that may wait for the connection; more requests than that
+/// from a server that does not read are not answered.
+const REPLIES: usize = 4;
+
+/// Defaults of the reference client, which also puts any interval or timeout
+/// of 5 seconds or less back to these.
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const SHORTEST_TIMING: Duration = Duration::from_secs(5);
+/// Sessions (busy, idle and being opened) one node may have; Ferry's own
+/// limit, set with `ferry-max-sessions`.
+const DEFAULT_MAX_SESSIONS: usize = 1024;
+/// How long opening a stream waits for a session when all of them are busy.
+const ACQUIRE_WAIT: Duration = Duration::from_secs(10);
+/// A heart request unanswered for this long marks the session as dead.
+const HEART_GRACE: Duration = Duration::from_secs(3);
 
 /// After the application lets go of a stream, what it wrote gets this long
 /// to reach the server, and the server as long again to close the connection.
@@ -238,11 +271,50 @@ impl PaddingScheme {
     }
 }
 
+/// Writes the stream id into every frame of `frames`, which the stream built
+/// with a placeholder: the id is chosen by the session the stream lands on.
+fn set_stream_id(frames: &mut [u8], id: u32) {
+    let mut at = 0;
+    while at + HEADER_LEN <= frames.len() {
+        frames[at + 1..at + 5].copy_from_slice(&id.to_be_bytes());
+        at += HEADER_LEN + u16::from_be_bytes([frames[at + 5], frames[at + 6]]) as usize;
+    }
+}
+
+/// One TLS record of a shaped write. Padding is described rather than
+/// allocated, so a scheme of many large pieces (the server chooses it) costs
+/// memory one record at a time.
+#[derive(Debug)]
+enum Record {
+    Data(Bytes),
+    /// Data followed by a waste frame carrying this many zero bytes.
+    Padded(Bytes, usize),
+    /// A waste frame alone, carrying this many zero bytes.
+    Waste(usize),
+}
+
+impl Record {
+    fn into_bytes(self) -> Bytes {
+        let (data, waste) = match self {
+            Record::Data(data) => return data,
+            Record::Padded(data, waste) => (data, waste),
+            Record::Waste(waste) => (Bytes::new(), waste),
+        };
+        let mut record = BytesMut::with_capacity(data.len() + HEADER_LEN + waste);
+        record.put_slice(&data);
+        record.put_u8(CMD_WASTE);
+        record.put_u32(0);
+        record.put_u16(waste as u16);
+        record.put_bytes(0, waste);
+        record.freeze()
+    }
+}
+
 /// Cuts one write into the TLS records the scheme asks for. Data that is
 /// shorter than a record is filled up with a waste frame, records with no
 /// data left are all waste, and data left over after the last size goes out
 /// as it is. The cuts may fall anywhere, also inside a frame.
-fn shape(sizes: &[Option<usize>], mut data: Bytes) -> Vec<Bytes> {
+fn shape(sizes: &[Option<usize>], mut data: Bytes) -> Vec<Record> {
     let mut records = Vec::with_capacity(sizes.len() + 1);
     for size in sizes {
         let Some(size) = *size else {
@@ -252,21 +324,22 @@ fn shape(sizes: &[Option<usize>], mut data: Bytes) -> Vec<Bytes> {
             continue;
         };
         if data.len() > size {
-            records.push(data.split_to(size));
+            records.push(Record::Data(data.split_to(size)));
         } else if !data.is_empty() {
-            let mut last = BytesMut::from(&data[..]);
+            let last = std::mem::take(&mut data);
             // Room for a waste frame's header and at least one byte.
-            if size > data.len() + HEADER_LEN {
-                put_frame(CMD_WASTE, 0, &vec![0u8; size - data.len() - HEADER_LEN], &mut last);
+            if size > last.len() + HEADER_LEN {
+                let waste = size - last.len() - HEADER_LEN;
+                records.push(Record::Padded(last, waste));
+            } else {
+                records.push(Record::Data(last));
             }
-            records.push(last.freeze());
-            data.clear();
         } else {
-            records.push(frame(CMD_WASTE, 0, &vec![0u8; size]));
+            records.push(Record::Waste(size));
         }
     }
     if !data.is_empty() {
-        records.push(data);
+        records.push(Record::Data(data));
     }
     records
 }
@@ -284,12 +357,13 @@ impl Shared {
     }
 }
 
-// ---- Session ----
 
-/// How a session ended.
+// ---- Sessions ----
+
+/// How a stream or a session ended.
 #[derive(Clone, Debug)]
 enum Ended {
-    /// The server closed the stream in an orderly way.
+    /// In an orderly way.
     Fin,
     Failed(io::ErrorKind, String),
 }
@@ -297,6 +371,13 @@ enum Ended {
 impl Ended {
     fn failed(e: &io::Error) -> Self {
         Ended::Failed(e.kind(), e.to_string())
+    }
+
+    fn error(&self) -> io::Error {
+        match self {
+            Ended::Failed(kind, message) => io::Error::new(*kind, message.clone()),
+            Ended::Fin => io::Error::new(io::ErrorKind::ConnectionAborted, "the AnyTLS session closed"),
+        }
     }
 }
 
@@ -321,92 +402,327 @@ impl End {
     }
 }
 
-type Greeting = Mutex<Option<oneshot::Sender<io::Result<()>>>>;
+type Greeting = oneshot::Sender<io::Result<()>>;
 
-/// The application's side of a session's one stream.
+/// The application's side of a stream.
 struct Handle {
-    /// Framed data on its way to the server. One message is one write to the
-    /// TLS connection, which is what the padding scheme counts.
-    outgoing: mpsc::Sender<Bytes>,
-    /// Stream data from the server; closed when the session is over.
+    /// PSH frames on their way to the server, with a placeholder stream id.
+    /// One message is one write to the TLS connection, which is what the
+    /// padding scheme counts.
+    outgoing: mpsc::Sender<BytesMut>,
+    /// Stream data from the server; closed when the stream is over.
     incoming: mpsc::Receiver<Bytes>,
     end: Arc<End>,
-    /// Resolves with the server's first frame, or with why none came.
+    /// Resolves once the server has been heard from on the stream's session,
+    /// or with why it never was.
     greeted: oneshot::Receiver<io::Result<()>>,
 }
 
-/// Starts a session on a fresh TLS connection and opens its stream to
-/// `destination`. Nothing is awaited here: the authentication, the settings
-/// and the stream request are written by the session's task.
-fn open_session(stream: BoxStream, password: &[u8; 32], shared: Arc<Shared>, destination: &Target, queue: usize) -> Handle {
-    let scheme = shared.scheme();
-    let auth = auth_block(password, scheme.auth_padding());
-    // Settings, SYN and destination go out in one write: it is write 1 of
-    // the padding scheme, and the application's first data is write 2.
-    let mut first = BytesMut::new();
-    put_frame(CMD_SETTINGS, 0, settings(&scheme.md5).as_bytes(), &mut first);
-    put_frame(CMD_SYN, STREAM_ID, &[], &mut first);
-    let mut address = BytesMut::with_capacity(destination.socks_len());
-    destination.write_socks(&mut address);
-    put_frame(CMD_PSH, STREAM_ID, &address, &mut first);
-
-    let (outgoing, from_app) = mpsc::channel(queue);
-    let (to_app, incoming) = mpsc::channel(INBOX);
-    let (greeting, greeted) = oneshot::channel();
-    let end = Arc::new(End::default());
-    tokio::spawn(run_session(stream, auth, first.freeze(), shared, from_app, to_app, end.clone(), greeting));
-    Handle { outgoing, incoming, end, greeted }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_session(
-    stream: BoxStream,
-    auth: Bytes,
-    first: Bytes,
-    shared: Arc<Shared>,
-    mut from_app: mpsc::Receiver<Bytes>,
+/// A stream on its way to a session.
+struct Assignment {
+    /// The destination in SOCKS5 form: the stream's first data.
+    destination: Bytes,
+    from_app: mpsc::Receiver<BytesMut>,
     to_app: mpsc::Sender<Bytes>,
     end: Arc<End>,
-    greeting: oneshot::Sender<io::Result<()>>,
+    greeting: Option<Greeting>,
+    /// The session had carried streams before.
+    reused: bool,
+    /// This is the second session the stream is put on.
+    retried: bool,
+    /// The session's own link, which it hands back to the pool when the
+    /// stream is over.
+    link: Option<SessionLink>,
+}
+
+impl Assignment {
+    fn fail(self, e: io::Error) {
+        self.end.set(Ended::failed(&e));
+        if let Some(greeting) = self.greeting {
+            let _ = greeting.send(Err(e));
+        }
+    }
+}
+
+/// What the pool and the session's task both know about a session.
+struct SessionState {
+    /// The server address the connection went to.
+    peer: std::net::SocketAddr,
+    /// The connection has ended, or is ending.
+    dead: AtomicBool,
+    /// The server announced its settings (protocol version 2 or later), so
+    /// it answers heart requests.
+    v2: AtomicBool,
+    /// Some frame has come from the server.
+    heard: AtomicBool,
+    last_heard: Mutex<Instant>,
+    /// When the last heart request was sent; `None` if none is outstanding.
+    heart_sent: Mutex<Option<Instant>>,
+    /// Asks the session's task to send a heart request.
+    heart: Notify,
+    /// Asks the session's task to drop the connection at once.
+    kill: Notify,
+    /// The session still counts against the node's session limit.
+    slot: AtomicBool,
+    /// The session may go back to the pool when its stream is over.
+    poolable: AtomicBool,
+}
+
+impl SessionState {
+    fn new(peer: std::net::SocketAddr) -> Self {
+        Self {
+            peer,
+            dead: AtomicBool::new(false),
+            v2: AtomicBool::new(false),
+            heard: AtomicBool::new(false),
+            last_heard: Mutex::new(Instant::now()),
+            heart_sent: Mutex::new(None),
+            heart: Notify::new(),
+            kill: Notify::new(),
+            slot: AtomicBool::new(true),
+            poolable: AtomicBool::new(true),
+        }
+    }
+
+    fn heard_from(&self) {
+        self.heard.store(true, Ordering::SeqCst);
+        *self.last_heard.lock().unwrap() = Instant::now();
+    }
+
+    /// A heart request sent at least `grace` ago is still unanswered.
+    fn heart_overdue(&self, now: Instant, grace: Duration) -> bool {
+        match *self.heart_sent.lock().unwrap() {
+            Some(sent) => *self.last_heard.lock().unwrap() < sent && now.duration_since(sent) >= grace,
+            None => false,
+        }
+    }
+
+    /// No heart request is waiting for its answer.
+    fn heart_due(&self) -> bool {
+        match *self.heart_sent.lock().unwrap() {
+            Some(sent) => *self.last_heard.lock().unwrap() >= sent,
+            None => true,
+        }
+    }
+}
+
+/// A session that carries no stream, or the right to put one on it. The
+/// session closes when its link is dropped while it carries no stream.
+struct SessionLink {
+    assign: mpsc::Sender<Assignment>,
+    state: Arc<SessionState>,
+}
+
+/// The stream a session carries, as the reading side sees it.
+struct Current {
+    id: u32,
+    to_app: mpsc::Sender<Bytes>,
+    end: Arc<End>,
+    greeting: Option<Greeting>,
+    destination: Bytes,
+    reused: bool,
+    retried: bool,
+    /// Some of the application's data has been written to the connection.
+    sent: bool,
+    /// Some stream data has come from the server.
+    answered: bool,
+}
+
+/// The stream a session carries, as the writing side sees it.
+struct Active {
+    id: u32,
+    from_app: mpsc::Receiver<BytesMut>,
+    link: Option<SessionLink>,
+}
+
+fn take_current(current: &Mutex<Option<Current>>, id: u32) -> Option<Current> {
+    let mut current = current.lock().unwrap();
+    if current.as_ref().is_some_and(|c| c.id == id) {
+        current.take()
+    } else {
+        None
+    }
+}
+
+/// The next message of the stream being carried; never resolves without one.
+async fn next_data(active: &mut Option<Active>) -> Option<BytesMut> {
+    match active {
+        Some(active) => active.from_app.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Gives a session whose stream is over back to its pool. Without a pool to
+/// take it, the link is dropped and the session closes.
+fn hand_back(pool: &Weak<Pool>, link: Option<SessionLink>) {
+    if let (Some(link), Some(pool)) = (link, pool.upgrade()) {
+        pool.release(link);
+    }
+}
+
+fn free_slot(pool: &Weak<Pool>, state: &SessionState) {
+    if state.slot.swap(false, Ordering::SeqCst) {
+        if let Some(pool) = pool.upgrade() {
+            pool.free_slot();
+        }
+    }
+}
+
+/// Serves one session on a fresh TLS connection: carries the streams it is
+/// given, one at a time, answers the server's control frames, and closes the
+/// connection when its link is dropped while idle, or when the connection
+/// fails.
+async fn run_session(
+    stream: BoxStream,
+    pool: Weak<Pool>,
+    shared: Arc<Shared>,
+    password: [u8; 32],
+    mut assignments: mpsc::Receiver<Assignment>,
+    state: Arc<SessionState>,
 ) {
     let (reader, writer) = tokio::io::split(stream);
-    let (replies, mut to_send) = mpsc::unbounded_channel();
-    let greeting: Greeting = Mutex::new(Some(greeting));
+    let (replies, mut to_reply) = mpsc::channel(REPLIES);
+    let current: Mutex<Option<Current>> = Mutex::new(None);
+    // The id of the stream being carried (0 for none), and of the last one
+    // the server ended.
+    let (current_id, _) = watch::channel(0u32);
+    let (server_ended, mut ended_by_server) = watch::channel(0u32);
+    let mut active: Option<Active> = None;
     let mut writer = Shaper { io: writer, shared: &shared, packet: 0, shaping: true };
+    let name = shared.name.clone();
 
     let (ended, said_goodbye) = {
         let writing = async {
-            writer.io.write_all(&auth).await?;
-            writer.io.flush().await?;
-            writer.write(first).await?;
+            let mut next_id = 0u32;
+            let mut started = false;
             loop {
                 tokio::select! {
                     biased;
-                    Some(reply) = to_send.recv() => writer.write(reply).await?,
-                    data = from_app.recv() => match data {
-                        Some(data) => writer.write(data).await?,
-                        // The application dropped the stream; all it wrote is out.
-                        None => break,
-                    },
+                    Some(reply) = to_reply.recv() => writer.write(reply).await?,
+                    _ = ended_by_server.changed(), if active.is_some() => {
+                        let id = *ended_by_server.borrow_and_update();
+                        if active.as_ref().is_some_and(|a| a.id == id) {
+                            let link = active.take().and_then(|a| a.link);
+                            hand_back(&pool, link);
+                        }
+                    }
+                    data = next_data(&mut active) => {
+                        let id = active.as_ref().map_or(0, |a| a.id);
+                        match data {
+                            Some(mut frames) => {
+                                if let Some(c) = current.lock().unwrap().as_mut().filter(|c| c.id == id) {
+                                    c.sent = true;
+                                }
+                                set_stream_id(&mut frames, id);
+                                writer.write(frames.freeze()).await?;
+                            }
+                            // The application let go of the stream, and all
+                            // it wrote is out: end it, unless the server did.
+                            None => {
+                                let link = active.take().and_then(|a| a.link);
+                                if let Some(c) = take_current(&current, id) {
+                                    current_id.send_replace(0);
+                                    c.end.set(Ended::Fin);
+                                    drop(c);
+                                    writer.write(frame(CMD_FIN, id, &[])).await?;
+                                }
+                                hand_back(&pool, link);
+                            }
+                        }
+                    }
+                    _ = state.heart.notified(), if active.is_none() && started => {
+                        *state.heart_sent.lock().unwrap() = Some(Instant::now());
+                        writer.write(frame(CMD_HEART_REQUEST, 0, &[])).await?;
+                    }
+                    assignment = assignments.recv(), if active.is_none() => {
+                        // No link left: the pool let go of the session.
+                        let Some(assignment) = assignment else { break };
+                        next_id += 1;
+                        let id = next_id;
+                        let mut first = BytesMut::new();
+                        let mut auth = None;
+                        if !started {
+                            started = true;
+                            let scheme = shared.scheme();
+                            auth = Some(auth_block(&password, scheme.auth_padding()));
+                            // Settings, SYN and destination go out in one
+                            // write: write 1 of the padding scheme.
+                            put_frame(CMD_SETTINGS, 0, settings(&scheme.md5).as_bytes(), &mut first);
+                        }
+                        put_frame(CMD_SYN, id, &[], &mut first);
+                        put_frame(CMD_PSH, id, &assignment.destination, &mut first);
+                        let mut greeting = assignment.greeting;
+                        if state.heard.load(Ordering::SeqCst) {
+                            if let Some(greeting) = greeting.take() {
+                                let _ = greeting.send(Ok(()));
+                            }
+                        }
+                        *current.lock().unwrap() = Some(Current {
+                            id,
+                            to_app: assignment.to_app,
+                            end: assignment.end,
+                            greeting,
+                            destination: assignment.destination,
+                            reused: assignment.reused,
+                            retried: assignment.retried,
+                            sent: false,
+                            answered: false,
+                        });
+                        current_id.send_replace(id);
+                        active = Some(Active { id, from_app: assignment.from_app, link: assignment.link });
+                        // The stream is registered first, so that a failure
+                        // from here on is reported on it.
+                        if let Some(auth) = auth {
+                            writer.io.write_all(&auth).await?;
+                            writer.io.flush().await?;
+                        }
+                        writer.write(first.freeze()).await?;
+                    }
                 }
             }
             let _ = tokio::time::timeout(GOODBYE, writer.io.shutdown()).await;
             Ok::<(), io::Error>(())
         };
-        let reading = read_frames(reader, &shared, &to_app, &replies, &greeting);
+        let reading = read_frames(reader, &shared, &state, &current, &current_id, &server_ended, &replies);
+        // The application let go of a stream whose data cannot get out (the
+        // server does not read): give up on the session after a while.
         let abandoned = async {
-            to_app.closed().await;
-            tokio::time::sleep(LINGER).await;
+            let mut ids = current_id.subscribe();
+            loop {
+                let id = *ids.borrow_and_update();
+                let to_app = current.lock().unwrap().as_ref().filter(|c| c.id == id).map(|c| c.to_app.clone());
+                let Some(to_app) = to_app else {
+                    if ids.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    continue;
+                };
+                tokio::select! {
+                    _ = to_app.closed() => {}
+                    _ = ids.changed() => continue,
+                }
+                drop(to_app);
+                tokio::select! {
+                    _ = tokio::time::sleep(LINGER) => if *ids.borrow() == id {
+                        return;
+                    },
+                    _ = ids.changed() => {}
+                }
+            }
         };
-        tokio::pin!(writing, reading);
+        tokio::pin!(writing, reading, abandoned);
         tokio::select! {
+            // Reading first: a connection the server has closed is noticed
+            // before the data of a stream just put on the session is written.
+            biased;
             ended = &mut reading => (ended, false),
             written = &mut writing => match written {
                 Ok(()) => {
-                    // Closing while the server still sends (and it always
-                    // answers the settings) makes the system reset the
-                    // connection, and a reset can cost the server what it
-                    // has not read yet. So wait for the server to close.
+                    // Closing while the server still sends makes the system
+                    // reset the connection, and a reset can cost the server
+                    // what it has not read yet. So wait for it to close.
+                    state.dead.store(true, Ordering::SeqCst);
+                    free_slot(&pool, &state);
                     let _ = tokio::time::timeout(LINGER, &mut reading).await;
                     (Ended::Fin, true)
                 }
@@ -417,18 +733,65 @@ async fn run_session(
                     _ => (Ended::failed(&e), true),
                 },
             },
-            _ = abandoned => (Ended::Fin, true),
+            _ = &mut abandoned => (Ended::Fin, true),
+            _ = state.kill.notified() => (
+                Ended::Failed(io::ErrorKind::ConnectionAborted, format!("AnyTLS server {name} stopped answering")),
+                true,
+            ),
         }
     };
-    if let Some(greeting) = greeting.lock().unwrap().take() {
-        let _ = greeting.send(match &ended {
-            Ended::Failed(kind, message) => Err(io::Error::new(*kind, message.clone())),
-            Ended::Fin => Ok(()),
-        });
+    state.dead.store(true, Ordering::SeqCst);
+    free_slot(&pool, &state);
+
+    // The stream on the session, if any, learns of the end now, not after
+    // the goodbye; or it moves to a new session.
+    let stream = current.lock().unwrap().take();
+    let active = active.take();
+    if let Some(c) = stream {
+        let pool = pool.upgrade();
+        let movable = matches!(ended, Ended::Failed(..))
+            && c.reused
+            && !c.retried
+            && !c.sent
+            && !c.answered
+            && !c.to_app.is_closed();
+        match (active, pool) {
+            (Some(a), Some(pool)) if movable && a.id == c.id => {
+                let assignment = Assignment {
+                    destination: c.destination,
+                    from_app: a.from_app,
+                    to_app: c.to_app,
+                    end: c.end,
+                    greeting: c.greeting,
+                    reused: false,
+                    retried: true,
+                    link: None,
+                };
+                tokio::spawn(pool.retry(assignment, state.peer));
+            }
+            _ => {
+                c.end.set(ended.clone());
+                if let Some(greeting) = c.greeting {
+                    let _ = greeting.send(Err(ended.error()));
+                }
+            }
+        }
     }
-    end.set(ended);
-    // The application learns of the end now, not after the goodbye.
-    drop((to_app, from_app));
+    // A stream given to the session just as it died never got onto it, and
+    // nothing of it was sent: it goes to a new session too.
+    assignments.close();
+    while let Ok(mut assignment) = assignments.try_recv() {
+        assignment.link = None;
+        match pool.upgrade() {
+            Some(pool) if !assignment.retried && !assignment.to_app.is_closed() => {
+                assignment.reused = false;
+                assignment.retried = true;
+                tokio::spawn(pool.retry(assignment, state.peer));
+            }
+            _ => assignment.fail(ended.error()),
+        }
+    }
+    drop((replies, to_reply, assignments));
     if !said_goodbye {
         let _ = tokio::time::timeout(GOODBYE, writer.io.shutdown()).await;
     }
@@ -453,7 +816,7 @@ impl<W: AsyncWrite + Unpin> Shaper<'_, W> {
             if self.packet < scheme.stop {
                 for record in shape(&scheme.sizes(self.packet), data) {
                     // One write and flush each, so each is a TLS record.
-                    self.io.write_all(&record).await?;
+                    self.io.write_all(&record.into_bytes()).await?;
                     self.io.flush().await?;
                 }
                 return Ok(());
@@ -465,34 +828,64 @@ impl<W: AsyncWrite + Unpin> Shaper<'_, W> {
     }
 }
 
-/// Reads frames until the stream or the connection ends, and says how.
+/// Ends the stream `id`, if it is the one being carried.
+fn end_stream(
+    current: &Mutex<Option<Current>>,
+    id: u32,
+    how: Ended,
+    current_id: &watch::Sender<u32>,
+    server_ended: &watch::Sender<u32>,
+) {
+    if let Some(c) = take_current(current, id) {
+        c.end.set(how);
+        current_id.send_replace(0);
+        server_ended.send_replace(id);
+    }
+}
+
+/// Reads frames until the connection ends, and says how.
 async fn read_frames<R: AsyncRead + Unpin>(
     mut reader: R,
     shared: &Shared,
-    to_app: &mpsc::Sender<Bytes>,
-    replies: &mpsc::UnboundedSender<Bytes>,
-    greeting: &Greeting,
+    state: &SessionState,
+    current: &Mutex<Option<Current>>,
+    current_id: &watch::Sender<u32>,
+    server_ended: &watch::Sender<u32>,
+    replies: &mpsc::Sender<Bytes>,
 ) -> Ended {
     let name = &shared.name;
     let mut buf = BytesMut::with_capacity(READ_CHUNK);
-    let mut greeted = false;
     loop {
         while let Some(frame) = take_frame(&mut buf) {
-            greeted = true;
+            state.heard_from();
             let text = || String::from_utf8_lossy(&frame.data).trim().to_owned();
             match frame.cmd {
-                CMD_PSH if frame.stream == STREAM_ID => {
+                CMD_PSH => {
+                    let to_app = {
+                        let mut current = current.lock().unwrap();
+                        match current.as_mut() {
+                            Some(c) if c.id == frame.stream => {
+                                c.answered = true;
+                                Some(c.to_app.clone())
+                            }
+                            // Late data of a stream that is over.
+                            _ => None,
+                        }
+                    };
                     // Waits while the application is not reading, which holds
                     // the server back in turn. If the application is gone,
                     // the data has nowhere to go.
-                    let _ = to_app.send(frame.data).await;
+                    if let Some(to_app) = to_app {
+                        let _ = to_app.send(frame.data).await;
+                    }
                 }
-                CMD_FIN if frame.stream == STREAM_ID => return Ended::Fin,
-                CMD_SYNACK if frame.stream == STREAM_ID && !frame.data.is_empty() => {
-                    return Ended::Failed(
+                CMD_FIN => end_stream(current, frame.stream, Ended::Fin, current_id, server_ended),
+                CMD_SYNACK if !frame.data.is_empty() => {
+                    let failed = Ended::Failed(
                         io::ErrorKind::ConnectionRefused,
                         format!("AnyTLS server {name} could not reach the destination: {}", text()),
                     );
+                    end_stream(current, frame.stream, failed, current_id, server_ended);
                 }
                 CMD_ALERT => {
                     return Ended::Failed(
@@ -507,18 +900,19 @@ async fn read_frames<R: AsyncRead + Unpin>(
                         *shared.scheme.lock().unwrap() = Arc::new(scheme);
                     }
                 }
+                CMD_SERVER_SETTINGS => state.v2.store(true, Ordering::SeqCst),
                 CMD_HEART_REQUEST => {
-                    let _ = replies.send(self::frame(CMD_HEART_RESPONSE, frame.stream, &[]));
+                    // One answer waiting is as good as many.
+                    let _ = replies.try_send(self::frame(CMD_HEART_RESPONSE, frame.stream, &[]));
                 }
-                // Nothing to do for padding, the server's version (the
-                // version 2 frames are understood whether announced or not),
-                // a successful SYNACK and heart responses; nor for frames of
-                // streams we do not have and commands of later versions.
-                CMD_WASTE | CMD_SERVER_SETTINGS | CMD_SYNACK | CMD_HEART_RESPONSE => {}
+                // Nothing to do for padding, a successful SYNACK and heart
+                // responses (hearing from the server is what counts); nor
+                // for commands of later versions.
                 _ => {}
             }
             // The server has answered, and not with the end of the session.
-            if let Some(greeting) = greeting.lock().unwrap().take() {
+            let greeting = current.lock().unwrap().as_mut().and_then(|c| c.greeting.take());
+            if let Some(greeting) = greeting {
                 let _ = greeting.send(Ok(()));
             }
         }
@@ -528,10 +922,11 @@ async fn read_frames<R: AsyncRead + Unpin>(
             Ok(_) => continue,
             Err(e) => Some(e),
         };
+        state.dead.store(true, Ordering::SeqCst);
         // A server that does not know the password hangs up without a
         // frame, with or without a TLS goodbye, or resets the connection.
         return match closed {
-            _ if !greeted => {
+            _ if !state.heard.load(Ordering::SeqCst) => {
                 let how = closed.map(|e| format!(" ({e})")).unwrap_or_default();
                 Ended::Failed(
                     io::ErrorKind::ConnectionRefused,
@@ -544,13 +939,449 @@ async fn read_frames<R: AsyncRead + Unpin>(
     }
 }
 
+// ---- The pool ----
+
+/// How a node keeps its sessions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PoolConfig {
+    /// Put sessions back into the pool when their stream is over (unless
+    /// `disable-reuse`).
+    pub(crate) reuse: bool,
+    pub(crate) check_interval: Duration,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) min_idle: usize,
+    pub(crate) max_sessions: usize,
+    /// How long a heart request may go unanswered.
+    pub(crate) heart_grace: Duration,
+    /// How long opening a stream waits for a session at the limit.
+    pub(crate) acquire_wait: Duration,
+}
+
+struct Idle {
+    link: SessionLink,
+    since: Instant,
+}
+
+#[derive(Default)]
+struct PoolState {
+    /// Least recently used first.
+    idle: Vec<Idle>,
+    /// Sessions that count against the limit: busy, idle and being opened.
+    open: usize,
+    /// The node was replaced or dropped: sessions are no longer kept.
+    retired: bool,
+    /// The task that checks the idle sessions is running.
+    reaper: bool,
+}
+
+#[derive(Default)]
+struct Counters {
+    created: AtomicU64,
+    streams: AtomicU64,
+    reused: AtomicU64,
+    dead: AtomicU64,
+    reaped: AtomicU64,
+    retried: AtomicU64,
+}
+
+/// What it takes to open a session; cheap to clone.
+#[derive(Clone)]
+struct Connector {
+    transport: Transport,
+    /// SHA-256 of the password.
+    password: [u8; 32],
+    shared: Arc<Shared>,
+}
+
+/// The sessions of one node.
+struct Pool {
+    connector: Connector,
+    config: PoolConfig,
+    state: Mutex<PoolState>,
+    /// Woken when a session goes idle or stops counting against the limit.
+    changed: Notify,
+    counters: Counters,
+}
+
+/// Gives back a slot taken for a session that never came to be.
+struct SlotGuard<'a>(Option<&'a Pool>);
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0 {
+            pool.free_slot();
+        }
+    }
+}
+
+impl Pool {
+    fn name(&self) -> &str {
+        &self.connector.shared.name
+    }
+
+    /// Opens a stream to `destination`, with `first` queued as its first data.
+    async fn open_stream(self: &Arc<Self>, destination: &Target, queue: usize, first: Option<BytesMut>) -> io::Result<Handle> {
+        let (outgoing, from_app) = mpsc::channel(queue);
+        if let Some(first) = first {
+            // The queue is new and empty, so this cannot fail.
+            let _ = outgoing.try_send(first);
+        }
+        let (to_app, incoming) = mpsc::channel(INBOX);
+        let (greeting, greeted) = oneshot::channel();
+        let end = Arc::new(End::default());
+        let mut address = BytesMut::with_capacity(destination.socks_len());
+        destination.write_socks(&mut address);
+        let mut assignment = Assignment {
+            destination: address.freeze(),
+            from_app,
+            to_app,
+            end: end.clone(),
+            greeting: Some(greeting),
+            reused: false,
+            retried: false,
+            link: None,
+        };
+        // A test of one particular server address must reach that address:
+        // it gets a session of its own, which is not kept afterwards.
+        let pinned = self.connector.transport.server().domain_str().is_some()
+            && pinned(self.connector.transport.dialer()).await;
+        loop {
+            let (link, reused) = self.acquire(pinned, None).await?;
+            if pinned {
+                link.state.poolable.store(false, Ordering::SeqCst);
+            }
+            let assign = link.assign.clone();
+            assignment.reused = reused;
+            assignment.link = Some(link);
+            match assign.try_send(assignment) {
+                Ok(()) => break,
+                // The session ended between the check and now.
+                Err(e) => {
+                    assignment = e.into_inner();
+                    assignment.link = None;
+                    if !reused {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("AnyTLS server {} closed a new session at once", self.name()),
+                        ));
+                    }
+                    self.counters.dead.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.counters.streams.fetch_add(1, Ordering::Relaxed);
+        Ok(Handle { outgoing, incoming, end, greeted })
+    }
+
+    /// An idle session (most recently used first) unless `fresh`, else a new
+    /// one; the flag says which. Waits while the node is at its limit. A new
+    /// session is dialled in this task (the caller's), by name, unless `via`
+    /// gives the address to use.
+    async fn acquire(self: &Arc<Self>, fresh: bool, via: Option<std::net::SocketAddr>) -> io::Result<(SessionLink, bool)> {
+        let deadline = Instant::now() + self.config.acquire_wait;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut discarded = Vec::new();
+            let (found, may_open) = {
+                let mut state = self.state.lock().unwrap();
+                let mut found = None;
+                if !fresh && self.config.reuse {
+                    let now = Instant::now();
+                    while let Some(idle) = state.idle.pop() {
+                        let s = &idle.link.state;
+                        // Checked here, not only by the timer: a session the
+                        // server closed a moment ago is not handed out.
+                        if s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
+                            discarded.push(idle.link);
+                        } else {
+                            found = Some(idle.link);
+                            break;
+                        }
+                    }
+                }
+                let may_open = found.is_none() && state.open < self.config.max_sessions;
+                if may_open {
+                    state.open += 1;
+                }
+                (found, may_open)
+            };
+            self.counters.dead.fetch_add(discarded.len() as u64, Ordering::Relaxed);
+            for link in discarded {
+                link.state.kill.notify_one();
+            }
+            if let Some(link) = found {
+                self.counters.reused.fetch_add(1, Ordering::Relaxed);
+                return Ok((link, true));
+            }
+            if may_open {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("AnyTLS node {}: all {} sessions are busy", self.name(), self.config.max_sessions),
+                ));
+            }
+        }
+        let mut slot = SlotGuard(Some(self));
+        let link = self.connect_session(via).await?;
+        // The session's task gives the slot back when it ends.
+        slot.0 = None;
+        Ok((link, false))
+    }
+
+    /// A new TLS connection with a session task on it, waiting for a stream.
+    /// The connection is made here, in the calling task, so that the dial
+    /// and the resolution of the server's name see the caller's task-local
+    /// context (a pinned address, the DNS layer's loop detection); the
+    /// session's task starts only once the connection exists.
+    async fn connect_session(self: &Arc<Self>, via: Option<std::net::SocketAddr>) -> io::Result<SessionLink> {
+        let (stream, peer) = match via {
+            Some(addr) => (self.connector.transport.connect_addr(addr).await?, addr),
+            None => self.connector.transport.connect_with_peer().await?,
+        };
+        let state = Arc::new(SessionState::new(peer));
+        let (assign, assignments) = mpsc::channel(1);
+        tokio::spawn(run_session(
+            stream,
+            Arc::downgrade(self),
+            self.connector.shared.clone(),
+            self.connector.password,
+            assignments,
+            state.clone(),
+        ));
+        self.counters.created.fetch_add(1, Ordering::Relaxed);
+        Ok(SessionLink { assign, state })
+    }
+
+    fn free_slot(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.open = state.open.saturating_sub(1);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Takes back a session whose stream is over; closes it instead if
+    /// sessions are not kept.
+    fn release(self: &Arc<Self>, link: SessionLink) {
+        if !self.config.reuse || link.state.dead.load(Ordering::SeqCst) || !link.state.poolable.load(Ordering::SeqCst) {
+            return;
+        }
+        *link.state.heart_sent.lock().unwrap() = None;
+        let start_reaper = {
+            let mut state = self.state.lock().unwrap();
+            if state.retired {
+                return;
+            }
+            state.idle.push(Idle { link, since: Instant::now() });
+            !std::mem::replace(&mut state.reaper, true)
+        };
+        if start_reaper {
+            tokio::spawn(reap(Arc::downgrade(self), self.config.check_interval));
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// One round of the idle check, as the reference client does it: going
+    /// from the most recently used, sessions idle for less than the timeout
+    /// stay; of the others, enough to make up `min_idle` stay (and count as
+    /// fresh again) and the rest are closed. Dead sessions go too, and the
+    /// ones that stay are sent a heart request. False once there is nothing
+    /// left to check.
+    fn tick(&self) -> bool {
+        let now = Instant::now();
+        let mut closing = Vec::new();
+        let more = {
+            let mut state = self.state.lock().unwrap();
+            if state.retired {
+                state.reaper = false;
+                return false;
+            }
+            let expired_before = now.checked_sub(self.config.idle_timeout);
+            let mut kept = Vec::with_capacity(state.idle.len());
+            for mut idle in state.idle.drain(..).rev() {
+                let s = &idle.link.state;
+                if s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
+                    self.counters.dead.fetch_add(1, Ordering::Relaxed);
+                    s.kill.notify_one();
+                    closing.push(idle);
+                    continue;
+                }
+                let expired = expired_before.is_some_and(|before| idle.since < before);
+                if expired && kept.len() >= self.config.min_idle {
+                    self.counters.reaped.fetch_add(1, Ordering::Relaxed);
+                    closing.push(idle);
+                    continue;
+                }
+                if expired {
+                    idle.since = now;
+                }
+                kept.push(idle);
+            }
+            kept.reverse();
+            for idle in &kept {
+                let s = &idle.link.state;
+                if s.v2.load(Ordering::SeqCst) && s.heart_due() {
+                    *s.heart_sent.lock().unwrap() = Some(now);
+                    s.heart.notify_one();
+                }
+            }
+            state.idle = kept;
+            if state.idle.is_empty() {
+                state.reaper = false;
+            }
+            !state.idle.is_empty()
+        };
+        drop(closing);
+        more
+    }
+
+    /// The node is gone (a new profile, or shutdown): idle sessions close
+    /// now, busy ones when their stream is over.
+    fn retire(&self) {
+        let idle = {
+            let mut state = self.state.lock().unwrap();
+            state.retired = true;
+            std::mem::take(&mut state.idle)
+        };
+        drop(idle);
+        self.changed.notify_waiters();
+    }
+
+    /// Puts a stream whose reused session died under it on a new session,
+    /// to `peer`, the address the dead one went to. This runs in a task of
+    /// its own, without the context of the task that opened the stream, so
+    /// it dials that address rather than resolve the server's name again.
+    /// (Boxed: a session task starts this, and this starts a session task.)
+    fn retry(self: Arc<Self>, assignment: Assignment, peer: std::net::SocketAddr) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(self.retry_now(assignment, peer))
+    }
+
+    async fn retry_now(self: Arc<Self>, mut assignment: Assignment, peer: std::net::SocketAddr) {
+        self.counters.retried.fetch_add(1, Ordering::Relaxed);
+        match self.acquire(true, Some(peer)).await {
+            Ok((link, _)) => {
+                let assign = link.assign.clone();
+                assignment.link = Some(link);
+                if let Err(e) = assign.try_send(assignment) {
+                    let assignment = e.into_inner();
+                    let name = self.name().to_owned();
+                    assignment.fail(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("AnyTLS server {name} closed a new session at once"),
+                    ));
+                }
+            }
+            Err(e) => assignment.fail(e),
+        }
+    }
+
+    /// Opens a UoT stream in the "connect" form: every packet goes to
+    /// `target` (resolved by the server, if it is a name) and travels as
+    /// `u16 length | payload`.
+    async fn open_uot_to(self: Arc<Self>, target: Target) -> io::Result<BoxStream> {
+        let mut request = BytesMut::with_capacity(1 + target.socks_len());
+        uot_request(true, &target, &mut request);
+        let mut first = BytesMut::new();
+        put_frame(CMD_PSH, 0, &request, &mut first);
+        let handle = self.open_stream(&Target::domain(UOT_MAGIC, 0), UDP_QUEUE, Some(first)).await?;
+        Ok(Box::new(AnyTlsStream::new(handle)))
+    }
+
+    fn stats(&self) -> AnyTlsSessionStats {
+        let (open, idle, retired) = {
+            let state = self.state.lock().unwrap();
+            (state.open, state.idle.len(), state.retired)
+        };
+        let counter = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        AnyTlsSessionStats {
+            node: self.name().to_owned(),
+            retired,
+            sessions_open: open,
+            sessions_idle: idle,
+            sessions_created: counter(&self.counters.created),
+            streams_opened: counter(&self.counters.streams),
+            sessions_reused: counter(&self.counters.reused),
+            discarded_dead: counter(&self.counters.dead),
+            reaped_idle: counter(&self.counters.reaped),
+            streams_retried: counter(&self.counters.retried),
+        }
+    }
+}
+
+/// Whether this task runs under `ferry_common::with_pinned_ip`, i.e. tests
+/// one particular address of the server. ferry-common has no accessor for
+/// that, so ask the dialer about a name that is an IP literal: it resolves to
+/// itself without any DNS query, unless an address is pinned.
+async fn pinned(dialer: &Dialer) -> bool {
+    match dialer.resolve(&Target::domain("0.0.0.0", 0)).await {
+        Ok(addrs) => addrs.first().is_some_and(|addr| !addr.ip().is_unspecified()),
+        Err(_) => false,
+    }
+}
+
+/// Checks the idle sessions every `interval` while there are any.
+async fn reap(pool: Weak<Pool>, interval: Duration) {
+    loop {
+        tokio::time::sleep(interval).await;
+        match pool.upgrade() {
+            Some(pool) if pool.tick() => {}
+            _ => return,
+        }
+    }
+}
+
+/// Session figures of one AnyTLS node, from [`anytls_session_stats`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnyTlsSessionStats {
+    pub node: String,
+    /// The node belongs to a profile that was replaced (or was dropped): its
+    /// sessions are closing as their streams end.
+    pub retired: bool,
+    /// Sessions that exist now: carrying a stream, idle, or being opened.
+    pub sessions_open: usize,
+    /// Of those, idle in the pool.
+    pub sessions_idle: usize,
+    /// TLS connections opened so far.
+    pub sessions_created: u64,
+    pub streams_opened: u64,
+    /// Streams that were put on an idle session instead of a new one.
+    pub sessions_reused: u64,
+    /// Idle sessions found dead (closed by the server, failed, or not
+    /// answering heart requests) and closed rather than used.
+    pub discarded_dead: u64,
+    /// Idle sessions closed for having been idle too long.
+    pub reaped_idle: u64,
+    /// Streams moved to a new session because the reused one died first.
+    pub streams_retried: u64,
+}
+
+fn registry() -> &'static Mutex<Vec<Weak<Pool>>> {
+    static REGISTRY: OnceLock<Mutex<Vec<Weak<Pool>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Mutex::default)
+}
+
+/// The session figures of every AnyTLS node that still exists, including
+/// nodes of a replaced profile whose sessions are still closing.
+pub fn anytls_session_stats() -> Vec<AnyTlsSessionStats> {
+    let pools: Vec<Arc<Pool>> = {
+        let mut registry = registry().lock().unwrap();
+        registry.retain(|pool| pool.strong_count() > 0);
+        registry.iter().filter_map(Weak::upgrade).collect()
+    };
+    pools.iter().map(|pool| pool.stats()).collect()
+}
+
 // ---- TCP ----
 
-type Reserving = Pin<Box<dyn Future<Output = Result<OwnedPermit<Bytes>, SendError<()>>> + Send>>;
+type Reserving = Pin<Box<dyn Future<Output = Result<OwnedPermit<BytesMut>, SendError<()>>> + Send>>;
 
 /// A stream through an AnyTLS server.
 struct AnyTlsStream {
-    outgoing: mpsc::Sender<Bytes>,
+    outgoing: mpsc::Sender<BytesMut>,
     /// A place in the queue being waited for.
     reserving: Option<Reserving>,
     incoming: mpsc::Receiver<Bytes>,
@@ -618,8 +1449,8 @@ impl AsyncWrite for AnyTlsStream {
         };
         let n = buf.len().min(MAX_WRITE);
         let mut frames = BytesMut::with_capacity(n + 2 * HEADER_LEN);
-        put_data(STREAM_ID, &buf[..n], &mut frames);
-        permit.send(frames.freeze());
+        put_data(0, &buf[..n], &mut frames);
+        permit.send(frames);
         Poll::Ready(Ok(n))
     }
 
@@ -712,7 +1543,7 @@ pub(crate) fn uot_take_packet(src: &mut BytesMut) -> io::Result<Option<(Target, 
 }
 
 struct UotSender {
-    outgoing: mpsc::Sender<Bytes>,
+    outgoing: mpsc::Sender<BytesMut>,
     /// Whether the first packet, which the request precedes, went to an IPv6
     /// address; `None` until there has been one.
     v6: Option<bool>,
@@ -769,8 +1600,8 @@ impl OutboundDatagram for UotDatagram {
                 }
                 uot_put_packet(target, data, &mut payload);
                 let mut frames = BytesMut::with_capacity(payload.len() + 2 * HEADER_LEN);
-                put_data(STREAM_ID, &payload, &mut frames);
-                let sent = sender.outgoing.try_send(frames.freeze());
+                put_data(0, &payload, &mut frames);
+                let sent = sender.outgoing.try_send(frames);
                 if sent.is_ok() {
                     sender.v6 = Some(v6);
                 }
@@ -819,6 +1650,15 @@ impl OutboundDatagram for UotDatagram {
 
 // ---- The node ----
 
+/// A whole number of seconds or sessions, written as a number or a string.
+fn lenient_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case", default)]
 struct Options {
@@ -828,53 +1668,108 @@ struct Options {
     skip_cert_verify: bool,
     #[serde(deserialize_with = "string_list")]
     alpn: Vec<String>,
+    /// SHA-256 of the server's certificate, pinned.
+    fingerprint: Option<String>,
+    /// uTLS browser mimicry: accepted and not used, rustls cannot do it.
+    #[allow(dead_code)]
+    client_fingerprint: Option<String>,
+    ech_opts: Option<Value>,
+    /// Seconds.
+    #[serde(deserialize_with = "lenient_count")]
+    idle_session_check_interval: Option<u64>,
+    /// Seconds.
+    #[serde(deserialize_with = "lenient_count")]
+    idle_session_timeout: Option<u64>,
+    #[serde(deserialize_with = "lenient_count")]
+    min_idle_session: Option<u64>,
+    /// mihomo: one session per stream, closed with it.
+    #[serde(deserialize_with = "lenient_bool")]
+    disable_reuse: bool,
+    /// Ferry's own: the most sessions the node may have at once.
+    #[serde(deserialize_with = "lenient_count")]
+    ferry_max_sessions: Option<u64>,
 }
 
-/// What it takes to open a stream; cheap to clone into a task.
-#[derive(Clone)]
-struct Connector {
-    transport: Transport,
-    /// SHA-256 of the password.
-    password: [u8; 32],
-    shared: Arc<Shared>,
+/// Seconds as the reference client takes them: anything of 5 seconds or
+/// less, missing included, means the default.
+fn timing(seconds: Option<u64>, default: Duration) -> Duration {
+    match seconds.map(Duration::from_secs) {
+        Some(d) if d > SHORTEST_TIMING => d,
+        _ => default,
+    }
 }
 
-impl Connector {
-    /// A TLS connection to the server with a session and its stream to
-    /// `destination` on it.
-    async fn open(&self, destination: &Target, queue: usize) -> io::Result<Handle> {
-        let stream = self.transport.connect().await?;
-        Ok(open_session(stream, &self.password, self.shared.clone(), destination, queue))
+impl Options {
+    fn pool(&self) -> PoolConfig {
+        let check_interval = timing(self.idle_session_check_interval, DEFAULT_CHECK_INTERVAL);
+        PoolConfig {
+            reuse: !self.disable_reuse,
+            check_interval,
+            idle_timeout: timing(self.idle_session_timeout, DEFAULT_IDLE_TIMEOUT),
+            min_idle: self.min_idle_session.unwrap_or(0).min(usize::MAX as u64) as usize,
+            max_sessions: match self.ferry_max_sessions {
+                Some(n) if n > 0 => n.min(usize::MAX as u64) as usize,
+                _ => DEFAULT_MAX_SESSIONS,
+            },
+            heart_grace: HEART_GRACE.min(check_interval),
+            acquire_wait: ACQUIRE_WAIT,
+        }
     }
 
-    /// A UoT stream in the "connect" form: every packet goes to `target`
-    /// (resolved by the server, if it is a name) and travels as
-    /// `u16 length | payload`.
-    async fn open_uot_to(self, target: Target) -> io::Result<BoxStream> {
-        let handle = self.open(&Target::domain(UOT_MAGIC, 0), UDP_QUEUE).await?;
-        let mut request = BytesMut::with_capacity(1 + target.socks_len());
-        uot_request(true, &target, &mut request);
-        // The queue is new and empty, so this cannot fail.
-        let _ = handle.outgoing.try_send(frame(CMD_PSH, STREAM_ID, &request));
-        Ok(Box::new(AnyTlsStream::new(handle)))
+    /// Whether `ech-opts` asks for Encrypted Client Hello.
+    fn ech_enabled(&self) -> bool {
+        match &self.ech_opts {
+            Some(Value::Object(map)) => map.get("enable").is_some_and(|v| match v {
+                Value::Bool(b) => *b,
+                Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"),
+                Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                _ => false,
+            }),
+            _ => false,
+        }
     }
 }
 
 pub struct AnyTls {
-    connector: Connector,
+    pool: Arc<Pool>,
     udp: bool,
 }
 
+/// The node's idle sessions close with it, so a replaced profile leaves
+/// nothing open; streams still running keep their sessions until they end.
+impl Drop for AnyTls {
+    fn drop(&mut self) {
+        self.pool.retire();
+    }
+}
+
 pub fn build(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Outbound>> {
+    build_with(cfg, dialer, |_| {})
+}
+
+/// [`build`], with a chance to change the pool's settings beyond what the
+/// configuration allows (tests use intervals shorter than 5 seconds).
+pub(crate) fn build_with(cfg: &ProxyConfig, dialer: Dialer, tune: impl FnOnce(&mut PoolConfig)) -> io::Result<Arc<dyn Outbound>> {
     let opts: Options = options(cfg)?;
     if opts.password.is_empty() {
         return Err(invalid(cfg, "missing field `password`"));
     }
+    if opts.ech_enabled() {
+        // Going on without it would show the server name the user meant to hide.
+        return Err(unsupported(cfg, "Encrypted Client Hello (`ech-opts`) is not supported"));
+    }
+    let pin = match opts.fingerprint.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        Some(text) => Some(parse_fingerprint(text).map_err(|e| invalid(cfg, e))?),
+        None => None,
+    };
+    let mut config = opts.pool();
+    tune(&mut config);
     let stream = StreamOpts {
         tls: true,
         sni: opts.sni,
         skip_cert_verify: opts.skip_cert_verify,
         alpn: opts.alpn,
+        pin,
         ..StreamOpts::default()
     };
     let connector = Connector {
@@ -882,13 +1777,25 @@ pub fn build(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Outbound>>
         password: sha256(opts.password.as_bytes()),
         shared: Arc::new(Shared { name: cfg.name.clone(), scheme: Mutex::new(PaddingScheme::standard()) }),
     };
-    Ok(Arc::new(AnyTls { connector, udp: cfg.udp }))
+    let pool = Arc::new(Pool {
+        connector,
+        config,
+        state: Mutex::new(PoolState::default()),
+        changed: Notify::new(),
+        counters: Counters::default(),
+    });
+    {
+        let mut registry = registry().lock().unwrap();
+        registry.retain(|pool| pool.strong_count() > 0);
+        registry.push(Arc::downgrade(&pool));
+    }
+    Ok(Arc::new(AnyTls { pool, udp: cfg.udp }))
 }
 
 #[async_trait]
 impl Outbound for AnyTls {
     fn name(&self) -> &str {
-        &self.connector.shared.name
+        self.pool.name()
     }
 
     fn kind(&self) -> &'static str {
@@ -901,7 +1808,7 @@ impl Outbound for AnyTls {
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
         check_target(target)?;
-        Ok(Box::new(AnyTlsStream::new(self.connector.open(target, TCP_QUEUE).await?)))
+        Ok(Box::new(AnyTlsStream::new(self.pool.open_stream(target, TCP_QUEUE, None).await?)))
     }
 
     async fn connect_udp(&self) -> io::Result<BoxDatagram> {
@@ -909,15 +1816,15 @@ impl Outbound for AnyTls {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} does not support UDP", self.name())));
         }
         let Handle { outgoing, incoming, end, greeted } =
-            self.connector.open(&Target::domain(UOT_MAGIC, 0), UDP_QUEUE).await?;
+            self.pool.open_stream(&Target::domain(UOT_MAGIC, 0), UDP_QUEUE, None).await?;
         // A wrong password shows as the connection closing right away. Catch
         // that here, where it is reported and retried at a sane pace, rather
         // than in a receive that fails for every new socket.
         if let Ok(Ok(Err(e))) = tokio::time::timeout(GREETING_WAIT, greeted).await {
             return Err(e);
         }
-        let connector = self.connector.clone();
-        let connect: Connect = Box::new(move |target| Box::pin(connector.clone().open_uot_to(target)));
+        let pool = self.pool.clone();
+        let connect: Connect = Box::new(move |target| Box::pin(pool.clone().open_uot_to(target)));
         Ok(Box::new(UotDatagram {
             sender: Mutex::new(UotSender { outgoing, v6: None }),
             receiver: tokio::sync::Mutex::new(UotReceiver { incoming: Some(incoming), buf: BytesMut::new() }),
@@ -953,6 +1860,31 @@ mod tests {
         assert_eq!(frames[1], Frame { cmd: CMD_SYN, stream: 7, data: Bytes::new() });
         assert_eq!((frames[2].cmd, frames[2].data.len()), (CMD_WASTE, MAX_FRAME_DATA));
         assert_eq!(&frame(CMD_FIN, 1, &[])[..], &[3, 0, 0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn the_session_writes_its_stream_id_into_every_frame() {
+        let data = vec![5u8; 150_000];
+        let mut wire = BytesMut::new();
+        put_data(0, &data, &mut wire);
+        set_stream_id(&mut wire, 0x0A0B_0C0D);
+        let frames = frames_of(wire);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| f.cmd == CMD_PSH && f.stream == 0x0A0B_0C0D));
+        assert_eq!(frames.iter().map(|f| f.data.len()).sum::<usize>(), 150_000);
+        // Nothing to do for nothing.
+        set_stream_id(&mut [], 9);
+    }
+
+    #[test]
+    fn padding_is_produced_one_record_at_a_time() {
+        // A scheme the server chose to be absurd: the records are described,
+        // and only materialised as they are written.
+        let sizes = vec![Some(MAX_FRAME_DATA); 10_000];
+        let records = shape(&sizes, Bytes::from_static(b"x"));
+        assert_eq!(records.len(), 10_000);
+        assert!(matches!(records[0], Record::Padded(ref d, n) if d.len() == 1 && n == MAX_FRAME_DATA - 1 - HEADER_LEN));
+        assert!(records[1..].iter().all(|r| matches!(r, Record::Waste(n) if *n == MAX_FRAME_DATA)));
     }
 
     #[test]
@@ -1072,7 +2004,7 @@ mod tests {
 
     /// Lengths of the records, and what they carry once the waste is taken out.
     fn shaped(sizes: &[Option<usize>], data: &[u8]) -> (Vec<usize>, Vec<u8>) {
-        let records = shape(sizes, Bytes::copy_from_slice(data));
+        let records: Vec<Bytes> = shape(sizes, Bytes::copy_from_slice(data)).into_iter().map(Record::into_bytes).collect();
         let lengths = records.iter().map(Bytes::len).collect();
         let mut wire = BytesMut::new();
         records.iter().for_each(|r| wire.extend_from_slice(r));
@@ -1244,7 +2176,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_reports_how_its_session_ended() {
         let stream_with = |ended: Option<Ended>| {
-            let (outgoing, _) = mpsc::channel(1);
+            let (outgoing, _) = mpsc::channel::<BytesMut>(1);
             let (to_app, incoming) = mpsc::channel(1);
             let end = Arc::new(End::default());
             if let Some(ended) = ended {

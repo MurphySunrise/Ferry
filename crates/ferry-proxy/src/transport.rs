@@ -11,7 +11,7 @@ use serde::de::Deserializer;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tls::TlsClient;
+use crate::tls::{TlsClient, Verify};
 use crate::ws::{self, WsConfig};
 
 /// Time allowed for the TLS and WebSocket handshakes after TCP connects.
@@ -120,6 +120,10 @@ pub struct StreamOpts {
     #[serde(deserialize_with = "string_map")]
     pub ws_headers: BTreeMap<String, String>,
     pub reality_opts: Option<Value>,
+    /// A pinned certificate digest. Set by protocols that read `fingerprint`
+    /// themselves (AnyTLS); not read from the shared fields.
+    #[serde(skip)]
+    pub pin: Option<[u8; 32]>,
 }
 
 fn is_set(v: &Option<Value>) -> bool {
@@ -193,7 +197,12 @@ impl Transport {
             } else {
                 opts.alpn.clone()
             };
-            Some(TlsClient::new(sni.trim(), opts.skip_cert_verify, &alpn).map_err(|e| invalid(cfg, e))?)
+            let verify = match (opts.pin, opts.skip_cert_verify) {
+                (Some(pin), _) => Verify::Pin(pin),
+                (None, true) => Verify::Skip,
+                (None, false) => Verify::Standard,
+            };
+            Some(TlsClient::with_verify(sni.trim(), verify, &alpn).map_err(|e| invalid(cfg, e))?)
         } else {
             None
         };
@@ -237,6 +246,16 @@ impl Transport {
         let tcp = self.dialer.tcp(&self.server).await?;
         let peer = tcp.peer_addr()?;
         Ok((self.handshake(Box::new(tcp)).await?, peer))
+    }
+
+    /// Connects to one known address of the server, without resolving its
+    /// name, and runs the transport handshakes (TLS still verifies the
+    /// configured name). For work done off the caller's task, where the
+    /// caller's task-local context (pinned address, DNS loop detection) is
+    /// not available.
+    pub async fn connect_addr(&self, addr: SocketAddr) -> io::Result<BoxStream> {
+        let tcp = self.dialer.tcp(&Target::from(addr)).await?;
+        self.handshake(Box::new(tcp)).await
     }
 
     async fn handshake(&self, mut stream: BoxStream) -> io::Result<BoxStream> {

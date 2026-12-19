@@ -28,10 +28,13 @@ mod vmess;
 mod ws;
 
 #[cfg(test)]
+mod anytls_pool_tests;
+#[cfg(test)]
 mod loopback_tests;
 #[cfg(test)]
 mod sing_box_tests;
 
+pub use anytls::{anytls_session_stats, AnyTlsSessionStats};
 pub use direct::{Direct, Reject};
 
 /// Builds a node from one `proxies:` entry.

@@ -587,3 +587,240 @@ async fn sing_box_anytls_padding_scheme_from_the_server() {
     }
     check_udp(&out, std::slice::from_ref(&udp_target)).await;
 }
+
+// ---- AnyTLS session reuse ----
+
+/// Forwards loopback connections to a sing-box, counting them. The port
+/// stays while the sing-box behind it is replaced.
+struct CountingProxy {
+    port: u16,
+    upstream: Arc<std::sync::Mutex<u16>>,
+    /// Connections accepted, ever: the TLS connections the client opened.
+    accepted: Arc<AtomicUsize>,
+    /// Connections open now.
+    live: Arc<AtomicUsize>,
+}
+
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CountingProxy {
+    async fn start(upstream: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let this = Self {
+            port: listener.local_addr().unwrap().port(),
+            upstream: Arc::new(std::sync::Mutex::new(upstream)),
+            accepted: Arc::default(),
+            live: Arc::default(),
+        };
+        let (upstream, accepted, live) = (this.upstream.clone(), this.accepted.clone(), this.live.clone());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                live.fetch_add(1, Ordering::SeqCst);
+                let guard = Live(live.clone());
+                let port = *upstream.lock().unwrap();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Ok(mut server) = TcpStream::connect(("127.0.0.1", port)).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        this
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+}
+
+fn pooled_node(name: &str, port: u16, extra: Value, tune: impl FnOnce(&mut crate::anytls::PoolConfig)) -> Arc<dyn Outbound> {
+    let mut config = json!({
+        "name": name, "type": "anytls", "server": "127.0.0.1", "port": port, "password": ANYTLS_PASSWORD,
+        "sni": "proxy.test", "skip-cert-verify": true, "udp": true,
+    });
+    config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    crate::anytls::build_with(&serde_json::from_value(config).unwrap(), ferry_common::Dialer::system(), tune).unwrap()
+}
+
+fn pool_stats(name: &str) -> crate::AnyTlsSessionStats {
+    crate::anytls_session_stats().into_iter().find(|s| s.node == name && !s.retired).unwrap()
+}
+
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+#[tokio::test]
+#[ignore = "needs the sing-box binary"]
+async fn sing_box_anytls_sessions_are_reused() {
+    let (echo, banner, udp_target) = (tcp_echo().await, tcp_banner().await, udp_echo().await);
+    let (sing_box, port) = anytls_sing_box(&[]).await;
+    let proxy = CountingProxy::start(port).await;
+    let name = "sb-reuse";
+    let out = pooled_node(name, proxy.port, json!({}), |_| {});
+    let idle = |n: usize| move || pool_stats(name).sessions_idle == n;
+
+    // One after another: one TLS connection for all of them, sing-box
+    // taking a new stream on it after each FIN.
+    for _ in 0..5 {
+        check_tcp(&out, &ip_target(echo)).await;
+        until("the session is idle", idle(1)).await;
+    }
+    check_tcp(&out, &named(echo)).await;
+    until("the session is idle", idle(1)).await;
+    check_banner(&out, &ip_target(banner)).await;
+    until("the session is idle", idle(1)).await;
+    // The answer after the sending side is shut down, and the tail of an
+    // upload just before the stream is dropped, on a reused session.
+    const ANSWER: usize = 200_000;
+    assert_eq!(request_then_fin(&out, &ip_target(tcp_slow_responder(ANSWER).await)).await, ANSWER);
+    until("the session is idle", idle(1)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink = ip_target(listener.local_addr().unwrap());
+    let received = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        all.len()
+    });
+    let mut stream = out.connect_tcp(&sink).await.unwrap();
+    stream.write_all(&pattern(300_000)).await.unwrap();
+    drop(stream);
+    assert_eq!(tokio::time::timeout(STEP, received).await.expect("the upload never finished").unwrap(), 300_000);
+    until("the session is idle", idle(1)).await;
+    // UDP over the same session.
+    check_udp(&out, &[ip_target(udp_target)]).await;
+    until("the session is idle", idle(1)).await;
+    assert_eq!(proxy.accepted(), 1, "{:?}", pool_stats(name));
+    let s = pool_stats(name);
+    assert_eq!((s.sessions_created, s.sessions_reused), (1, s.streams_opened - 1), "{s:?}");
+    assert_eq!(s.streams_opened, 10, "{s:?}");
+    assert!(sing_box.logged(&format!("inbound UoT connection to {udp_target}")).await, "{}", sing_box.log());
+    // A name as well: it needs a stream of its own beside the shared one,
+    // so a second session, while both are busy at once.
+    check_udp(&out, &[ip_target(udp_target), named(udp_target)]).await;
+    until("both idle", || pool_stats(name).sessions_idle == 2).await;
+    assert_eq!(proxy.accepted(), 2);
+    assert!(sing_box.logged(&format!("inbound UoT connect connection to {}", named(udp_target))).await);
+    // A destination sing-box cannot reach fails that stream only; the
+    // session stays and is used again.
+    let closed = Target::from_host_port("127.0.0.1", free_port().await);
+    let error = read_error(&out, &closed).await;
+    assert!(error.to_string().contains("connection refused"), "{error}");
+    until("the sessions are idle", idle(2)).await;
+    check_tcp(&out, &ip_target(echo)).await;
+    assert_eq!(proxy.accepted(), 2);
+    until("the sessions are idle", idle(2)).await;
+
+    // Side by side: one session each, then all of them reused.
+    let echo_target = ip_target(echo);
+    let streams: Vec<_> = futures_util::future::join_all((0..4).map(|_| out.connect_tcp(&echo_target))).await;
+    drop(streams);
+    until("four idle", idle(4)).await;
+    assert_eq!(proxy.accepted(), 4);
+    let work = (0..4).map(|_| {
+        let out = out.clone();
+        tokio::spawn(async move { check_tcp(&out, &ip_target(echo)).await })
+    });
+    for task in work.collect::<Vec<_>>() {
+        task.await.unwrap();
+    }
+    assert_eq!(proxy.accepted(), 4);
+
+    // Dropping the node closes them all.
+    drop(out);
+    until("every connection closed", || proxy.live() == 0).await;
+    // No errors on sing-box's side, other than the readiness probe of
+    // `SingBox::start` (a bare TCP connect) and the refused destination.
+    let log = sing_box.log();
+    let level = |line: &str| line.split_whitespace().nth(3).map(|l| l.replace(|c: char| !c.is_ascii_uppercase(), ""));
+    let unexpected: Vec<&str> = log
+        .lines()
+        .filter(|l| matches!(level(l).as_deref(), Some("ERROR" | "FATAL" | "WARN")))
+        .filter(|l| !l.contains("TLS handshake: EOF") && !l.contains("connection refused"))
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[tokio::test]
+#[ignore = "needs the sing-box binary"]
+async fn sing_box_anytls_idle_sessions_are_reaped_and_kept_alive() {
+    let echo = ip_target(tcp_echo().await);
+    let (_sing_box, port) = anytls_sing_box(&[]).await;
+    let proxy = CountingProxy::start(port).await;
+    let name = "sb-reap";
+    let out = pooled_node(name, proxy.port, json!({ "min-idle-session": 1 }), |c| {
+        c.check_interval = Duration::from_millis(200);
+        c.idle_timeout = Duration::from_millis(400);
+        c.heart_grace = Duration::from_millis(500);
+    });
+    let streams: Vec<_> = futures_util::future::join_all((0..3).map(|_| out.connect_tcp(&echo))).await;
+    drop(streams);
+    until("three idle", || pool_stats(name).sessions_idle == 3).await;
+    until("two reaped", || pool_stats(name).reaped_idle == 2).await;
+    until("sing-box's side closed too", || proxy.live() == 1).await;
+    // The one kept answers sing-box's heart requests... and ours: it is
+    // not found dead over several rounds.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let s = pool_stats(name);
+    assert_eq!((s.sessions_idle, s.sessions_open, s.discarded_dead), (1, 1, 0), "{s:?}");
+    check_tcp(&out, &echo).await;
+    assert_eq!(proxy.accepted(), 3);
+}
+
+#[tokio::test]
+#[ignore = "needs the sing-box binary"]
+async fn sing_box_anytls_sessions_recover_after_a_restart() {
+    let (echo, udp_target) = (ip_target(tcp_echo().await), ip_target(udp_echo().await));
+    let (sing_box, port) = anytls_sing_box(&[]).await;
+    let proxy = CountingProxy::start(port).await;
+    let name = "sb-restart";
+    let out = pooled_node(name, proxy.port, json!({ "min-idle-session": 3 }), |_| {});
+    let streams: Vec<_> = futures_util::future::join_all((0..3).map(|_| out.connect_tcp(&echo))).await;
+    drop(streams);
+    until("three idle", || pool_stats(name).sessions_idle == 3).await;
+
+    // sing-box goes away: the pooled sessions see their connections end.
+    drop(sing_box);
+    until("the sessions ended", || pool_stats(name).sessions_open == 0).await;
+    let down = pool_stats(name);
+    // Opening fails at once while it is down, one attempt per request.
+    for _ in 0..3 {
+        let started = tokio::time::Instant::now();
+        assert!(tokio::time::timeout(STEP, out.connect_tcp(&echo)).await.unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(proxy.accepted(), 3 + 3, "no attempts beyond the requests");
+    let still = pool_stats(name);
+    assert_eq!(still.sessions_created, down.sessions_created, "{still:?}");
+    assert_eq!(still.discarded_dead, 3, "{still:?}");
+
+    // A new sing-box (behind the same address): new sessions work and are reused.
+    let (_sing_box, port) = anytls_sing_box(&[]).await;
+    *proxy.upstream.lock().unwrap() = port;
+    for _ in 0..3 {
+        check_tcp(&out, &echo).await;
+        until("idle", || pool_stats(name).sessions_idle == 1).await;
+    }
+    check_udp(&out, std::slice::from_ref(&udp_target)).await;
+    assert_eq!(proxy.accepted(), 3 + 3 + 1);
+}
