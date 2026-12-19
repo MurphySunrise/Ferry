@@ -1,0 +1,30 @@
+[package]
+name = "ferry-proxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes = "0.9.4"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+blake3 = "1.8.9"
+bytes = "1.12.2"
+crc32fast = "1.5.6"
+ferry-common = { version = "0.1.0", path = "../ferry-common" }
+md-5 = "0.11.0"
+ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+shake = "0.1.0"
+tokio = { version = "1.54.2", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+futures-util = "0.3.34"
+rcgen = "0.14.12"
+shadowsocks = { version = "1.25.0", features = ["aead-cipher-2022"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-tungstenite = "0.30.0"

@@ -1,0 +1,20 @@
+//! The Ferry core: profile loading, rule routing, the mixed inbound, the
+//! control API and everything that ties the other crates together.
+
+pub mod api;
+#[cfg(not(feature = "full"))]
+mod builtin;
+pub mod config;
+pub mod core;
+pub mod dispatcher;
+pub mod fsutil;
+pub mod geoip;
+pub mod inbound;
+pub mod loader;
+pub mod logbus;
+pub mod profiles;
+pub mod proxies;
+pub mod rules;
+pub mod service;
+pub mod stats;
+pub mod sysproxy;

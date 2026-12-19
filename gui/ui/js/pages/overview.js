@@ -1,0 +1,186 @@
+import { api } from '../api.js';
+import { HISTORY, on, refreshStatus, state, use } from '../store.js';
+import { attempt, segmented, toggle } from '../ui.js';
+import { formatBytes, formatSpeed, h, spanText, svg } from '../util.js';
+
+const MODE_NOTES = {
+  rule: '按订阅里的规则决定每个连接直连还是走代理',
+  global: '所有连接都走「GLOBAL」组里选中的节点',
+  direct: '所有连接都直连，不经过代理',
+};
+
+function switchCard(name, onChange) {
+  const stateText = h('span');
+  const dot = h('span', { class: 'dot' });
+  const note = h('div', { class: 'toggle-note' });
+  const control = toggle({ label: name, large: true, onChange });
+  const el = h('div', { class: 'panel toggle-card' },
+    h('div', { class: 'toggle-main' },
+      h('div', { class: 'toggle-name', text: name }),
+      h('div', { class: 'toggle-state' }, dot, stateText),
+      note,
+    ),
+    control,
+  );
+  return {
+    el,
+    control,
+    /** tone: 'on' | 'off' | 'bad' */
+    set(checked, tone, text, noteContent) {
+      control.set(checked);
+      el.dataset.tone = tone;
+      dot.className = `dot ${tone === 'on' ? 'on' : tone === 'bad' ? 'bad' : ''}`;
+      stateText.textContent = text;
+      note.replaceChildren(...[noteContent].flat().filter(Boolean));
+    },
+  };
+}
+
+function sparkline() {
+  const W = 300, H = 72;
+  const area = svg('path', { class: 'spark-area' });
+  const down = svg('polyline', { class: 'spark-down' });
+  const up = svg('polyline', { class: 'spark-up' });
+  const el = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', class: 'spark', role: 'img', 'aria-label': '最近一分钟的上传和下载速度' }, area, down, up);
+  const peak = h('div', { class: 'spark-peak num' });
+  return {
+    el: h('div', { class: 'spark-wrap' }, el, peak),
+    draw(history) {
+      const max = Math.max(16 * 1024, ...history.map((p) => Math.max(p.up, p.down)));
+      const x = (i) => ((i / (HISTORY - 1)) * W).toFixed(1);
+      const y = (v) => (H - 2 - (v / max) * (H - 6)).toFixed(1);
+      const line = (key) => history.map((p, i) => `${x(i)},${y(p[key])}`).join(' ');
+      down.setAttribute('points', line('down'));
+      up.setAttribute('points', line('up'));
+      area.setAttribute('d', `M0,${H} L${history.map((p, i) => `${x(i)},${y(p.down)}`).join(' L')} L${W},${H} Z`);
+      peak.textContent = `纵轴上限 ${formatSpeed(max)}`;
+    },
+  };
+}
+
+function stat(label) {
+  const value = h('div', { class: 'stat-value num', text: '—' });
+  return { el: h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: label }), value), value };
+}
+
+export default {
+  id: 'overview',
+  title: '概览',
+  mount(root, _actions, { go }) {
+    const release = [use('memory'), use('connections')];
+    let profileNames = null;
+    let profilesFor;
+
+    const sys = switchCard('系统代理', async (enable) => {
+      await attempt(() => api('PUT', '/ferry/sysproxy', { enable }));
+      await refreshStatus();
+    });
+    const tun = switchCard('TUN 模式', async (enable) => {
+      await attempt(() => api('PUT', '/ferry/tun', { enable }));
+      await refreshStatus();
+    });
+
+    const modeNote = h('div', { class: 'mode-note' });
+    const mode = segmented([['rule', '规则'], ['global', '全局'], ['direct', '直连']], async (value) => {
+      mode.set(value);
+      await attempt(() => api('PATCH', '/configs', { mode: value }));
+      await refreshStatus();
+    });
+
+    const upNow = h('div', { class: 'speed-value num', text: '0 B/s' });
+    const downNow = h('div', { class: 'speed-value num', text: '0 B/s' });
+    const spark = sparkline();
+
+    const stats = {
+      up: stat('上传总量'), down: stat('下载总量'), conns: stat('活动连接'), memory: stat('内核内存'),
+      profile: stat('当前订阅'), uptime: stat('运行时间'), port: stat('混合端口'), version: stat('内核版本'),
+    };
+
+    root.append(
+      h('div', { class: 'grid two' }, sys.el, tun.el),
+      h('div', { class: 'panel mode-row' }, h('div', { class: 'row-label', text: '代理模式' }), mode, modeNote),
+      h('div', { class: 'panel traffic' },
+        h('div', { class: 'speeds' },
+          h('div', { class: 'speed' }, h('div', { class: 'speed-label' }, h('span', { class: 'key down' }), '下载'), downNow),
+          h('div', { class: 'speed' }, h('div', { class: 'speed-label' }, h('span', { class: 'key up' }), '上传'), upNow),
+        ),
+        spark.el,
+      ),
+      h('div', { class: 'panel stats' }, Object.values(stats).map((s) => s.el)),
+    );
+
+    async function loadProfiles(profileId) {
+      profilesFor = profileId;
+      try {
+        const list = await api('GET', '/ferry/profiles');
+        profileNames = new Map(list.map((p) => [p.id, p.name]));
+      } catch {
+        profileNames = null;
+      }
+      renderStatus();
+    }
+
+    function renderStatus() {
+      const status = state.status;
+      const configs = state.configs;
+      const offline = state.connected === false;
+      sys.control.lock(offline);
+      tun.control.lock(offline);
+      if (offline) {
+        sys.set(false, 'off', '未连接', '');
+        tun.set(false, 'off', '未连接', '');
+        return;
+      }
+      if (!status || !configs) return;
+      const port = status.mixedPort;
+
+      sys.set(status.sysProxy, status.sysProxy ? 'on' : 'off', status.sysProxy ? '已开启' : '已关闭',
+        status.sysProxy ? `系统的 HTTP 和 SOCKS 代理指向 127.0.0.1:${port}` : '只有手动填了代理地址的程序会经过 Ferry');
+
+      const t = status.tun || {};
+      if (t.enabled && t.running) {
+        tun.set(true, 'on', '已开启', `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管`);
+      } else if (t.enabled) {
+        tun.set(true, 'bad', '未能启动', t.error || '虚拟网卡没有运行');
+      } else if (!status.privileged) {
+        tun.set(false, 'off', '已关闭', ['需要管理员权限，', h('button', { class: 'link', type: 'button', text: '先在设置里安装服务', onClick: () => go('settings') })]);
+      } else {
+        tun.set(false, 'off', '已关闭', '开启后不读系统代理的程序也会被接管');
+      }
+
+      mode.set(configs.mode);
+      modeNote.textContent = MODE_NOTES[configs.mode] || '';
+
+      stats.uptime.value.textContent = spanText(status.uptime);
+      stats.port.value.textContent = String(port);
+      stats.version.value.textContent = status.version || '—';
+      if (status.profile !== profilesFor) loadProfiles(status.profile);
+      stats.profile.value.textContent = status.profile ? profileNames?.get(status.profile) ?? '…' : '未选择';
+      stats.profile.value.title = stats.profile.value.textContent;
+    }
+    function renderTraffic() {
+      upNow.textContent = formatSpeed(state.traffic.up);
+      downNow.textContent = formatSpeed(state.traffic.down);
+      spark.draw(state.trafficHistory);
+    }
+    function renderConns() {
+      stats.up.value.textContent = formatBytes(state.conns.uploadTotal);
+      stats.down.value.textContent = formatBytes(state.conns.downloadTotal);
+      stats.conns.value.textContent = String(state.conns.connections.length);
+    }
+    function renderMemory() {
+      stats.memory.value.textContent = state.memory ? formatBytes(state.memory) : '—';
+    }
+
+    const off = [on('status', renderStatus), on('traffic', renderTraffic), on('connections', renderConns), on('memory', renderMemory)];
+    renderStatus();
+    renderTraffic();
+    renderConns();
+    renderMemory();
+
+    return () => {
+      off.forEach((f) => f());
+      release.forEach((f) => f());
+    };
+  },
+};

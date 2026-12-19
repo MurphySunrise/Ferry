@@ -1,0 +1,352 @@
+//! Finding, starting and talking to the Ferry core process.
+//!
+//! The core is a separate program (`ferry run --dir <data_dir>`) that serves an
+//! HTTP API on 127.0.0.1:9790. It may already be running as the root service;
+//! in that case this app only talks to it. Otherwise the app starts it as a
+//! child and stops it again on quit.
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const DEFAULT_API: &str = "127.0.0.1:9790";
+const QUICK: Duration = Duration::from_millis(800);
+/// Turning TUN on creates a device and rewrites routes; give it room.
+pub const SLOW: Duration = Duration::from_secs(15);
+/// Stop respawning after this many consecutive failed starts.
+const MAX_FAILURES: u32 = 3;
+
+pub struct Core {
+    pub data_dir: PathBuf,
+    pub api: SocketAddr,
+    candidates: Vec<PathBuf>,
+    child: Mutex<Option<Child>>,
+    /// Set while a service install/uninstall is in flight, so the watcher
+    /// thread does not start a child that would fight the service for the port.
+    busy: AtomicBool,
+    failures: AtomicU32,
+    error: Mutex<Option<String>>,
+}
+
+impl Core {
+    pub fn new(data_dir: PathBuf, resource_dir: Option<PathBuf>) -> Self {
+        let name = if cfg!(windows) { "ferry.exe" } else { "ferry" };
+        let mut candidates = Vec::new();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+            candidates.push(dir.join(name));
+        }
+        if let Some(dir) = resource_dir {
+            candidates.push(dir.join(name));
+        }
+        if let Some(path) = std::env::var_os("FERRY_CORE") {
+            candidates.push(PathBuf::from(path));
+        }
+        let api = std::env::var("FERRY_API")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| DEFAULT_API.parse().expect("default API address"));
+        Self {
+            data_dir,
+            api,
+            candidates,
+            child: Mutex::new(None),
+            busy: AtomicBool::new(false),
+            failures: AtomicU32::new(0),
+            error: Mutex::new(None),
+        }
+    }
+
+    pub fn binary(&self) -> Option<PathBuf> {
+        self.candidates.iter().find(|p| p.is_file()).cloned()
+    }
+
+    /// The API secret the core wrote to `<data_dir>/secret`; empty until the
+    /// core has started once.
+    pub fn secret(&self) -> String {
+        std::fs::read_to_string(self.data_dir.join("secret"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+
+    /// True if anything speaking HTTP answers on the API port.
+    pub fn answering(&self) -> bool {
+        self.http("GET", "/version", None, QUICK).is_ok()
+    }
+
+    /// True while a core started by this app is alive.
+    pub fn spawned(&self) -> bool {
+        match self.child.lock().unwrap().as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    /// Starts the core as a child unless one is already answering or starting.
+    pub fn ensure(&self) {
+        if self.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.answering() {
+            self.failures.store(0, Ordering::SeqCst);
+            *self.error.lock().unwrap() = None;
+            return;
+        }
+        let mut guard = self.child.lock().unwrap();
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return, // still starting up
+                _ => {
+                    *guard = None;
+                    self.failures.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        if self.failures.load(Ordering::SeqCst) >= MAX_FAILURES {
+            *self.error.lock().unwrap() = Some("内核连续启动失败，已停止重试".into());
+            return;
+        }
+        match self.spawn() {
+            Ok(child) => *guard = Some(child),
+            Err(message) => *self.error.lock().unwrap() = Some(message),
+        }
+    }
+
+    /// Clears the failure count and tries again.
+    pub fn retry(&self) {
+        self.failures.store(0, Ordering::SeqCst);
+        *self.error.lock().unwrap() = None;
+        self.ensure();
+    }
+
+    fn spawn(&self) -> Result<Child, String> {
+        let bin = self.binary().ok_or_else(|| "找不到内核程序 ferry".to_string())?;
+        std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+        // The pipe on stdin is never written to. It stays open for as long as
+        // this process lives (the handle is kept inside `Child`), so the core
+        // sees it close, and exits, whenever this app goes away, even if it is
+        // force-quit and never gets to run `stop_child`.
+        Command::new(&bin)
+            .arg("run")
+            .arg("--dir")
+            .arg(&self.data_dir)
+            .arg("--exit-with-parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法启动内核：{e}"))
+    }
+
+    /// Stops the child this app started, if any. Asks politely first so the
+    /// core can put the system proxy settings and routes back.
+    pub fn stop_child(&self) {
+        let Some(mut child) = self.child.lock().unwrap().take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("/bin/kill").arg("-TERM").arg(child.id().to_string()).status();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Installs or removes the root service by running the core's own
+    /// `service` subcommand through macOS's administrator prompt. The password
+    /// is typed into the system dialog; this app never sees it.
+    #[cfg(target_os = "macos")]
+    pub fn service(&self, install: bool) -> Result<(), String> {
+        let bin = self.binary().ok_or_else(|| "找不到内核程序 ferry".to_string())?;
+        let command = if install {
+            format!(
+                "{} service install --dir {}",
+                sh_quote(&bin.to_string_lossy()),
+                sh_quote(&self.data_dir.to_string_lossy())
+            )
+        } else {
+            format!("{} service uninstall", sh_quote(&bin.to_string_lossy()))
+        };
+        let script = format!(
+            "do shell script \"{}\" with administrator privileges",
+            command.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+
+        self.busy.store(true, Ordering::SeqCst);
+        if install {
+            // Free the API port for the service.
+            self.stop_child();
+        }
+        let result = match Command::new("/usr/bin/osascript").arg("-e").arg(&script).output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.contains("-128") {
+                    Err("已取消".to_string())
+                } else {
+                    Err(stderr)
+                }
+            }
+            Err(e) => Err(format!("无法运行 osascript：{e}")),
+        };
+        if result.is_ok() {
+            // Wait for the service to come up (install) or go away (uninstall).
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline && self.answering() != install {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        self.busy.store(false, Ordering::SeqCst);
+        self.retry();
+        result
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn service(&self, _install: bool) -> Result<(), String> {
+        Err("服务模式目前只支持 macOS".into())
+    }
+
+    /// One HTTP request to the core. Returns the status code and body.
+    pub fn http(&self, method: &str, path: &str, body: Option<&str>, timeout: Duration) -> io::Result<(u16, String)> {
+        let mut stream = TcpStream::connect_timeout(&self.api, timeout.min(Duration::from_secs(2)))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
+            self.api
+        );
+        let secret = self.secret();
+        if !secret.is_empty() {
+            request.push_str(&format!("Authorization: Bearer {secret}\r\n"));
+        }
+        if let Some(body) = body {
+            request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+        }
+        request.push_str("\r\n");
+        if let Some(body) = body {
+            request.push_str(body);
+        }
+        stream.write_all(request.as_bytes())?;
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(response) = parse_response(&raw, false) {
+                return Ok(response);
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        parse_response(&raw, true).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))
+    }
+}
+
+/// Parses an HTTP/1.1 response. Returns `None` while it is still incomplete;
+/// `eof` says the peer has closed, which ends a body with no declared length.
+fn parse_response(raw: &[u8], eof: bool) -> Option<(u16, String)> {
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..head_end]).ok()?;
+    let body = &raw[head_end + 4..];
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.to_ascii_lowercase().contains("chunked");
+        }
+    }
+
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    if status == 204 || status == 304 {
+        return Some((status, String::new()));
+    }
+    if chunked {
+        return dechunk(body).map(|b| (status, text(&b)));
+    }
+    match content_length {
+        Some(n) if body.len() >= n => Some((status, text(&body[..n]))),
+        Some(_) => None,
+        None if eof => Some((status, text(body))),
+        None => None,
+    }
+}
+
+fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&body[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if body.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+/// Quotes a string for /bin/sh so that spaces and quotes stay literal.
+#[cfg(target_os = "macos")]
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_length_and_chunked() {
+        let full = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(parse_response(full, false), Some((200, "hello".into())));
+        assert_eq!(parse_response(&full[..full.len() - 2], false), None);
+
+        let chunked = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked, false), Some((403, "abcde".into())));
+        assert_eq!(parse_response(&chunked[..chunked.len() - 5], false), None);
+
+        assert_eq!(parse_response(b"HTTP/1.1 204 No Content\r\n\r\n", false), Some((204, String::new())));
+        let until_close = b"HTTP/1.0 200 OK\r\n\r\nbody";
+        assert_eq!(parse_response(until_close, false), None);
+        assert_eq!(parse_response(until_close, true), Some((200, "body".into())));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quotes_paths_with_spaces_and_quotes() {
+        assert_eq!(sh_quote("/a b/c"), "'/a b/c'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+}

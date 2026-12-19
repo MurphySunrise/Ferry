@@ -1,0 +1,271 @@
+//! Clash-format profile parsing.
+//!
+//! Parsing is deliberately forgiving: a subscription with one malformed node
+//! or an unknown key should still load. Each list entry is decoded on its own
+//! and a bad entry is skipped with a warning.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use ferry_common::ProxyConfig;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default)]
+pub struct Profile {
+    pub general: General,
+    pub dns: DnsSection,
+    pub tun: TunSection,
+    pub proxies: Vec<ProxyConfig>,
+    pub groups: Vec<GroupConfig>,
+    pub rules: Vec<String>,
+    pub rule_providers: BTreeMap<String, RuleProviderConfig>,
+    pub geox_url: GeoxUrl,
+    /// Human-readable notes about things that were skipped while parsing.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct General {
+    pub mixed_port: Option<u16>,
+    pub port: Option<u16>,
+    pub socks_port: Option<u16>,
+    pub allow_lan: Option<bool>,
+    pub mode: Option<String>,
+    pub log_level: Option<String>,
+    pub ipv6: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct DnsSection {
+    pub enable: Option<bool>,
+    pub ipv6: Option<bool>,
+    pub fake_ip_range: Option<String>,
+    #[serde(deserialize_with = "string_list")]
+    pub fake_ip_filter: Vec<String>,
+    #[serde(deserialize_with = "string_list")]
+    pub nameserver: Vec<String>,
+    #[serde(deserialize_with = "string_list")]
+    pub default_nameserver: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct TunSection {
+    pub enable: Option<bool>,
+    pub mtu: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct GeoxUrl {
+    pub mmdb: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct GroupConfig {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "string_list")]
+    pub proxies: Vec<String>,
+    /// Proxy providers; not supported yet, only reported.
+    #[serde(default, rename = "use", deserialize_with = "string_list")]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub tolerance: Option<u64>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    #[serde(default)]
+    pub include_all: bool,
+    #[serde(default)]
+    pub include_all_proxies: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RuleProviderConfig {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default = "default_behavior")]
+    pub behavior: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub interval: Option<u64>,
+    #[serde(default, deserialize_with = "string_list")]
+    pub payload: Vec<String>,
+}
+
+fn default_behavior() -> String {
+    "classical".into()
+}
+
+/// Accepts a missing key, `null`, a single scalar or a list of scalars.
+fn string_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().filter_map(scalar_to_string).collect(),
+        other => scalar_to_string(&other).into_iter().collect(),
+    })
+}
+
+fn scalar_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Parses YAML text into a JSON value tree, resolving anchors and `<<` merges.
+pub fn yaml_to_json(text: &str) -> Result<Value> {
+    let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).context("YAML 语法错误")?;
+    doc.apply_merge().context("YAML 合并键（<<）无法展开")?;
+    serde_json::to_value(&doc).context("YAML 内容无法转换")
+}
+
+impl Profile {
+    pub fn parse(text: &str) -> Result<Profile> {
+        let doc = yaml_to_json(text)?;
+        let Value::Object(map) = doc else {
+            anyhow::bail!("配置文件的顶层不是键值表，可能不是 Clash 格式的订阅");
+        };
+
+        let mut warnings = Vec::new();
+        let general: General = serde_json::from_value(Value::Object(map.clone())).unwrap_or_else(|e| {
+            warnings.push(format!("通用设置有无法识别的值，已用默认值：{e}"));
+            General::default()
+        });
+
+        let mut profile = Profile {
+            general,
+            dns: section(&map, "dns", &mut warnings),
+            tun: section(&map, "tun", &mut warnings),
+            geox_url: section(&map, "geox-url", &mut warnings),
+            ..Default::default()
+        };
+
+        for (i, item) in list(&map, "proxies").iter().enumerate() {
+            match serde_json::from_value::<ProxyConfig>(item.clone()) {
+                Ok(p) if !p.name.is_empty() => profile.proxies.push(p),
+                Ok(_) => warnings.push(format!("第 {} 个节点没有名字，已跳过", i + 1)),
+                Err(e) => warnings.push(format!("第 {} 个节点无法解析，已跳过：{e}", i + 1)),
+            }
+        }
+        for (i, item) in list(&map, "proxy-groups").iter().enumerate() {
+            match serde_json::from_value::<GroupConfig>(item.clone()) {
+                Ok(g) => profile.groups.push(g),
+                Err(e) => warnings.push(format!("第 {} 个代理组无法解析，已跳过：{e}", i + 1)),
+            }
+        }
+        profile.rules = list(&map, "rules").iter().filter_map(scalar_to_string).collect();
+
+        if let Some(Value::Object(providers)) = map.get("rule-providers") {
+            for (name, item) in providers {
+                match serde_json::from_value::<RuleProviderConfig>(item.clone()) {
+                    Ok(p) => {
+                        profile.rule_providers.insert(name.clone(), p);
+                    }
+                    Err(e) => warnings.push(format!("规则集 {name} 无法解析，已跳过：{e}")),
+                }
+            }
+        }
+        if matches!(map.get("proxy-providers"), Some(Value::Object(m)) if !m.is_empty()) {
+            warnings.push("配置里用了 proxy-providers（节点集），当前版本还不支持，这部分节点不会出现".into());
+        }
+
+        profile.warnings = warnings;
+        Ok(profile)
+    }
+}
+
+fn section<T: DeserializeOwned + Default>(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> T {
+    match map.get(key) {
+        None | Some(Value::Null) => T::default(),
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_else(|e| {
+            warnings.push(format!("{key} 部分有无法识别的值，已用默认值：{e}"));
+            T::default()
+        }),
+    }
+}
+
+fn list<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> &'a [Value] {
+    match map.get(key) {
+        Some(Value::Array(items)) => items,
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [223.5.5.5, "https://doh.pub/dns-query"]
+  fake-ip-filter:
+    - "*.lan"
+pg: &pg {type: url-test, url: "http://www.gstatic.com/generate_204", interval: 300}
+proxies:
+  - {name: hk1, type: ss, server: a.example.com, port: 8388, cipher: aes-128-gcm, password: x, udp: true}
+  - {name: jp1, type: trojan, server: b.example.com, port: "443", password: y}
+  - {type: ss, server: nameless}
+  - not-a-map
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [AUTO, hk1, jp1, DIRECT]}
+  - {name: AUTO, <<: *pg, proxies: [hk1, jp1]}
+rule-providers:
+  ads: {type: http, behavior: domain, url: "https://example.com/ads.yaml", interval: 86400}
+rules:
+  - RULE-SET,ads,REJECT
+  - DOMAIN-SUFFIX,google.com,PROXY
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+"#;
+
+    #[test]
+    fn parses_a_typical_profile() {
+        let p = Profile::parse(SAMPLE).unwrap();
+        assert_eq!(p.general.mixed_port, Some(7890));
+        assert_eq!(p.proxies.len(), 2);
+        assert_eq!(p.proxies[1].port, 443);
+        assert_eq!(p.groups.len(), 2);
+        assert_eq!(p.groups[1].kind, "url-test");
+        assert_eq!(p.groups[1].interval, Some(300));
+        assert_eq!(p.rules.len(), 4);
+        assert_eq!(p.rule_providers["ads"].behavior, "domain");
+        assert_eq!(p.dns.nameserver.len(), 2);
+        assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn rejects_non_profile_text() {
+        assert!(Profile::parse("just some text").is_err());
+        assert!(Profile::parse("{{{").is_err());
+    }
+}

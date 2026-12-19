@@ -1,0 +1,20 @@
+[package]
+name = "ferry-dns"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+ferry-common = { version = "0.1.0", path = "../ferry-common" }
+futures-util = "0.3.34"
+httparse = "1.10.1"
+lru = "0.19.2"
+rand = "0.10.5"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.54.2", features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1.45"
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "test-util"] }
