@@ -1,7 +1,14 @@
 //! Upstream DNS servers: plain UDP, plain TCP, DNS over TLS, DNS over HTTPS.
 //!
-//! Every socket comes from `ferry_common::net`, so upstream queries leave
-//! through the physical interface while TUN mode is on.
+//! A server is reached in one of two ways, fixed when it is built:
+//! - directly: every socket comes from `ferry_common::net`, so the query
+//!   leaves through the physical interface while TUN mode is on;
+//! - through the caller's [`UpstreamDialer`], when `respect-rules` is on or
+//!   the entry names a proxy (`#name`).
+//!
+//! A server given by name is resolved through the bootstrap servers
+//! (`default-nameserver`) and nothing else. Those are IP literals reached
+//! directly, so finding a DNS server never needs DNS, and never a tunnel.
 
 use std::future::Future;
 use std::io;
@@ -9,15 +16,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferry_common::net;
+use ferry_common::{net, BoxDatagram, BoxStream, Target};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-use crate::message::{self, Question, CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A};
+use crate::hooks::{UpstreamDialer, UpstreamTarget};
+use crate::message::{self, Question, CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA};
 
 const UDP_FIRST_WAIT: Duration = Duration::from_secs(1);
 const UDP_TOTAL: Duration = Duration::from_secs(3);
@@ -71,6 +77,104 @@ impl TlsConfigs {
     }
 }
 
+/// How an entry asks to be reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// No `#name` suffix: direct, or by the rules when `respect-rules` is on.
+    Default,
+    /// `#DIRECT`: direct even when `respect-rules` is on.
+    Direct,
+    /// `#RULES`: by the rules even when `respect-rules` is off.
+    Rules,
+    /// `#name`: through that proxy or group.
+    Via(String),
+}
+
+/// One nameserver entry, taken apart. Parsing touches nothing: no socket, no
+/// TLS setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Spec {
+    /// The entry as written.
+    pub label: String,
+    pub transport: Transport,
+    /// Hostname or IP literal.
+    pub host: String,
+    /// Set when `host` is an IP literal.
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+    pub route: Route,
+    /// `key=value` options after `#` that Ferry does not act on
+    /// (`h3=true`, `skip-cert-verify=true`, `ecs=...`).
+    pub ignored: Vec<String>,
+}
+
+impl Spec {
+    /// Parses one nameserver entry. The error says why it cannot be used.
+    pub fn parse(entry: &str) -> Result<Spec, String> {
+        let label = entry.trim().to_string();
+        let (spec, fragment) = match label.split_once('#') {
+            Some((spec, fragment)) => (spec.trim(), fragment),
+            None => (label.as_str(), ""),
+        };
+        // Clash allows "#proxy-name" and "#key=value" options, joined by "&".
+        let mut route = Route::Default;
+        let mut ignored = Vec::new();
+        for part in fragment.split('&').map(str::trim).filter(|p| !p.is_empty()) {
+            if part.contains('=') {
+                ignored.push(part.to_string());
+            } else if part.eq_ignore_ascii_case("DIRECT") {
+                route = Route::Direct;
+            } else if part == "RULES" {
+                route = Route::Rules;
+            } else {
+                route = Route::Via(part.to_string());
+            }
+        }
+        let (scheme, rest) = match spec.split_once("://") {
+            Some((s, r)) => (s.to_ascii_lowercase(), r),
+            None => ("udp".to_string(), spec),
+        };
+        // mihomo's "system" entry means the operating system's resolver.
+        // Ferry never asks it: its servers are not ones the profile names.
+        if scheme == "system" || spec.eq_ignore_ascii_case("system") {
+            return Err("the system resolver is not used".to_string());
+        }
+        let (transport, hostport, default_port) = match scheme.as_str() {
+            "udp" => (Transport::Udp, rest, 53),
+            "tcp" => (Transport::Tcp, rest, 53),
+            "tls" => (Transport::Tls, rest, 853),
+            "https" => {
+                let (hostport, path) = match rest.find('/') {
+                    Some(i) => (&rest[..i], rest[i..].to_string()),
+                    None => (rest, "/dns-query".to_string()),
+                };
+                (Transport::Https { path }, hostport, 443)
+            }
+            other => return Err(format!("unsupported scheme {other}://")),
+        };
+        let Some((host, port)) = split_host_port(hostport.trim_end_matches('/'), default_port) else {
+            return Err("invalid address".to_string());
+        };
+        if host.is_empty() {
+            return Err("empty host".to_string());
+        }
+        Ok(Spec { label, transport, ip: host.parse().ok(), host, port, route, ignored })
+    }
+
+    /// True for servers given by IP: usable without any lookup.
+    pub fn is_literal(&self) -> bool {
+        self.ip.is_some()
+    }
+}
+
+/// What an exchange may use besides the server itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Net<'a> {
+    /// Resolves the server's own hostname when it has one.
+    pub bootstrap: &'a [Arc<Upstream>],
+    pub dialer: Option<&'a Arc<dyn UpstreamDialer>>,
+}
+
 pub(crate) struct Upstream {
     pub label: String,
     pub transport: Transport,
@@ -80,8 +184,12 @@ pub(crate) struct Upstream {
     pub ip: Option<IpAddr>,
     port: u16,
     tls: Option<TlsConnector>,
+    /// Reached through the [`UpstreamDialer`] instead of directly.
+    pub routed: bool,
+    /// The proxy the entry named, passed on to the dialer.
+    via: Option<String>,
     resolved: Mutex<Option<(Instant, IpAddr)>>,
-    idle: Mutex<Vec<(Instant, Box<TlsStream<TcpStream>>)>>,
+    idle: Mutex<Vec<(Instant, BoxStream)>>,
 }
 
 /// Splits `host`, `host:port`, `[v6]:port` and a bare IPv6 literal.
@@ -106,81 +214,79 @@ fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
 }
 
 impl Upstream {
-    /// Parses one nameserver entry. Returns `None` (after logging) for schemes
-    /// Ferry does not speak, such as `dhcp://` or `quic://`.
-    pub fn parse(spec: &str, tls: &mut Option<TlsConfigs>) -> Option<Upstream> {
-        let label = spec.trim().to_string();
-        // Clash allows "#proxy-name" and "#h3=true" suffixes; they do not apply here.
-        let spec = label.split('#').next().unwrap_or("").trim();
-        let (scheme, rest) = match spec.split_once("://") {
-            Some((s, r)) => (s.to_ascii_lowercase(), r),
-            None => ("udp".to_string(), spec),
-        };
-        let (transport, hostport, default_port) = match scheme.as_str() {
-            "udp" => (Transport::Udp, rest, 53),
-            "tcp" => (Transport::Tcp, rest, 53),
-            "tls" => (Transport::Tls, rest, 853),
-            "https" => {
-                let (hostport, path) = match rest.find('/') {
-                    Some(i) => (&rest[..i], rest[i..].to_string()),
-                    None => (rest, "/dns-query".to_string()),
-                };
-                (Transport::Https { path }, hostport, 443)
-            }
-            other => {
-                tracing::warn!(nameserver = %label, "skipping nameserver with unsupported scheme {other}://");
-                return None;
-            }
-        };
-        let Some((host, port)) = split_host_port(hostport.trim_end_matches('/'), default_port) else {
-            tracing::warn!(nameserver = %label, "skipping nameserver with an invalid address");
-            return None;
-        };
-        if host.is_empty() {
-            tracing::warn!(nameserver = %label, "skipping nameserver with an empty host");
-            return None;
-        }
-        let connector = match transport {
+    /// Builds the server for a parsed entry. `routed` says whether it is
+    /// reached through the dialer. Fails only when TLS cannot be set up.
+    pub fn build(spec: &Spec, routed: bool, tls: &mut Option<TlsConfigs>) -> io::Result<Upstream> {
+        let connector = match spec.transport {
             Transport::Tls | Transport::Https { .. } => {
                 if tls.is_none() {
-                    match TlsConfigs::new() {
-                        Ok(c) => *tls = Some(c),
-                        Err(e) => {
-                            tracing::warn!(nameserver = %label, "skipping nameserver, TLS setup failed: {e}");
-                            return None;
-                        }
-                    }
+                    *tls = Some(TlsConfigs::new()?);
                 }
                 let configs = tls.as_ref().unwrap();
-                Some(if transport == Transport::Tls { configs.dot.clone() } else { configs.doh.clone() })
+                Some(if spec.transport == Transport::Tls { configs.dot.clone() } else { configs.doh.clone() })
             }
             _ => None,
         };
-        Some(Upstream {
-            label,
-            transport,
-            ip: host.parse().ok(),
-            host,
-            port,
+        Ok(Upstream {
+            label: spec.label.clone(),
+            transport: spec.transport.clone(),
+            ip: spec.ip,
+            host: spec.host.clone(),
+            port: spec.port,
             tls: connector,
+            routed,
+            via: match &spec.route {
+                Route::Via(name) => Some(name.clone()),
+                _ => None,
+            },
             resolved: Mutex::new(None),
             idle: Mutex::new(Vec::new()),
         })
     }
 
+    /// Parses one nameserver entry as a directly reached server. Returns
+    /// `None` (after logging) for entries Ferry cannot use, such as
+    /// `dhcp://` or `quic://`.
+    #[cfg(test)]
+    pub fn parse(entry: &str, tls: &mut Option<TlsConfigs>) -> Option<Upstream> {
+        match Spec::parse(entry) {
+            Ok(spec) => Upstream::build(&spec, false, tls).ok(),
+            Err(why) => {
+                tracing::warn!(nameserver = %entry, "skipping nameserver: {why}");
+                None
+            }
+        }
+    }
+
     /// True for plain UDP/TCP servers given by IP: usable without any lookup.
+    #[cfg(test)]
     pub fn is_bootstrap(&self) -> bool {
         self.ip.is_some() && matches!(self.transport, Transport::Udp | Transport::Tcp)
     }
 
-    /// Sends `query` and returns the raw response. `bootstrap` resolves this
-    /// server's own hostname when it has one.
-    pub async fn exchange(&self, query: &[u8], bootstrap: &[Arc<Upstream>]) -> io::Result<Vec<u8>> {
+    /// Forgets what was learned on the previous network: the server's
+    /// resolved address and its idle connections.
+    pub fn reset(&self) {
+        *self.resolved.lock().unwrap() = None;
+        self.idle.lock().unwrap().clear();
+    }
+
+    /// Sends `query` and returns the raw response.
+    pub async fn exchange(&self, query: &[u8], net: Net<'_>) -> io::Result<Vec<u8>> {
         let ip = match self.ip {
             Some(ip) => ip,
-            None => self.resolve_host(bootstrap).await?,
+            None => self.resolve_host(net.bootstrap).await?,
         };
-        self.exchange_ip(ip, query).await
+        let dialer = match (self.routed, net.dialer) {
+            (false, _) => None,
+            (true, Some(dialer)) => Some(dialer),
+            // Never fall back to a direct socket: that is not the path the
+            // configuration asked for.
+            (true, None) => {
+                return Err(io::Error::other(format!("{} must be reached through the rules, but no dialer is set", self.label)))
+            }
+        };
+        self.exchange_ip(ip, query, dialer).await
     }
 
     async fn resolve_host(&self, bootstrap: &[Arc<Upstream>]) -> io::Result<IpAddr> {
@@ -189,30 +295,40 @@ impl Upstream {
                 return Ok(ip);
             }
         }
-        let q = Question { name: self.host.to_ascii_lowercase(), qtype: TYPE_A, qclass: CLASS_IN };
-        let query = message::build_query(rand::random(), &q)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nameserver host is not a valid name"))?;
-        let resp = race(
-            bootstrap
-                .iter()
-                .filter_map(|b| b.ip.map(|ip| (b, ip)))
-                .map(|(b, ip)| b.exchange_ip(ip, &query)),
-        )
-        .await?;
-        let ip = message::parse_response(&resp)
-            .and_then(|r| r.addrs.into_iter().next())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve nameserver {}", self.host))
-            })?;
-        *self.resolved.lock().unwrap() = Some((Instant::now(), ip));
-        Ok(ip)
+        // IPv4 first; a server with only an IPv6 address is found too.
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            let q = Question { name: self.host.to_ascii_lowercase(), qtype, qclass: CLASS_IN };
+            let query = message::build_query(rand::random(), &q)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nameserver host is not a valid name"))?;
+            // Bootstrap servers are IP literals reached directly: this lookup
+            // cannot need another lookup, and cannot go through a tunnel.
+            let resp = race(
+                bootstrap
+                    .iter()
+                    .filter(|b| !b.routed)
+                    .filter_map(|b| b.ip.map(|ip| (b, ip)))
+                    .map(|(b, ip)| b.exchange_ip(ip, &query, None)),
+            )
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot resolve nameserver {}: {e}", self.host)))?;
+            if let Some(ip) = message::parse_response(&resp).and_then(|r| r.addrs.into_iter().next()) {
+                *self.resolved.lock().unwrap() = Some((Instant::now(), ip));
+                return Ok(ip);
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve nameserver {}", self.host)))
     }
 
     /// One exchange with the server at `ip`. Whatever the transport, the
     /// response is only returned if it is about the question in `query`.
-    /// (Over UDP, `udp_exchange` has checked the transaction id as well.)
-    async fn exchange_ip(&self, ip: IpAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-        let response = self.exchange_unchecked(ip, query).await?;
+    /// (Over UDP the transaction id has been checked as well.)
+    async fn exchange_ip(
+        &self,
+        ip: IpAddr,
+        query: &[u8],
+        dialer: Option<&Arc<dyn UpstreamDialer>>,
+    ) -> io::Result<Vec<u8>> {
+        let response = self.exchange_unchecked(ip, query, dialer).await?;
         if !message::same_question(query, &response) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -222,48 +338,82 @@ impl Upstream {
         Ok(response)
     }
 
-    async fn exchange_unchecked(&self, ip: IpAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    fn target(&self, addr: SocketAddr) -> UpstreamTarget {
+        UpstreamTarget { addr, host: self.ip.is_none().then(|| self.host.clone()), via: self.via.clone() }
+    }
+
+    /// A stream to the server: direct, or through the dialer.
+    async fn open(&self, addr: SocketAddr, dialer: Option<&Arc<dyn UpstreamDialer>>) -> io::Result<BoxStream> {
+        match dialer {
+            Some(dialer) => dialer.tcp(&self.target(addr)).await,
+            None => Ok(Box::new(net::connect_tcp(addr).await?)),
+        }
+    }
+
+    async fn exchange_unchecked(
+        &self,
+        ip: IpAddr,
+        query: &[u8],
+        dialer: Option<&Arc<dyn UpstreamDialer>>,
+    ) -> io::Result<Vec<u8>> {
         let addr = SocketAddr::new(ip, self.port);
         let timed_out = || io::Error::new(io::ErrorKind::TimedOut, format!("{} timed out", self.label));
+        let over_tcp = async {
+            let mut stream = self.open(addr, dialer).await?;
+            framed_exchange(&mut stream, query).await
+        };
         match &self.transport {
             Transport::Udp => {
-                let resp = tokio::time::timeout(UDP_TOTAL, udp_exchange(addr, query))
-                    .await
-                    .map_err(|_| timed_out())??;
+                // Setting up a tunnel takes longer than opening a socket.
+                let limit = if dialer.is_some() { STREAM_TOTAL } else { UDP_TOTAL };
+                let over_udp = async {
+                    match dialer {
+                        Some(dialer) => match dialer.udp(&self.target(addr)).await? {
+                            Some(tunnel) => tunnel_exchange(tunnel, addr, query).await,
+                            None => udp_exchange(addr, query).await,
+                        },
+                        None => udp_exchange(addr, query).await,
+                    }
+                };
+                let resp = tokio::time::timeout(limit, over_udp).await.map_err(|_| timed_out())??;
                 if message::parse_response(&resp).is_some_and(|r| r.truncated) {
-                    return tokio::time::timeout(STREAM_TOTAL, tcp_exchange(addr, query))
-                        .await
-                        .map_err(|_| timed_out())?;
+                    return tokio::time::timeout(STREAM_TOTAL, over_tcp).await.map_err(|_| timed_out())?;
                 }
                 Ok(resp)
             }
-            Transport::Tcp => tokio::time::timeout(STREAM_TOTAL, tcp_exchange(addr, query))
-                .await
-                .map_err(|_| timed_out())?,
+            Transport::Tcp => tokio::time::timeout(STREAM_TOTAL, over_tcp).await.map_err(|_| timed_out())?,
             Transport::Tls => tokio::time::timeout(STREAM_TOTAL, async {
-                let mut stream = self.tls_connect(addr).await?;
+                let mut stream = self.tls_connect(addr, dialer).await?;
                 framed_exchange(&mut stream, query).await
             })
             .await
             .map_err(|_| timed_out())?,
-            Transport::Https { path } => tokio::time::timeout(STREAM_TOTAL, self.doh_exchange(addr, path, query))
-                .await
-                .map_err(|_| timed_out())?,
+            Transport::Https { path } => {
+                tokio::time::timeout(STREAM_TOTAL, self.doh_exchange(addr, path, query, dialer))
+                    .await
+                    .map_err(|_| timed_out())?
+            }
         }
     }
 
-    async fn tls_connect(&self, addr: SocketAddr) -> io::Result<Box<TlsStream<TcpStream>>> {
+    async fn tls_connect(&self, addr: SocketAddr, dialer: Option<&Arc<dyn UpstreamDialer>>) -> io::Result<BoxStream> {
         let connector = self.tls.as_ref().expect("TLS upstreams always carry a connector");
         let name = match self.ip {
             Some(ip) => ServerName::IpAddress(ip.into()),
             None => ServerName::try_from(self.host.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS server name"))?,
         };
-        let tcp = net::connect_tcp(addr).await?;
-        Ok(Box::new(connector.connect(name, tcp).await?))
+        let stream = self.open(addr, dialer).await?;
+        Ok(Box::new(connector.connect(name, stream).await?))
     }
 
-    async fn doh_exchange(&self, addr: SocketAddr, path: &str, query: &[u8]) -> io::Result<Vec<u8>> {
+    async fn doh_exchange(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        query: &[u8],
+        dialer: Option<&Arc<dyn UpstreamDialer>>,
+    ) -> io::Result<Vec<u8>> {
         let host_header = match (self.ip, self.port) {
             (Some(IpAddr::V6(ip)), 443) => format!("[{ip}]"),
             (Some(IpAddr::V6(ip)), port) => format!("[{ip}]:{port}"),
@@ -278,22 +428,22 @@ impl Upstream {
             idle.pop()
         };
         if let Some((_, mut conn)) = reused {
-            if let Ok((resp, keep)) = http_post(&mut *conn, &host_header, path, query).await {
+            if let Ok((resp, keep)) = http_post(&mut conn, &host_header, path, query).await {
                 if keep {
                     self.park(conn);
                 }
                 return Ok(resp);
             }
         }
-        let mut conn = self.tls_connect(addr).await?;
-        let (resp, keep) = http_post(&mut *conn, &host_header, path, query).await?;
+        let mut conn = self.tls_connect(addr, dialer).await?;
+        let (resp, keep) = http_post(&mut conn, &host_header, path, query).await?;
         if keep {
             self.park(conn);
         }
         Ok(resp)
     }
 
-    fn park(&self, conn: Box<TlsStream<TcpStream>>) {
+    fn park(&self, conn: BoxStream) {
         let mut idle = self.idle.lock().unwrap();
         if idle.len() < IDLE_MAX_CONNS {
             idle.push((Instant::now(), conn));
@@ -356,9 +506,30 @@ async fn udp_exchange(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-async fn tcp_exchange(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-    let mut stream = net::connect_tcp(addr).await?;
-    framed_exchange(&mut stream, query).await
+/// DNS over UDP through a datagram tunnel the dialer supplied. The same
+/// rules as [`udp_exchange`]: one retransmission, and only a packet that
+/// answers this query (id and question) is taken.
+async fn tunnel_exchange(tunnel: BoxDatagram, addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+    let target = Target::from(addr);
+    let mut buf = vec![0u8; 4096];
+    let mut wait = UDP_FIRST_WAIT;
+    loop {
+        tunnel.send_to(query, &target).await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, tunnel.recv_from(&mut buf)).await {
+                Ok(Ok((n, _from))) => {
+                    if message::answers(query, &buf[..n]) {
+                        buf.truncate(n);
+                        return Ok(buf);
+                    }
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => break,
+            }
+        }
+        wait = UDP_TOTAL;
+    }
 }
 
 /// DNS over a stream: two-byte big-endian length, then the message.
@@ -558,6 +729,35 @@ mod tests {
         assert!(parse("quic://dns.adguard.com").is_none());
         assert!(parse("udp://").is_none());
         assert!(parse("1.1.1.1:notaport").is_none());
+    }
+
+    #[test]
+    fn parses_the_options_after_the_hash() {
+        let s = Spec::parse("https://dns.example/dns-query#Proxy A&h3=true").unwrap();
+        assert_eq!(s.route, Route::Via("Proxy A".into()));
+        assert_eq!(s.ignored, vec!["h3=true".to_string()]);
+        assert_eq!((s.host.as_str(), s.port, s.is_literal()), ("dns.example", 443, false));
+        assert_eq!(s.label, "https://dns.example/dns-query#Proxy A&h3=true");
+
+        assert_eq!(Spec::parse("1.1.1.1#direct").unwrap().route, Route::Direct);
+        assert_eq!(Spec::parse("1.1.1.1#RULES").unwrap().route, Route::Rules);
+        assert_eq!(Spec::parse("1.1.1.1#skip-cert-verify=true").unwrap().route, Route::Default);
+        assert_eq!(Spec::parse("tls://8.8.4.4").unwrap().route, Route::Default);
+        assert!(Spec::parse("tls://8.8.4.4").unwrap().is_literal());
+
+        assert_eq!(Spec::parse("dhcp://en0").unwrap_err(), "unsupported scheme dhcp://");
+        assert_eq!(Spec::parse("system").unwrap_err(), "the system resolver is not used");
+        assert_eq!(Spec::parse("system://").unwrap_err(), "the system resolver is not used");
+        assert_eq!(Spec::parse("udp://").unwrap_err(), "empty host");
+        assert_eq!(Spec::parse("1.1.1.1:notaport").unwrap_err(), "invalid address");
+
+        // A named proxy is handed to the dialer; the route decides `routed`.
+        let spec = Spec::parse("tcp://9.9.9.9#Node").unwrap();
+        let up = Upstream::build(&spec, true, &mut None).unwrap();
+        assert!(up.routed);
+        let target = up.target("9.9.9.9:53".parse().unwrap());
+        assert_eq!((target.host, target.via.as_deref()), (None, Some("Node")));
+        assert_eq!(target.addr, "9.9.9.9:53".parse().unwrap());
     }
 
     async fn serve_http(response: &'static [u8]) -> (Vec<u8>, bool) {

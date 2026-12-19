@@ -84,6 +84,13 @@ async fn resolve_shortcuts_and_errors() {
 async fn resolve_with_ipv6_returns_v4_first() {
     let up = spawn_upstream().await;
     let dns = dns_with(up.addr, true);
+    // The preferred family (IPv4) comes back at once; IPv6 only if it is
+    // already there as well.
+    let addrs = dns.resolve("dual.example").await.unwrap();
+    assert!(addrs.len() >= 2 && addrs[0].is_ipv4() && addrs[1].is_ipv4());
+    // Both lookups were sent and both answers end up in the cache.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.hits.load(Ordering::SeqCst), 2);
     let addrs = dns.resolve("dual.example").await.unwrap();
     assert_eq!(addrs.len(), 3);
     assert!(addrs[0].is_ipv4() && addrs[1].is_ipv4() && addrs[2].is_ipv6());
@@ -273,9 +280,9 @@ fn config_validation() {
         ..DnsConfig::default()
     })
     .unwrap();
-    assert_eq!(dns.upstreams.len(), 1);
+    assert_eq!(dns.engine().main.main.servers.len(), 1);
     // The DoH host needs a plain server to be found; the built-in ones step in.
-    assert_eq!(dns.bootstrap.len(), 2);
+    assert_eq!(dns.engine().bootstrap.len(), 2);
 }
 
 #[test]

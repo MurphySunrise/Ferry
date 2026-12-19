@@ -1457,6 +1457,8 @@ dependencies = [
  "lru",
  "rand 0.10.5",
  "rustls",
+ "serde",
+ "serde_yaml_ng",
  "tokio",
  "tokio-rustls",
  "tracing",

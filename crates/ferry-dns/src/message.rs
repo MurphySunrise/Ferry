@@ -5,8 +5,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_SOA: u16 = 6;
 pub const TYPE_PTR: u16 = 12;
 pub const TYPE_AAAA: u16 = 28;
+/// EDNS pseudo-record; its "TTL" field holds flags, not a lifetime.
+pub const TYPE_OPT: u16 = 41;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
 pub const CLASS_IN: u16 = 1;
@@ -15,6 +18,7 @@ pub const RCODE_NOERROR: u8 = 0;
 pub const RCODE_SERVFAIL: u8 = 2;
 pub const RCODE_NXDOMAIN: u8 = 3;
 pub const RCODE_NOTIMP: u8 = 4;
+pub const RCODE_REFUSED: u8 = 5;
 
 const HEADER_LEN: usize = 12;
 const FLAG_QR: u16 = 0x8000;
@@ -226,6 +230,25 @@ pub fn build_response(packet: &[u8], parsed: &Query, rcode: u8, addrs: &[IpAddr]
     out
 }
 
+/// Builds a PTR answer to `query`: the address asked about stands for `target`.
+/// `None` when `target` cannot be written as a DNS name.
+pub fn build_ptr_response(packet: &[u8], parsed: &Query, target: &str, ttl: u32) -> Option<Vec<u8>> {
+    let mut rdata = Vec::with_capacity(target.len() + 2);
+    write_name(&mut rdata, target)?;
+    if rdata.len() > 255 {
+        return None;
+    }
+    let mut out = build_response(packet, parsed, RCODE_NOERROR, &[], 0);
+    out.extend_from_slice(&[0xc0, HEADER_LEN as u8]);
+    out.extend_from_slice(&TYPE_PTR.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+    out[6..8].copy_from_slice(&1u16.to_be_bytes());
+    Some(out)
+}
+
 /// What Ferry reads out of an upstream response.
 #[derive(Clone, Debug)]
 pub struct Response {
@@ -235,8 +258,35 @@ pub struct Response {
     pub addrs: Vec<IpAddr>,
     /// Smallest TTL among the answer records; `None` when there are none.
     pub min_ttl: Option<u32>,
+    /// How long "no such name" / "no such record" may be remembered, from the
+    /// SOA record in the authority section (RFC 2308: the smaller of the
+    /// record's TTL and its MINIMUM field). `None` when there is no SOA.
+    pub negative_ttl: Option<u32>,
     /// Offset just past the question section.
     pub question_end: usize,
+}
+
+/// The negative-caching TTL an SOA record in the authority section gives.
+/// `pos` is the offset just past the answer section.
+fn soa_negative_ttl(packet: &[u8], mut pos: usize, nscount: u16) -> Option<u32> {
+    for _ in 0..nscount {
+        pos = skip_name(packet, pos)?;
+        let rtype = be16(packet, pos)?;
+        let ttl = be32(packet, pos + 4)?;
+        let rdlen = be16(packet, pos + 8)? as usize;
+        let rdata_at = pos + 10;
+        if rdata_at + rdlen > packet.len() {
+            return None;
+        }
+        if rtype == TYPE_SOA {
+            // MNAME, RNAME, then SERIAL REFRESH RETRY EXPIRE MINIMUM.
+            let after_names = skip_name(packet, skip_name(packet, rdata_at)?)?;
+            let minimum = be32(packet, after_names + 16)?;
+            return Some(ttl.min(minimum));
+        }
+        pos = rdata_at + rdlen;
+    }
+    None
 }
 
 pub fn parse_response(packet: &[u8]) -> Option<Response> {
@@ -250,6 +300,7 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
     }
     let qdcount = be16(packet, 4)?;
     let ancount = be16(packet, 6)?;
+    let nscount = be16(packet, 8)?;
     let mut pos = HEADER_LEN;
     for _ in 0..qdcount {
         pos = skip_name(packet, pos)? + 4;
@@ -284,8 +335,40 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
         truncated: flags & FLAG_TC != 0,
         addrs,
         min_ttl,
+        // A damaged authority section does not spoil the answer itself.
+        negative_ttl: soa_negative_ttl(packet, pos, nscount),
         question_end,
     })
+}
+
+/// Lowers every record's TTL in a response to at most `cap` seconds, so that
+/// an answer served from the cache does not outlive the cache entry. Returns
+/// false (leaving the records it has already visited changed) if the packet
+/// cannot be walked.
+pub fn cap_ttls(packet: &mut [u8], cap: u32) -> bool {
+    let walk = |packet: &mut [u8]| -> Option<()> {
+        let qdcount = be16(packet, 4)?;
+        let records = be16(packet, 6)? as usize + be16(packet, 8)? as usize + be16(packet, 10)? as usize;
+        let mut pos = HEADER_LEN;
+        for _ in 0..qdcount {
+            pos = skip_name(packet, pos)? + 4;
+        }
+        for _ in 0..records {
+            pos = skip_name(packet, pos)?;
+            let rtype = be16(packet, pos)?;
+            let ttl = be32(packet, pos + 4)?;
+            let rdlen = be16(packet, pos + 8)? as usize;
+            if pos + 10 + rdlen > packet.len() {
+                return None;
+            }
+            if rtype != TYPE_OPT && ttl > cap {
+                packet[pos + 4..pos + 8].copy_from_slice(&cap.to_be_bytes());
+            }
+            pos += 10 + rdlen;
+        }
+        Some(())
+    };
+    packet.len() >= HEADER_LEN && walk(packet).is_some()
 }
 
 /// Overwrites the transaction id of a packet.
@@ -296,7 +379,7 @@ pub fn set_id(packet: &mut [u8], id: u16) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn q(name: &str, qtype: u16) -> Question {
@@ -398,6 +481,74 @@ mod tests {
         assert!(!answers(&query, &no_question));
         assert!(!answers(&query, &good[..14]));
         assert!(!answers(&query, &[]));
+    }
+
+    /// A response with no answer and an SOA record in the authority section.
+    pub(crate) fn negative_response(query: &[u8], rcode: u8, soa_ttl: u32, minimum: u32) -> Vec<u8> {
+        let parsed = parse_query(query).unwrap();
+        let mut out = build_response(query, &parsed, rcode, &[], 0);
+        out[8..10].copy_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0xc0, HEADER_LEN as u8]);
+        out.extend_from_slice(&TYPE_SOA.to_be_bytes());
+        out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        out.extend_from_slice(&soa_ttl.to_be_bytes());
+        let mut rdata = Vec::new();
+        write_name(&mut rdata, "ns.example").unwrap();
+        rdata.extend_from_slice(&[0xc0, HEADER_LEN as u8]); // RNAME: a pointer
+        for value in [1u32, 7200, 900, 1209600, minimum] {
+            rdata.extend_from_slice(&value.to_be_bytes());
+        }
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(&rdata);
+        out
+    }
+
+    #[test]
+    fn negative_ttl_comes_from_the_soa_record() {
+        let query = build_query(3, &q("nope.example", TYPE_A)).unwrap();
+        let r = parse_response(&negative_response(&query, RCODE_NXDOMAIN, 900, 60)).unwrap();
+        assert_eq!((r.rcode, r.min_ttl, r.negative_ttl), (RCODE_NXDOMAIN, None, Some(60)));
+        // The record's own TTL counts when it is the smaller one.
+        let r = parse_response(&negative_response(&query, RCODE_NOERROR, 20, 3600)).unwrap();
+        assert_eq!(r.negative_ttl, Some(20));
+        // No SOA, or an authority section cut short: no value, but still a response.
+        let parsed = parse_query(&query).unwrap();
+        assert_eq!(parse_response(&build_response(&query, &parsed, RCODE_NXDOMAIN, &[], 0)).unwrap().negative_ttl, None);
+        let cut = negative_response(&query, RCODE_NXDOMAIN, 900, 60);
+        let r = parse_response(&cut[..cut.len() - 3]).unwrap();
+        assert_eq!((r.rcode, r.negative_ttl), (RCODE_NXDOMAIN, None));
+    }
+
+    #[test]
+    fn ttls_are_capped_in_place() {
+        let query = build_query(7, &q("a.example", TYPE_A)).unwrap();
+        let parsed = parse_query(&query).unwrap();
+        let addrs = ["1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap()];
+        let mut resp = build_response(&query, &parsed, RCODE_NOERROR, &addrs, 300);
+        assert!(cap_ttls(&mut resp, 42));
+        let r = parse_response(&resp).unwrap();
+        assert_eq!((r.min_ttl, r.addrs.len()), (Some(42), 2));
+        // A smaller TTL is left alone.
+        assert!(cap_ttls(&mut resp, 1000));
+        assert_eq!(parse_response(&resp).unwrap().min_ttl, Some(42));
+        // The SOA record of a negative answer is covered as well.
+        let mut neg = negative_response(&query, RCODE_NXDOMAIN, 900, 60);
+        assert!(cap_ttls(&mut neg, 5));
+        assert_eq!(parse_response(&neg).unwrap().negative_ttl, Some(5));
+        assert!(!cap_ttls(&mut [0u8; 4], 5));
+    }
+
+    #[test]
+    fn ptr_answer() {
+        let query = build_query(5, &q("3.0.18.198.in-addr.arpa", TYPE_PTR)).unwrap();
+        let parsed = parse_query(&query).unwrap();
+        let resp = build_ptr_response(&query, &parsed, "www.example.com", 1).unwrap();
+        let r = parse_response(&resp).unwrap();
+        assert_eq!((r.rcode, r.min_ttl), (RCODE_NOERROR, Some(1)));
+        // The record data is the name, starting right after the fixed part.
+        let rdata_at = parsed.question_end + 12;
+        assert_eq!(read_name(&resp, rdata_at).unwrap().0, "www.example.com");
+        assert!(build_ptr_response(&query, &parsed, &"a".repeat(64), 1).is_none());
     }
 
     #[test]

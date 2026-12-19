@@ -3,10 +3,110 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
+
+/// How many addresses after a domain's own are tried before a mapping is
+/// recycled instead.
+const MAX_PROBES: u64 = 64;
+
+/// Mappings the IPv6 pool keeps at most. The range itself is practically
+/// endless, so this, not the range, is what bounds its memory.
+const V6_MAX_ENTRIES: usize = 65_536;
+
+/// FNV-1a. Must give the same result in every run and every build, which the
+/// standard library's hashers do not promise.
+fn stable_hash(domain: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in domain.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (hash >> 32)
+}
+
+/// The mapping both pools share: domain to slot number and back. A slot is
+/// an offset into the pool's usable addresses.
+struct Slots {
+    /// Slots that exist (usable addresses in the range).
+    capacity: u64,
+    /// Mappings kept at once; never more than `capacity`.
+    max_entries: usize,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    /// Least recently used first. Unbounded; `assign` keeps it within bounds.
+    by_domain: LruCache<Arc<str>, u64>,
+    by_ip: HashMap<u64, Arc<str>>,
+}
+
+impl Slots {
+    fn new(capacity: u64, max_entries: usize) -> Self {
+        let max_entries = (max_entries as u64).min(capacity) as usize;
+        Self { capacity, max_entries, inner: Mutex::new(Inner { by_domain: LruCache::unbounded(), by_ip: HashMap::new() }) }
+    }
+
+    /// The slot for `domain`, allocating one if needed.
+    ///
+    /// The slot is derived from the name itself (the first free one at or
+    /// after its hash), not handed out in order of arrival. Applications keep
+    /// fake addresses longer than the answer's TTL allows, and the pool
+    /// starts empty after every restart: with a counter, the address one
+    /// name had before the restart would go to whichever name happens to be
+    /// asked for first afterwards, and a connection to the stale address
+    /// would be sent to the wrong site. This way the same name gets the same
+    /// address again, and a stale address maps to nothing unless another
+    /// name happens to hash to the same place.
+    ///
+    /// When the pool is full, or the slots near the hash are all taken, the
+    /// least recently used mapping is dropped to make room.
+    fn assign(&self, domain: &str) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(slot) = inner.by_domain.get(domain) {
+            return *slot;
+        }
+        let mut freed = None;
+        if inner.by_ip.len() >= self.max_entries {
+            freed = Self::recycle(&mut inner);
+        }
+        let start = stable_hash(domain) % self.capacity;
+        let near = (0..MAX_PROBES.min(self.capacity))
+            .map(|i| ((start as u128 + i as u128) % self.capacity as u128) as u64)
+            .find(|candidate| !inner.by_ip.contains_key(candidate));
+        let slot = match near.or(freed) {
+            Some(slot) => slot,
+            None => Self::recycle(&mut inner).expect("a crowded neighbourhood means there are mappings"),
+        };
+        let key: Arc<str> = Arc::from(domain);
+        inner.by_ip.insert(slot, key.clone());
+        inner.by_domain.put(key, slot);
+        slot
+    }
+
+    /// Drops the least recently used mapping and returns its slot.
+    fn recycle(inner: &mut Inner) -> Option<u64> {
+        let (old, slot) = inner.by_domain.pop_lru()?;
+        inner.by_ip.remove(&slot);
+        tracing::debug!(domain = %old, "fake-ip pool is crowded, recycling the oldest mapping");
+        Some(slot)
+    }
+
+    /// The domain a slot stands for. Looking a mapping up counts as a use, so
+    /// addresses with live connections are the last to be recycled.
+    fn domain_of(&self, slot: u64) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap();
+        let domain = inner.by_ip.get(&slot)?.clone();
+        inner.by_domain.promote(&*domain);
+        Some(domain.to_string())
+    }
+
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap().by_ip.len()
+    }
+}
 
 /// Hands out addresses from a private range, one per domain, and remembers
 /// the mapping in both directions.
@@ -19,28 +119,7 @@ pub struct FakeIpPool {
     mask: u32,
     first: u32,
     last: u32,
-    inner: Mutex<Inner>,
-}
-
-struct Inner {
-    /// Least recently used first. Unbounded; `assign` keeps it within the range.
-    by_domain: LruCache<Arc<str>, u32>,
-    by_ip: HashMap<u32, Arc<str>>,
-}
-
-/// How many addresses after a domain's own are tried before a mapping is
-/// recycled instead.
-const MAX_PROBES: u32 = 64;
-
-/// FNV-1a. Must give the same result in every run and every build, which the
-/// standard library's hashers do not promise.
-fn stable_hash(domain: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in domain.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash ^ (hash >> 32)
+    slots: Slots,
 }
 
 impl FakeIpPool {
@@ -62,13 +141,8 @@ impl FakeIpPool {
         let broadcast = network | !mask;
         let first = network + 3;
         let last = broadcast - 1;
-        Ok(Self {
-            network,
-            mask,
-            first,
-            last,
-            inner: Mutex::new(Inner { by_domain: LruCache::unbounded(), by_ip: HashMap::new() }),
-        })
+        let capacity = (last - first + 1) as u64;
+        Ok(Self { network, mask, first, last, slots: Slots::new(capacity, capacity as usize) })
     }
 
     /// The TUN device's own address (first host).
@@ -85,60 +159,133 @@ impl FakeIpPool {
         (self.last - self.first + 1) as usize
     }
 
+    /// Mappings currently held.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Whether `ip` lies anywhere inside the range.
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         u32::from(ip) & self.mask == self.network
     }
 
-    /// The address for `domain`, allocating one if needed.
-    ///
-    /// The address is derived from the name itself (the first free one at or
-    /// after its hash), not handed out in order of arrival. Applications keep
-    /// fake addresses longer than the answer's TTL allows, and the pool
-    /// starts empty after every restart: with a counter, the address one
-    /// name had before the restart would go to whichever name happens to be
-    /// asked for first afterwards, and a connection to the stale address
-    /// would be sent to the wrong site. This way the same name gets the same
-    /// address again, and a stale address maps to nothing unless another
-    /// name happens to hash to the same place.
-    ///
-    /// When the addresses near the hash (or all of them) are taken, the least
-    /// recently used mapping is dropped and its address reused.
+    /// The first and last address of the whole range.
+    pub fn bounds(&self) -> (Ipv4Addr, Ipv4Addr) {
+        (Ipv4Addr::from(self.network), Ipv4Addr::from(self.network | !self.mask))
+    }
+
+    /// The address for `domain`, allocating one if needed. The same name gets
+    /// the same address in every run (see `Slots::assign` for why).
     pub fn assign(&self, domain: &str) -> Ipv4Addr {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(ip) = inner.by_domain.get(domain) {
-            return Ipv4Addr::from(*ip);
-        }
-        let capacity = self.last - self.first + 1;
-        let start = (stable_hash(domain) % capacity as u64) as u32;
-        let free = (inner.by_ip.len() < capacity as usize)
-            .then(|| {
-                (0..MAX_PROBES.min(capacity))
-                    .map(|i| self.first + (start + i) % capacity)
-                    .find(|candidate| !inner.by_ip.contains_key(candidate))
-            })
-            .flatten();
-        let ip = match free {
-            Some(ip) => ip,
-            None => {
-                let (old, ip) = inner.by_domain.pop_lru().expect("no free address means there are mappings");
-                tracing::debug!(domain = %old, "no free fake-ip address, recycling the oldest mapping");
-                ip
-            }
-        };
-        let key: Arc<str> = Arc::from(domain);
-        inner.by_ip.insert(ip, key.clone());
-        inner.by_domain.put(key, ip);
-        Ipv4Addr::from(ip)
+        Ipv4Addr::from(self.first + self.slots.assign(domain) as u32)
     }
 
     /// The domain a fake address stands for. Looking a mapping up counts as a
     /// use, so addresses with live connections are the last to be recycled.
     pub fn domain_of(&self, ip: Ipv4Addr) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
-        let domain = inner.by_ip.get(&u32::from(ip))?.clone();
-        inner.by_domain.promote(&*domain);
-        Some(domain.to_string())
+        let ip = u32::from(ip);
+        if !(self.first..=self.last).contains(&ip) {
+            return None;
+        }
+        self.slots.domain_of((ip - self.first) as u64)
+    }
+}
+
+/// The IPv6 counterpart of [`FakeIpPool`]: the same name-derived, stable
+/// mapping in a range such as `fdfe:dcba:9876::/64`.
+///
+/// The layout mirrors the IPv4 pool: the first host (`::1` of the range) is
+/// the TUN device, the second is the DNS address, and names get the addresses
+/// after those. A /64 has far more addresses than there will ever be names,
+/// so two names practically never want the same one; what bounds the pool is
+/// the number of mappings it keeps (65 536), the least recently used going
+/// first.
+pub struct FakeIpPool6 {
+    network: u128,
+    mask: u128,
+    prefix: u8,
+    first: u128,
+    slots: Slots,
+}
+
+impl FakeIpPool6 {
+    /// `cidr` looks like `fdfe:dcba:9876::1/64`; the host part is ignored.
+    pub fn new(cidr: &str) -> io::Result<Self> {
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid IPv6 fake-ip range {cidr}: {why}"));
+        let (addr, prefix) = cidr.trim().split_once('/').ok_or_else(|| bad("expected address/prefix"))?;
+        let addr: Ipv6Addr = addr.parse().map_err(|_| bad("not an IPv6 address"))?;
+        let prefix: u8 = prefix.parse().map_err(|_| bad("not a prefix length"))?;
+        if !(16..=124).contains(&prefix) {
+            return Err(bad("the prefix must be between /16 and /124"));
+        }
+        let mask = u128::MAX << (128 - prefix as u32);
+        let network = u128::from(addr) & mask;
+        // ::/8 holds the unspecified and loopback addresses and the forms that
+        // carry an IPv4 address inside; ff00::/8 is multicast.
+        let top = (network >> 120) as u8;
+        if top == 0 || top == 0xff {
+            return Err(bad("the range must be ordinary unicast space, such as fdfe:dcba:9876::/64"));
+        }
+        let size = 1u128 << (128 - prefix as u32);
+        let capacity = (size - 3).min(u64::MAX as u128) as u64;
+        Ok(Self { network, mask, prefix, first: network + 3, slots: Slots::new(capacity, V6_MAX_ENTRIES) })
+    }
+
+    /// The TUN device's own IPv6 address (first host).
+    pub fn gateway(&self) -> Ipv6Addr {
+        Ipv6Addr::from(self.network + 1)
+    }
+
+    /// The IPv6 address reserved for the system DNS setting (second host).
+    pub fn dns_address(&self) -> Ipv6Addr {
+        Ipv6Addr::from(self.network + 2)
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix
+    }
+
+    /// The network address of the range.
+    pub fn network(&self) -> Ipv6Addr {
+        Ipv6Addr::from(self.network)
+    }
+
+    /// Mappings kept at most.
+    pub fn capacity(&self) -> usize {
+        self.slots.max_entries
+    }
+
+    /// Mappings currently held.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether `ip` lies anywhere inside the range.
+    pub fn contains(&self, ip: Ipv6Addr) -> bool {
+        u128::from(ip) & self.mask == self.network
+    }
+
+    /// The address for `domain`, allocating one if needed. The same name gets
+    /// the same address in every run.
+    pub fn assign(&self, domain: &str) -> Ipv6Addr {
+        Ipv6Addr::from(self.first + self.slots.assign(domain) as u128)
+    }
+
+    /// The domain a fake address stands for.
+    pub fn domain_of(&self, ip: Ipv6Addr) -> Option<String> {
+        if !self.contains(ip) {
+            return None;
+        }
+        let offset = u128::from(ip).checked_sub(self.first)?;
+        self.slots.domain_of(u64::try_from(offset).ok()?)
     }
 }
 
@@ -290,9 +437,77 @@ mod tests {
             let ip = pool.assign(&name);
             assert_eq!(pool.domain_of(ip).as_deref(), Some(name.as_str()));
         }
-        let inner = pool.inner.lock().unwrap();
+        let inner = pool.slots.inner.lock().unwrap();
         assert_eq!(inner.by_domain.len(), inner.by_ip.len());
         assert!(inner.by_ip.len() <= pool.capacity());
+    }
+
+    #[test]
+    fn v6_range_layout() {
+        let pool = FakeIpPool6::new("fdfe:dcba:9876::1/64").unwrap();
+        assert_eq!(pool.gateway(), "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(pool.dns_address(), "fdfe:dcba:9876::2".parse::<Ipv6Addr>().unwrap());
+        assert_eq!((pool.network(), pool.prefix_len()), ("fdfe:dcba:9876::".parse().unwrap(), 64));
+        assert!(pool.contains("fdfe:dcba:9876:0:ffff::1".parse().unwrap()));
+        assert!(!pool.contains("fdfe:dcba:9877::1".parse().unwrap()));
+        let lowest: Ipv6Addr = "fdfe:dcba:9876::3".parse().unwrap();
+        for i in 0..2000 {
+            let name = format!("host{i}.example");
+            let ip = pool.assign(&name);
+            assert!(pool.contains(ip) && ip >= lowest, "{ip}");
+            assert_eq!(pool.domain_of(ip).as_deref(), Some(name.as_str()));
+            assert_eq!(pool.assign(&name), ip);
+        }
+        assert_eq!(pool.len(), 2000);
+        // The reserved addresses and addresses outside the range map to nothing.
+        assert_eq!(pool.domain_of(pool.gateway()), None);
+        assert_eq!(pool.domain_of(pool.dns_address()), None);
+        assert_eq!(pool.domain_of(pool.network()), None);
+        assert_eq!(pool.domain_of("2001:db8::1".parse().unwrap()), None);
+
+        for bad in ["fdfe:dcba:9876::1", "fdfe::/8", "fdfe::/127", "198.18.0.1/16", "::ffff:198.18.0.0/112", "::1/64", "ff02::/64"] {
+            assert!(FakeIpPool6::new(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn v6_names_keep_their_address_across_a_restart() {
+        let before = FakeIpPool6::new("fdfe:dcba:9876::/64").unwrap();
+        let names: Vec<String> = (0..500).map(|i| format!("site{i}.example")).collect();
+        let issued: Vec<Ipv6Addr> = names.iter().map(|n| before.assign(n)).collect();
+
+        let after = FakeIpPool6::new("fdfe:dcba:9876::/64").unwrap();
+        for i in 0..500 {
+            after.assign(&format!("other{i}.example"));
+        }
+        // In a /64 no stale address lands on another name, and every name
+        // that is asked for again gets the address it had.
+        assert!(issued.iter().all(|old| after.domain_of(*old).is_none()));
+        assert!(names.iter().zip(&issued).all(|(name, old)| after.assign(name) == *old));
+    }
+
+    #[test]
+    fn v6_pool_is_bounded_by_its_mappings() {
+        // A small range behaves like the IPv4 pool: /124 leaves 13 addresses.
+        let small = FakeIpPool6::new("fd00::/124").unwrap();
+        assert_eq!(small.capacity(), 13);
+        for i in 0..100 {
+            let name = format!("n{i}.example");
+            let ip = small.assign(&name);
+            assert_eq!(small.domain_of(ip).as_deref(), Some(name.as_str()));
+        }
+        assert_eq!(small.len(), 13);
+
+        // A large one stops at the mapping limit, dropping the oldest names.
+        let pool = FakeIpPool6::new("fdfe:dcba:9876::/64").unwrap();
+        let first = pool.assign("first.example");
+        for i in 0..V6_MAX_ENTRIES {
+            pool.assign(&format!("n{i}.example"));
+        }
+        assert_eq!(pool.len(), V6_MAX_ENTRIES);
+        assert_eq!(pool.domain_of(first), None, "the oldest mapping went first");
+        let inner = pool.slots.inner.lock().unwrap();
+        assert_eq!(inner.by_domain.len(), inner.by_ip.len());
     }
 
     #[test]
