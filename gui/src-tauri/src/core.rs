@@ -36,6 +36,10 @@ const MAX_FAILURES: u32 = 3;
 /// How long the core may be unreachable before the system proxy is taken off
 /// it. A restart of the core takes well under this.
 const GUARD_GRACE: Duration = Duration::from_secs(6);
+/// How long the core gets to put the system back on quit. Restoring the
+/// system proxy exactly is a few dozen short commands on a machine with
+/// several network services; cut short, it would be left half done.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// What is known about the system proxy, for [`Core::guard_system_proxy`].
 #[derive(Default)]
@@ -214,16 +218,20 @@ impl Core {
             guard.handled = true;
             guard.port
         };
-        // The core binary knows how to check and clear the setting; it only
-        // touches a proxy that points at this port.
-        let bin = self.binary()?;
-        let out = Command::new(bin)
-            .args(["sysproxy", "clear", "--port", &port.to_string()])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        let cleared = out.status.success() && String::from_utf8_lossy(&out.stdout).contains("cleared");
-        cleared.then(|| "内核没有在运行，已先关闭系统代理，避免其他程序断网；内核恢复后会自动重新开启".to_string())
+        self.clear_system_proxy(&self.active_dir(), port)
+            .then(|| "内核没有在运行，已先恢复系统代理设置，避免其他程序断网；内核恢复后会自动重新开启".to_string())
+    }
+
+    /// Runs the core binary's `sysproxy clear`. Given the data directory, it
+    /// restores the original settings from the record the core left there;
+    /// without a readable record it only switches off a proxy that still
+    /// points at this port. Returns whether it changed anything.
+    fn clear_system_proxy(&self, dir: &std::path::Path, port: u16) -> bool {
+        let Some(bin) = self.binary() else { return false };
+        let Ok(out) = Command::new(bin).args(clear_args(dir, port)).stdin(Stdio::null()).output() else {
+            return false;
+        };
+        out.status.success() && String::from_utf8_lossy(&out.stdout).lines().next() == Some("cleared")
     }
 
     /// Clears the failure count and tries again.
@@ -264,7 +272,7 @@ impl Core {
         #[cfg(unix)]
         {
             let _ = Command::new("/bin/kill").arg("-TERM").arg(child.id().to_string()).status();
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + STOP_GRACE;
             while Instant::now() < deadline {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     return;
@@ -274,6 +282,15 @@ impl Core {
         }
         let _ = child.kill();
         let _ = child.wait();
+        // It did not get to finish putting things back. The record it left
+        // says what the system proxy settings were.
+        let port = {
+            let guard = self.guard.lock().unwrap();
+            if guard.sys_proxy { guard.port } else { 0 }
+        };
+        if port != 0 {
+            self.clear_system_proxy(&self.data_dir, port);
+        }
     }
 
     /// Installs or removes the root service by running the core's own
@@ -430,6 +447,11 @@ impl Core {
     }
 }
 
+/// Arguments for the core binary's `sysproxy clear`.
+fn clear_args(dir: &std::path::Path, port: u16) -> Vec<std::ffi::OsString> {
+    vec!["sysproxy".into(), "clear".into(), "--port".into(), port.to_string().into(), "--dir".into(), dir.into()]
+}
+
 /// Parses an HTTP/1.1 response. Returns `None` while it is still incomplete;
 /// `eof` says the peer has closed, which ends a body with no declared length.
 fn parse_response(raw: &[u8], eof: bool) -> Option<(u16, String)> {
@@ -508,6 +530,16 @@ mod tests {
         let until_close = b"HTTP/1.0 200 OK\r\n\r\nbody";
         assert_eq!(parse_response(until_close, false), None);
         assert_eq!(parse_response(until_close, true), Some((200, "body".into())));
+    }
+
+    #[test]
+    fn clear_is_given_the_data_directory() {
+        let args = clear_args(std::path::Path::new("/Users/me/Library/Application Support/Ferry"), 7890);
+        let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            ["sysproxy", "clear", "--port", "7890", "--dir", "/Users/me/Library/Application Support/Ferry"]
+        );
     }
 
     #[cfg(target_os = "macos")]

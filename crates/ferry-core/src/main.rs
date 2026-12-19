@@ -14,7 +14,11 @@ Ferry 代理内核
             [--owner-uid <用户编号>]                以管理员权限运行时，把接口密钥交给这个用户
   ferry service install --uid <用户编号>            安装 TUN 所需的系统服务（需要管理员权限）
   ferry service uninstall                           卸载系统服务（需要管理员权限）
-  ferry sysproxy clear --port <端口>                系统代理若仍指向本机这个端口，就把它关掉
+  ferry sysproxy clear --port <端口> [--dir <数据目录>]
+                                                    内核已不在时用：给了数据目录且里面有接管记录，就按记录原样恢复；
+                                                    之后（或没给数据目录时）只把仍指向本机这个端口的系统代理关掉，别的设置不动
+  ferry sysproxy status [--port <端口>] [--dir <数据目录>]
+                                                    只读：逐个网络服务显示系统代理现在指向哪里
   ferry whose <tcp|udp> <地址:端口>                 查这个本机端口属于哪个程序（写按程序分流的规则时用）
   ferry --version
 
@@ -79,7 +83,16 @@ fn main() -> ExitCode {
                     .ok_or("sysproxy clear 需要 --port <端口>")?
                     .parse()
                     .map_err(|_| "端口要是 1 到 65535 之间的数字".to_string())?;
-                clear_sysproxy(port)
+                clear_sysproxy(dir.as_deref(), port)
+            }
+            ["sysproxy", "status"] => {
+                let dir = dir.unwrap_or_else(default_dir);
+                let port = match port {
+                    Some(p) => p.parse().map_err(|_| "端口要是 1 到 65535 之间的数字".to_string())?,
+                    None => saved_port(&dir),
+                };
+                show_sysproxy(&dir, port);
+                Ok(())
             }
             ["whose", network, addr] => {
                 let network = match *network {
@@ -121,22 +134,83 @@ fn main() -> ExitCode {
 }
 
 /// Used by the GUI when the core has died without cleaning up: a system proxy
-/// that points at a port nobody listens on cuts off every browser. Leaves the
-/// setting alone when it points anywhere else. Prints `cleared` or `not-ours`.
-fn clear_sysproxy(port: u16) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("无法启动运行时：{e}"))?;
-    runtime.block_on(async {
-        if sysproxy::points_at(port).await {
-            sysproxy::disable().await.map_err(|e| format!("{e:#}"))?;
-            println!("cleared");
-        } else {
-            println!("not-ours");
+/// that points at a port nobody listens on cuts off every browser. Given a
+/// data directory with a takeover record in it, the original settings are
+/// put back exactly; whatever still points at the port after that (no
+/// directory given, no record, or one this user cannot read) is switched
+/// off. Everything else is left alone. The first line printed is `cleared`
+/// or `not-ours`; the GUI looks for it.
+fn clear_sysproxy(dir: Option<&std::path::Path>, port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err("端口要是 1 到 65535 之间的数字".into());
+    }
+    let report = sysproxy::clear_using(&sysproxy::SystemRunner, dir, port).map_err(|e| format!("{e:#}"))?;
+    println!("{}", if report.cleared() { "cleared" } else { "not-ours" });
+    if let Some(restore) = &report.restore {
+        for service in &restore.restored {
+            println!("已按记录恢复：{service}");
         }
-        Ok(())
-    })
+        for note in restore.left_alone.iter().chain(&restore.notes) {
+            println!("{}：{}", note.service, note.reason);
+        }
+        for service in &restore.pending {
+            println!("{service}：现在不在，记录已保留，它回来时再恢复");
+        }
+    }
+    for service in &report.turned_off {
+        println!("已关闭仍指向本机 {port} 端口的代理：{service}");
+    }
+    for warning in &report.warnings {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
+/// The mixed port the core in `dir` last saved; the default when it has none.
+fn saved_port(dir: &std::path::Path) -> u16 {
+    std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|settings| settings["mixedPort"].as_u64())
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(7890)
+}
+
+/// Prints what every network service's proxy settings point at. Read-only.
+fn show_sysproxy(dir: &std::path::Path, port: u16) {
+    use sysproxy::ServiceState;
+    let status = sysproxy::status_using(&sysproxy::SystemRunner, dir, port);
+    println!("本机端口：{port}");
+    println!(
+        "接管记录：{}",
+        match (status.record, status.holding) {
+            (false, _) => "没有",
+            (true, true) => "有（Ferry 正在接管，或上次运行没有正常退出）",
+            (true, false) => "有（只剩还没恢复完的网络服务）",
+        }
+    );
+    println!("系统当前实际把 HTTP 流量发给 Ferry：{}", if status.effective { "是" } else { "否" });
+    for service in &status.services {
+        let state = match service.state {
+            ServiceState::Ours => "指向 Ferry",
+            ServiceState::Partial => "部分指向 Ferry",
+            ServiceState::Other => "其他程序的代理",
+            ServiceState::Off => "未设置代理",
+            ServiceState::Disabled => "服务已停用",
+            ServiceState::Tunnel => "隧道接口（不设代理）",
+            ServiceState::Unknown => "读取失败",
+        };
+        let recorded = if service.recorded { "，原始设置已记录" } else { "" };
+        let detail = if service.detail.is_empty() { String::new() } else { format!("：{}", service.detail) };
+        println!("  {} — {state}{detail}{recorded}", service.service);
+    }
+    for service in &status.pending {
+        println!("  {service} — 现在不在，原始设置仍在记录里");
+    }
+    if let Some(error) = &status.error {
+        eprintln!("{error}");
+    }
 }
 
 /// Raises the limit on open files as far as the system allows. A program
