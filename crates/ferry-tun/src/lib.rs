@@ -9,10 +9,15 @@
 //! Every change made to the host (routes, the system DNS setting) is recorded
 //! in a state file before it is made and undone by [`TunHandle::shutdown`], by
 //! dropping the handle, or after a crash by [`recover`].
+//!
+//! The one exception is strict mode ([`TunOptions::strict`]), pf rules that
+//! steer traffic into the tunnel when it would go round it: only
+//! [`TunHandle::shutdown`] and [`strict_clear`] remove those.
 
 pub mod device;
 mod packet;
 mod stack;
+mod strict;
 mod sys;
 
 use std::io;
@@ -27,6 +32,7 @@ use ferry_dns::Dns;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub use strict::{strict_active, strict_clear};
 pub use sys::{CommandRunner, SystemRunner};
 
 #[derive(Clone, Debug)]
@@ -43,6 +49,19 @@ pub struct TunOptions {
     /// Directory for `tun-state.json`, the record used to undo host changes
     /// after a crash. Must be the same on every run.
     pub state_dir: PathBuf,
+    /// Strict mode: pf rules that steer into the TUN device the IPv4 TCP and
+    /// UDP traffic that would otherwise leave through a physical interface,
+    /// which is what happens to a socket bound to that interface's address
+    /// (WebRTC). Inbound connections, local networks, Ferry itself (anything
+    /// root owns) and whatever leaves through another tunnel are left alone;
+    /// non-local IPv6 on the physical interfaces is refused.
+    ///
+    /// The rules stay loaded if Ferry dies, pointing at a device that is
+    /// gone, until TUN mode is started again, [`TunHandle::shutdown`] is
+    /// called on a handle, or [`strict_clear`] is.
+    ///
+    /// When false, [`start`] removes rules that an earlier run left behind.
+    pub strict: bool,
 }
 
 impl Default for TunOptions {
@@ -53,17 +72,24 @@ impl Default for TunOptions {
             auto_route: true,
             dns_hijack: true,
             state_dir: std::env::temp_dir().join("ferry"),
+            strict: false,
         }
     }
 }
 
 /// A running TUN. Dropping it stops the stack and undoes the host changes;
 /// [`shutdown`](TunHandle::shutdown) does the same and reports errors.
+///
+/// Strict mode is the exception: only `shutdown` removes its rules. A handle
+/// that is dropped, like a stack that failed, leaves them loaded until TUN
+/// mode is started again or [`strict_clear`] is called.
 pub struct TunHandle {
     name: String,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
     system: Option<Arc<sys::System>>,
+    /// Set while strict mode rules of this run are loaded.
+    strict: Option<Arc<strict::Strict>>,
     running: Arc<AtomicBool>,
 }
 
@@ -81,15 +107,30 @@ impl TunHandle {
         self.running.load(Ordering::Relaxed)
     }
 
-    /// Restores routes and DNS, stops the stack (resetting open connections),
-    /// and removes the interface pin from outgoing sockets.
+    /// Removes the strict mode rules (and the pf states of the flows they
+    /// steered, see [`strict_clear`]), restores routes and DNS, stops the
+    /// stack (resetting open connections), and removes the interface pin from
+    /// outgoing sockets. Afterwards the machine's traffic goes direct again.
+    ///
+    /// This also holds for a handle whose stack has already failed: to keep
+    /// the strict mode rules in place until TUN mode is back, drop the handle
+    /// instead.
     pub async fn shutdown(mut self) -> io::Result<()> {
-        let result = match self.system.take() {
-            Some(system) => tokio::task::spawn_blocking(move || system.rollback())
-                .await
-                .unwrap_or_else(|e| Err(io::Error::other(e))),
-            None => Ok(()),
-        };
+        let (strict, system) = (self.strict.take(), self.system.take());
+        let result = tokio::task::spawn_blocking(move || {
+            // The steering goes first, while there is still a tunnel to
+            // steer into. If it cannot be removed the rest is undone all the
+            // same, and the record stays for `strict_clear`.
+            let cleared = strict.map_or(Ok(()), |strict| {
+                strict.clear().map(drop).map_err(|e| {
+                    io::Error::new(e.kind(), format!("the strict mode rules could not be removed: {e}"))
+                })
+            });
+            let restored = system.map_or(Ok(()), |system| system.rollback());
+            cleared.and(restored)
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
         self.cancel.cancel();
         for task in self.tasks.drain(..) {
             let _ = task.await;
@@ -107,6 +148,9 @@ impl Drop for TunHandle {
                 tracing::error!("could not undo TUN network changes: {e}");
             }
             net::set_outbound_interface(None);
+        }
+        if self.strict.take().is_some() {
+            tracing::warn!("TUN handle dropped with strict mode on: its pf rules stay loaded until TUN mode is back");
         }
     }
 }
@@ -131,6 +175,9 @@ pub fn is_no_default_route(error: &io::Error) -> bool {
 /// Undoes whatever a previous run left behind (reads the state file in
 /// `state_dir`). Safe to call always; does nothing when there is no file.
 /// Restoring the DNS setting needs root, like [`start`].
+///
+/// Strict mode rules are not touched: see [`strict_active`] and
+/// [`strict_clear`].
 pub fn recover(state_dir: &Path) -> io::Result<()> {
     sys::recover_with(&SystemRunner, state_dir)
 }
@@ -236,7 +283,39 @@ pub async fn start(
             return Err(e);
         }
     };
-    tracing::info!(device = %name, %address, via = %interface, auto_route = opts.auto_route, "TUN started");
+
+    // Device and routes are up: now there is a tunnel for the strict mode
+    // rules to steer into, and one to carry the traffic when the rules of a
+    // crashed run come out.
+    let strict = if opts.strict {
+        let strict = Arc::new(strict::Strict::new(runner.clone(), &opts.state_dir, &name, address));
+        let applying = strict.clone();
+        let applied = tokio::task::spawn_blocking(move || applying.apply())
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(e) = applied {
+            let undone = tokio::task::spawn_blocking(move || system.rollback()).await;
+            if let Ok(Err(undo)) = undone {
+                tracing::error!("could not undo TUN network changes: {undo}");
+            }
+            drop(device);
+            net::set_outbound_interface(None);
+            return Err(io::Error::new(e.kind(), format!("strict mode could not be applied: {e}")));
+        }
+        Some(strict)
+    } else {
+        let dir = opts.state_dir.clone();
+        match tokio::task::spawn_blocking(move || strict_clear(&dir)).await {
+            Ok(Ok(true)) => tracing::info!("removed the strict mode rules of an earlier run"),
+            Ok(Err(e)) => tracing::warn!("could not remove the strict mode rules of an earlier run: {e}"),
+            _ => {}
+        }
+        None
+    };
+    tracing::info!(
+        device = %name, %address, via = %interface, auto_route = opts.auto_route, strict = opts.strict,
+        "TUN started"
+    );
 
     let cancel = CancellationToken::new();
     let cfg = stack::StackConfig {
@@ -248,7 +327,7 @@ pub async fn start(
         linger: Duration::from_secs(30),
     };
     let running = Arc::new(AtomicBool::new(true));
-    let monitor_task = tokio::spawn(monitor::run(system.clone(), runner, cancel.clone()));
+    let monitor_task = tokio::spawn(monitor::run(system.clone(), strict.clone(), runner, cancel.clone()));
     let stack_task = tokio::spawn(supervise(
         stack::run(device, cfg, handler, dns, cancel.clone()),
         monitor_task,
@@ -257,7 +336,7 @@ pub async fn start(
         running.clone(),
     ));
 
-    Ok(TunHandle { name, cancel, tasks: vec![stack_task], system: Some(system), running })
+    Ok(TunHandle { name, cancel, tasks: vec![stack_task], system: Some(system), strict, running })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -270,7 +349,9 @@ pub async fn start(
 }
 
 /// Watches for the default route moving to another interface and re-pins
-/// outgoing sockets (and the DNS takeover) when it does.
+/// outgoing sockets (and the DNS takeover) when it does. Strict mode's rules
+/// name the physical interfaces and the networks the machine is connected
+/// to, so they are checked at the same time.
 #[cfg(target_os = "macos")]
 mod monitor {
     use std::io;
@@ -283,6 +364,7 @@ mod monitor {
     use tokio::io::Interest;
     use tokio_util::sync::CancellationToken;
 
+    use crate::strict::Strict;
     use crate::sys::{self, CommandRunner, System};
 
     /// Checked this often even without a routing event, in case one was missed.
@@ -363,7 +445,14 @@ mod monitor {
         }
     }
 
-    fn refresh(runner: &dyn CommandRunner, system: &System) {
+    fn refresh(runner: &dyn CommandRunner, system: &System, strict: Option<&Strict>) {
+        if let Some(strict) = strict {
+            match strict.refresh() {
+                Ok(true) => tracing::info!("interfaces or connected networks changed; strict mode rules loaded again"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("could not bring the strict mode rules up to date: {e}"),
+            }
+        }
         // Offline: keep the old pin; the next event brings us back here.
         let Ok(name) = sys::default_interface_name(runner) else { return };
         let Some(index) = sys::interface_index(&name) else { return };
@@ -376,7 +465,12 @@ mod monitor {
         }
     }
 
-    pub(super) async fn run(system: Arc<System>, runner: Arc<dyn CommandRunner>, cancel: CancellationToken) {
+    pub(super) async fn run(
+        system: Arc<System>,
+        strict: Option<Arc<Strict>>,
+        runner: Arc<dyn CommandRunner>,
+        cancel: CancellationToken,
+    ) {
         let socket = match open_route_socket() {
             Ok(s) => Some(s),
             Err(e) => {
@@ -405,8 +499,8 @@ mod monitor {
                 }
                 _ = tokio::time::sleep(FALLBACK_INTERVAL) => {}
             }
-            let (r, s) = (runner.clone(), system.clone());
-            let _ = tokio::task::spawn_blocking(move || refresh(&*r, &s)).await;
+            let (r, s, k) = (runner.clone(), system.clone(), strict.clone());
+            let _ = tokio::task::spawn_blocking(move || refresh(&*r, &s, k.as_deref())).await;
         }
     }
 }

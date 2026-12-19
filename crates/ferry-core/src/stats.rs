@@ -82,7 +82,12 @@ impl Stats {
         rule: String,
         rule_payload: String,
     ) -> ConnGuard {
-        let host = session.target.domain_str().unwrap_or_default().to_string();
+        let host = session
+            .target
+            .domain_str()
+            .or(session.sniffed_host.as_deref())
+            .unwrap_or_default()
+            .to_string();
         let conn = Arc::new(Conn {
             id: Uuid::new_v4(),
             session,

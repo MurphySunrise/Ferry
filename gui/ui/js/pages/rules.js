@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { on, state } from '../store.js';
+import { busy, toast } from '../ui.js';
 import { debounce, h } from '../util.js';
 
 const ROW = 30; // px; must match .rule-row in styles.css
@@ -17,7 +18,59 @@ export default {
 
     const count = h('span', { class: 'muted num' });
     const input = h('input', { class: 'input', type: 'search', placeholder: '筛选类型、内容、目标' });
-    actions.append(count, input);
+    const editButton = h('button', { class: 'btn', type: 'button', text: '自定义规则' });
+    actions.append(count, input, editButton);
+
+    // ---- the user's own rules
+    const HINT = '每行一条，排在订阅规则之前，订阅更新不会覆盖。目标写当前订阅里的策略组或节点名，也可以是 DIRECT、REJECT。\n按程序分流写 PROCESS-NAME,程序名,目标；程序名可以在连接页的“进程”一栏看到。';
+    const text = h('textarea', {
+      spellcheck: false,
+      placeholder: 'PROCESS-NAME,Skydive,节点选择\nDOMAIN-SUFFIX,example.com,DIRECT',
+      'aria-label': '自定义规则',
+    });
+    const note = h('div', { class: 'note', text: HINT });
+    const save = h('button', { class: 'btn primary', type: 'button', text: '保存' });
+    const cancel = h('button', { class: 'btn', type: 'button', text: '收起' });
+    const editor = h('div', { class: 'panel custom-rules', hidden: true }, text, h('div', { class: 'foot' }, note, cancel, save));
+    root.append(editor);
+
+    function showSkipped(skipped) {
+      note.classList.toggle('bad', skipped.length > 0);
+      note.textContent = skipped.length
+        ? `已保存，但有 ${skipped.length} 条在当前订阅下没有生效：\n${skipped.join('\n')}`
+        : HINT;
+    }
+    async function openEditor() {
+      try {
+        const data = await api('GET', '/ferry/rules');
+        if (!alive) return;
+        text.value = (data.rules || []).join('\n');
+        showSkipped(data.skipped || []);
+      } catch (e) {
+        toast(e.message || '读取自定义规则失败', 'error');
+        return;
+      }
+      editor.hidden = false;
+      text.focus();
+    }
+    editButton.addEventListener('click', () => {
+      if (editor.hidden) openEditor();
+      else editor.hidden = true;
+    });
+    cancel.addEventListener('click', () => {
+      editor.hidden = true;
+    });
+    save.addEventListener('click', () => busy(save, '正在保存…', async () => {
+      try {
+        const data = await api('PUT', '/ferry/rules', { rules: text.value.split('\n') });
+        const skipped = data?.skipped || [];
+        showSkipped(skipped);
+        toast(skipped.length ? `已保存，${skipped.length} 条没有生效` : '自定义规则已保存', skipped.length ? 'error' : 'info');
+        await load();
+      } catch (e) {
+        toast(e.message || '保存失败', 'error');
+      }
+    }));
 
     // Only the rows in view exist in the DOM; `spacer` gives the scrollbar its full length.
     const windowEl = h('div', { class: 'vwindow' });
@@ -40,7 +93,7 @@ export default {
         const rule = list[i];
         rows.push(h('div', { class: 'row rule-row' },
           h('div', { class: 'cell c-index num muted', text: String(rule.index) }),
-          h('div', { class: 'cell c-type', text: rule.type }),
+          h('div', { class: 'cell c-type' }, rule.type, rule.custom ? h('span', { class: 'badge on', text: '自定义' }) : null),
           h('div', { class: 'cell c-payload', text: rule.payload || '—', title: rule.payload }),
           h('div', { class: 'cell c-proxy', text: rule.proxy, title: rule.proxy }),
         ));
@@ -64,8 +117,8 @@ export default {
       try {
         const data = await api('GET', '/rules');
         all = (data.rules || []).map((r, i) => ({
-          index: i + 1, type: r.type, payload: r.payload || '', proxy: r.proxy,
-          search: `${r.type} ${r.payload} ${r.proxy}`.toLowerCase(),
+          index: i + 1, type: r.type, payload: r.payload || '', proxy: r.proxy, custom: !!r.custom,
+          search: `${r.type} ${r.payload} ${r.proxy}${r.custom ? ' 自定义' : ''}`.toLowerCase(),
         }));
       } catch {
         all = [];

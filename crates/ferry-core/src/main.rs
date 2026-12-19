@@ -15,6 +15,7 @@ Ferry 代理内核
   ferry service install --uid <用户编号>            安装 TUN 所需的系统服务（需要管理员权限）
   ferry service uninstall                           卸载系统服务（需要管理员权限）
   ferry sysproxy clear --port <端口>                系统代理若仍指向本机这个端口，就把它关掉
+  ferry whose <tcp|udp> <地址:端口>                 查这个本机端口属于哪个程序（写按程序分流的规则时用）
   ferry --version
 
 数据目录默认是 ~/Library/Application Support/Ferry，控制接口默认监听 127.0.0.1:9790。
@@ -79,6 +80,25 @@ fn main() -> ExitCode {
                     .parse()
                     .map_err(|_| "端口要是 1 到 65535 之间的数字".to_string())?;
                 clear_sysproxy(port)
+            }
+            ["whose", network, addr] => {
+                let network = match *network {
+                    "tcp" => ferry_common::Network::Tcp,
+                    "udp" => ferry_common::Network::Udp,
+                    _ => return Err("第一个参数只能是 tcp 或 udp".into()),
+                };
+                let addr: std::net::SocketAddr =
+                    addr.parse().map_err(|_| "地址要写成 地址:端口，例如 192.168.1.5:50123".to_string())?;
+                match ferry_core::process::lookup(network, addr) {
+                    Some(p) => {
+                        println!("程序名：{}\n路径：{}\n进程号：{}", p.name, p.path, p.pid);
+                        if let Some(o) = p.origin {
+                            println!("创建者或委托方：{}（{}，进程号 {}）", o.name, o.path, o.pid);
+                        }
+                        Ok(())
+                    }
+                    None => Err("没有找到占用这个端口的程序（查看其他用户的程序需要管理员权限）".into()),
+                }
             }
             ["--version"] | ["-V"] | ["version"] => {
                 println!("ferry {}", env!("CARGO_PKG_VERSION"));

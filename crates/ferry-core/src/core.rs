@@ -42,6 +42,11 @@ pub struct Settings {
     pub log_level: String,
     pub sys_proxy: bool,
     pub tun: bool,
+    /// With TUN on, also steer into the tunnel what would leave around it
+    /// (sockets bound to a physical interface's address).
+    pub tun_strict: bool,
+    /// The user's own rules, placed before the active profile's.
+    pub custom_rules: Vec<String>,
     pub active_profile: Option<String>,
     /// Re-download subscriptions on their own schedule.
     pub auto_update: bool,
@@ -58,6 +63,8 @@ impl Default for Settings {
             log_level: "info".into(),
             sys_proxy: false,
             tun: false,
+            tun_strict: false,
+            custom_rules: Vec::new(),
             active_profile: None,
             auto_update: true,
             selected: HashMap::new(),
@@ -75,6 +82,15 @@ pub struct TunStatus {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether strict mode is asked for.
+    pub strict: bool,
+    /// Whether the firewall rules of strict mode are loaded right now. They
+    /// outlive a crash on purpose, so this can be true while `running` is not.
+    #[serde(rename = "rulesLoaded")]
+    pub rules_loaded: bool,
+    /// Why strict mode switched itself off, if it did.
+    #[serde(rename = "strictError", skip_serializing_if = "Option::is_none")]
+    pub strict_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +139,10 @@ pub struct Core {
     reload_lock: tokio::sync::Mutex<()>,
     sysproxy_on: AtomicBool,
     tun_status: Mutex<TunStatus>,
+    /// The user's own rules that the last load could not use, with reasons.
+    custom_skipped: Mutex<Vec<String>>,
+    /// Why strict mode switched itself off; cleared when it is turned on again.
+    strict_error: Mutex<Option<String>>,
     #[cfg(feature = "full")]
     dns: Arc<ferry_dns::Dns>,
     /// The TUN device lives in the same network as the fake-IP pool.
@@ -254,7 +274,13 @@ impl Core {
             stats,
             logs,
             profiles,
-            tun_status: Mutex::new(TunStatus { enabled: want_tun, ..Default::default() }),
+            custom_skipped: Mutex::new(Vec::new()),
+            strict_error: Mutex::new(None),
+            tun_status: Mutex::new(TunStatus {
+                enabled: want_tun,
+                strict: settings.tun_strict,
+                ..Default::default()
+            }),
             settings: Mutex::new(settings),
             dialer,
             geoip: Mutex::new(None),
@@ -275,6 +301,17 @@ impl Core {
         if let Err(e) = ferry_tun::recover(&core.dir) {
             warn!("上次运行留下的 TUN 网络设置没能恢复：{e}");
         }
+        // Strict mode's firewall rules survive a crash, so that traffic is
+        // steered again the moment TUN is back and reloads them. They are
+        // removed here if the settings no longer ask for strict mode.
+        #[cfg(feature = "full")]
+        if core.privileged {
+            if want_tun && core.settings.lock().tun_strict {
+                core.tun_status.lock().rules_loaded = ferry_tun::strict_active(&core.dir);
+            } else {
+                core.clear_strict_rules();
+            }
+        }
 
         if let Err(e) = core.apply_profile(active, false).await {
             error!("载入订阅失败，先以全部直连运行：{}", e.message());
@@ -285,6 +322,8 @@ impl Core {
         tokio::spawn(trim_memory());
         #[cfg(feature = "full")]
         tokio::spawn(keep_tun_up(core.clone()));
+        #[cfg(feature = "full")]
+        tokio::spawn(watch_self_capture(core.clone()));
         if want_sysproxy {
             if let Err(e) = core.set_sysproxy(true).await {
                 warn!("恢复系统代理失败：{}", e.message());
@@ -333,6 +372,33 @@ impl Core {
 
     pub fn auto_update(&self) -> bool {
         self.settings.lock().auto_update
+    }
+
+    /// The user's own rules and, of those, the ones not in effect right now.
+    pub fn custom_rules(&self) -> (Vec<String>, Vec<String>) {
+        (self.settings.lock().custom_rules.clone(), self.custom_skipped.lock().clone())
+    }
+
+    /// Replaces the user's own rules and reloads. Returns the ones that could
+    /// not be used (unknown type, a policy the active profile does not have).
+    /// Those are kept all the same: they may fit another profile.
+    pub async fn set_custom_rules(self: &Arc<Self>, lines: Vec<String>) -> CoreResult<Vec<String>> {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| line.trim().trim_start_matches("- ").trim().to_string())
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        if lines.len() > 5000 {
+            return Err(CoreError::BadRequest("自定义规则最多 5000 条，更多的请放进订阅或规则集".into()));
+        }
+        if let Some(long) = lines.iter().find(|line| line.len() > 1024) {
+            let head: String = long.chars().take(40).collect();
+            return Err(CoreError::BadRequest(format!("这条规则太长了：{head}…")));
+        }
+        self.update_settings(|s| s.custom_rules = lines);
+        let active = self.active_profile();
+        self.apply_profile(active, false).await?;
+        Ok(self.custom_skipped.lock().clone())
     }
 
     pub fn set_auto_update(&self, enable: bool) {
@@ -458,10 +524,18 @@ impl Core {
             .as_ref()
             .and_then(|id| self.settings.lock().selected.get(id).cloned())
             .unwrap_or_default();
+        let extra_rules = self.settings.lock().custom_rules.clone();
         let loaded = loader::load(
             &profile,
-            &LoadContext { dir: &self.dir, dialer: self.dialer(), geoip: self.geoip(), selected: &selected },
+            &LoadContext {
+                dir: &self.dir,
+                dialer: self.dialer(),
+                geoip: self.geoip(),
+                selected: &selected,
+                extra_rules: &extra_rules,
+            },
         );
+        *self.custom_skipped.lock() = loaded.custom_skipped.clone();
         for warning in &loaded.warnings {
             warn!("{warning}");
         }
@@ -635,7 +709,58 @@ impl Core {
     // ------------------------------------------------------------ TUN
 
     pub fn tun_status(&self) -> TunStatus {
-        self.tun_status.lock().clone()
+        let mut status = self.tun_status.lock().clone();
+        status.strict_error = self.strict_error.lock().clone();
+        status
+    }
+
+    /// Removes strict mode's firewall rules if any are loaded.
+    #[cfg(feature = "full")]
+    fn clear_strict_rules(&self) {
+        if !self.privileged {
+            return; // only the service can have loaded them
+        }
+        match ferry_tun::strict_clear(&self.dir) {
+            Ok(true) => info!("严格模式的防火墙规则已移除"),
+            Ok(false) => {}
+            Err(e) => error!("严格模式的防火墙规则没能移除（重启电脑可以清除）：{e}"),
+        }
+        self.tun_status.lock().rules_loaded = ferry_tun::strict_active(&self.dir);
+    }
+
+    /// Turns strict mode on or off. With TUN running the tunnel is restarted
+    /// so that the change takes effect at once.
+    #[cfg(feature = "full")]
+    pub async fn set_tun_strict(self: &Arc<Self>, strict: bool) -> CoreResult<()> {
+        if self.settings.lock().tun_strict == strict {
+            return Ok(());
+        }
+        self.update_settings(|s| s.tun_strict = strict);
+        self.tun_status.lock().strict = strict;
+        if strict {
+            *self.strict_error.lock() = None;
+        }
+        let running = self.tun.lock().await.is_some();
+        if running {
+            if let Some(handle) = self.tun.lock().await.take() {
+                if let Err(e) = handle.shutdown().await {
+                    warn!("重启 TUN 时恢复网络设置出错：{e}");
+                }
+            }
+            return self.set_tun(true).await;
+        }
+        if !strict {
+            self.clear_strict_rules();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "full"))]
+    pub async fn set_tun_strict(self: &Arc<Self>, strict: bool) -> CoreResult<()> {
+        if strict {
+            return Err(CoreError::BadRequest("这个构建不包含 TUN 模式".into()));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "full")]
@@ -659,24 +784,40 @@ impl Core {
         if enable {
             if slot.is_none() {
                 // The rollback record must be where `recover` looks at startup.
+                let strict = self.settings.lock().tun_strict;
                 let options = ferry_tun::TunOptions {
                     address: self.fake_ip_range.clone(),
                     state_dir: self.dir.clone(),
+                    strict,
                     ..Default::default()
                 };
                 match ferry_tun::start(options, self.dispatcher.clone(), self.dns.clone()).await {
                     Ok(handle) => {
                         let device = handle.device_name().to_string();
-                        info!("TUN 模式已开启，虚拟网卡 {device}");
-                        *self.tun_status.lock() =
-                            TunStatus { enabled: true, running: true, device: Some(device), error: None };
+                        info!("TUN 模式已开启，虚拟网卡 {device}{}", if strict { "，严格模式" } else { "" });
+                        *self.tun_status.lock() = TunStatus {
+                            enabled: true,
+                            running: true,
+                            device: Some(device),
+                            error: None,
+                            strict,
+                            rules_loaded: ferry_tun::strict_active(&self.dir),
+                            strict_error: None,
+                        };
                         *slot = Some(handle);
                     }
                     Err(e) => {
                         let message = format!("TUN 启动失败：{e}");
                         error!("{message}");
-                        *self.tun_status.lock() =
-                            TunStatus { enabled: true, running: false, device: None, error: Some(message.clone()) };
+                        *self.tun_status.lock() = TunStatus {
+                            enabled: true,
+                            running: false,
+                            device: None,
+                            error: Some(message.clone()),
+                            strict,
+                            rules_loaded: ferry_tun::strict_active(&self.dir),
+                            strict_error: None,
+                        };
                         return Err(CoreError::Internal(message));
                     }
                 }
@@ -688,7 +829,12 @@ impl Core {
                 }
                 info!("TUN 模式已关闭");
             }
-            *self.tun_status.lock() = TunStatus::default();
+            // Also when no tunnel was running: rules left by a crashed run
+            // must not outlive the user turning TUN off.
+            self.clear_strict_rules();
+            let strict = self.settings.lock().tun_strict;
+            let rules_loaded = self.tun_status.lock().rules_loaded;
+            *self.tun_status.lock() = TunStatus { strict, rules_loaded, ..Default::default() };
         }
         drop(slot);
         // Connections opened under the other capture mode would hang.
@@ -715,6 +861,9 @@ impl Core {
                 warn!("退出时恢复 TUN 网络设置出错：{e}");
             }
         }
+        // A deliberate exit ends strict mode too; only a crash leaves it on.
+        #[cfg(feature = "full")]
+        self.clear_strict_rules();
         if self.sysproxy_on.swap(false, Ordering::Relaxed) {
             if let Err(e) = sysproxy::disable().await {
                 warn!("退出时关闭系统代理出错：{e:#}");
@@ -736,6 +885,33 @@ fn explain_profile_error(content: &str, error: &anyhow::Error) -> String {
         "订阅地址返回的是一个网页，不是配置文件。请检查地址是否完整、是否已过期".to_string()
     } else {
         format!("{error:#}")
+    }
+}
+
+/// Reacts when Ferry's own connections show up in its tunnel. The only thing
+/// that sends them there is strict mode's firewall rules not recognising
+/// Ferry's sockets as its own, and then every outbound connection loops, so
+/// nothing on the machine can get out. Strict mode is switched off at once,
+/// which leaves ordinary TUN mode running.
+#[cfg(feature = "full")]
+async fn watch_self_capture(core: Arc<Core>) {
+    loop {
+        core.dispatcher.self_capture.notified().await;
+        if core.settings.lock().tun_strict {
+            let message = "严格模式已自动关闭：系统防火墙把 Ferry 自己的连接也导回了虚拟网卡，                           继续开着会让整台电脑断网。TUN 模式仍在运行"
+                .to_string();
+            error!("{message}");
+            if let Err(e) = core.set_tun_strict(false).await {
+                error!("关闭严格模式时出错：{}", e.message());
+                core.clear_strict_rules();
+            }
+            *core.strict_error.lock() = Some(message);
+        } else {
+            warn!("Ferry 自己的连接出现在了虚拟网卡里，已丢弃；如果反复出现，请检查是否有别的软件在改路由或防火墙");
+        }
+        // One report per episode: connections already on their way in will
+        // each signal again.
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 

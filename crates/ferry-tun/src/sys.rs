@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const STATE_FILE: &str = "tun-state.json";
@@ -27,13 +28,21 @@ const SPLIT_ROUTES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 /// Runs a system command and returns its standard output.
 pub trait CommandRunner: Send + Sync + 'static {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<String>;
+
+    /// Like [`run`](Self::run), but the result also holds what the command
+    /// wrote to standard error, after its standard output. `pfctl` reports
+    /// some of its results there. The default suits runners that have no
+    /// separate error stream.
+    fn run_with_stderr(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        self.run(program, args)
+    }
 }
 
 /// Runs commands for real.
 pub struct SystemRunner;
 
-impl CommandRunner for SystemRunner {
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
+impl SystemRunner {
+    fn output(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
         let output = std::process::Command::new(program).args(args).output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -41,7 +50,24 @@ impl CommandRunner for SystemRunner {
             let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
             return Err(io::Error::other(format!("{program} {} failed: {detail}", args.join(" "))));
         }
+        Ok(output)
+    }
+}
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        let output = Self::output(program, args)?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn run_with_stderr(&self, program: &str, args: &[&str]) -> io::Result<String> {
+        let output = Self::output(program, args)?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(text)
     }
 }
 
@@ -269,26 +295,23 @@ fn delete_routes(runner: &dyn CommandRunner, state: &mut TunState) {
 /// Larger than any state file this crate writes.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 
-/// Writes the state file through a fresh temporary file that is then renamed
-/// into place, so a crash never leaves half a file. The temporary file is
-/// created with `O_EXCL | O_NOFOLLOW`: a name that already exists, including
-/// a symbolic link somebody planted, makes the open fail instead of being
-/// written through. The rename replaces whatever sits at `path` itself.
-fn write_state(path: &Path, state: &TunState) -> io::Result<()> {
-    use std::io::Write;
+/// Creates a fresh, private (mode 0600) temporary file in `dir`, which is made
+/// if it is missing. The file is opened with `O_EXCL | O_NOFOLLOW`: a name
+/// that already exists, including a symbolic link somebody planted, makes the
+/// open fail instead of being written through. `stem` only makes the name
+/// recognisable.
+pub(crate) fn create_temp(dir: &Path, stem: &str) -> io::Result<(std::fs::File, PathBuf)> {
     use std::os::unix::fs::OpenOptionsExt;
     static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
-    let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     let mut attempt = 0;
-    let (mut file, tmp) = loop {
+    loop {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let tmp = dir.join(format!(
-            ".{STATE_FILE}.{}.{nanos:08x}.{}.tmp",
+            ".{stem}.{}.{nanos:08x}.{}.tmp",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -299,11 +322,23 @@ fn write_state(path: &Path, state: &TunState) -> io::Result<()> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp);
         match opened {
-            Ok(file) => break (file, tmp),
+            Ok(file) => return Ok((file, tmp)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => attempt += 1,
             Err(e) => return Err(e),
         }
-    };
+    }
+}
+
+/// Writes a state file through a fresh temporary file (see [`create_temp`])
+/// that is then renamed into place, so a crash never leaves half a file. The
+/// rename replaces whatever sits at `path` itself.
+pub(crate) fn write_state<T: Serialize>(path: &Path, state: &T) -> io::Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let stem = path.file_name().and_then(|name| name.to_str()).unwrap_or(STATE_FILE);
+    let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+    let (mut file, tmp) = create_temp(dir, stem)?;
     let written = file.write_all(&json).and_then(|()| file.sync_all());
     drop(file);
     written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
@@ -311,18 +346,21 @@ fn write_state(path: &Path, state: &TunState) -> io::Result<()> {
     })
 }
 
-/// Reads the state file. Anything that is not a small regular file of our
-/// own with the expected contents is discarded without being acted on: this
-/// process may be root, and the file tells it which settings to change.
-fn read_state(path: &Path) -> io::Result<Option<TunState>> {
+/// What looking at a state file found.
+pub(crate) enum Peek<T> {
+    Missing,
+    /// There is something at the path, but not a file to act on; why not.
+    Rejected(String),
+    Found(T),
+}
+
+/// Looks at a state file without changing anything. Only a small regular
+/// file of our own with the expected contents is accepted.
+pub(crate) fn peek_state<T: DeserializeOwned>(path: &Path) -> io::Result<Peek<T>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let discard = |why: &str| {
-        tracing::warn!("ignoring TUN state file {}: {why}", path.display());
-        let _ = std::fs::remove_file(path);
-        Ok(None)
-    };
+    let rejected = |why: &str| Ok(Peek::Rejected(why.to_string()));
     // Never follow a link, and never wait on a pipe put there instead.
     let opened = std::fs::OpenOptions::new()
         .read(true)
@@ -330,33 +368,48 @@ fn read_state(path: &Path) -> io::Result<Option<TunState>> {
         .open(path);
     let file = match opened {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return discard("it is a symbolic link"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Peek::Missing),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return rejected("it is a symbolic link"),
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
-        return discard("it is not a regular file");
+        return rejected("it is not a regular file");
     }
     // SAFETY: geteuid has no preconditions.
     if meta.uid() != unsafe { libc::geteuid() } {
-        return discard("it belongs to another user");
+        return rejected("it belongs to another user");
     }
     if meta.len() > MAX_STATE_BYTES {
-        return discard("it is too large");
+        return rejected("it is too large");
     }
     let mut raw = Vec::new();
     file.take(MAX_STATE_BYTES).read_to_end(&mut raw)?;
-    match serde_json::from_slice::<TunState>(&raw) {
-        Ok(state) => Ok(Some(state)),
-        Err(e) => discard(&format!("it cannot be parsed: {e}")),
+    match serde_json::from_slice::<T>(&raw) {
+        Ok(state) => Ok(Peek::Found(state)),
+        Err(e) => rejected(&format!("it cannot be parsed: {e}")),
+    }
+}
+
+/// Reads a state file. Anything that is not a small regular file of our
+/// own with the expected contents is discarded without being acted on: this
+/// process may be root, and the file tells it which settings to change.
+pub(crate) fn read_state<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match peek_state(path)? {
+        Peek::Found(state) => Ok(Some(state)),
+        Peek::Missing => Ok(None),
+        Peek::Rejected(why) => {
+            tracing::warn!("ignoring state file {}: {why}", path.display());
+            let _ = std::fs::remove_file(path);
+            Ok(None)
+        }
     }
 }
 
 /// The DNS takeovers recorded in the state file at `path` that may be acted
 /// on: well-formed, and naming a network service this machine really has.
 fn load_records(runner: &dyn CommandRunner, path: &Path) -> io::Result<Vec<DnsState>> {
-    let Some(state) = read_state(path)? else {
+    let Some(state) = read_state::<TunState>(path)? else {
         return Ok(Vec::new());
     };
     let mut records: Vec<DnsState> = Vec::new();

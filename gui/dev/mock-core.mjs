@@ -110,7 +110,13 @@ let profiles = [
 ];
 
 const hosts = ['www.google.com', 'api.github.com', 'i.ytimg.com', 'chat.openai.com', 'www.bilibili.com', 'gateway.icloud.com', 'api.telegram.org', 'cdn.jsdelivr.net', 'www.netflix.com', 'update.code.visualstudio.com', 'mtalk.google.com', 'registry.npmjs.org', 'static.rust-lang.org', 'www.taobao.com'];
-const processes = ['Safari', 'Google Chrome', 'Code Helper', 'Telegram', 'cargo', 'git', ''];
+const processes = ['Safari', 'Google Chrome', 'Code Helper', 'Telegram', 'cargo', 'git', 'Skydive', ''];
+let customRules = [];
+const customParts = (line) => line.split(',').map((s) => s.trim());
+const customOk = (line) => {
+  const p = customParts(line);
+  return p.length >= 3 && (['DIRECT', 'REJECT'].includes(p[2]) || groupOrder.includes(p[2]));
+};
 let connections = [];
 const totals = { up: 0, down: 0 };
 const traffic = { up: 0, down: 0 };
@@ -136,6 +142,9 @@ function newConnection() {
       destinationPort: udp ? '443' : pick(['443', '443', '443', '80']),
       host,
       process: pick(processes),
+      processPath: '',
+      processOrigin: '',
+      sniffHost: '',
     },
     upload: 0,
     download: 0,
@@ -272,7 +281,10 @@ function proxyView(p) {
 }
 function setTun(enable) {
   if (enable && !runtime.privileged) return '内核没有管理员权限，无法开启 TUN，请先安装服务';
-  runtime.tun = enable ? { enabled: true, running: true, device: 'utun7' } : { enabled: false, running: false };
+  const strict = !!runtime.tun.strict;
+  runtime.tun = enable
+    ? { enabled: true, running: true, device: 'utun7', strict, rulesLoaded: strict }
+    : { enabled: false, running: false, strict, rulesLoaded: false };
   configs.tun.enable = enable;
   return null;
 }
@@ -365,7 +377,13 @@ async function handle(req, res) {
     return send(res, 200, result);
   }
 
-  if (route === 'GET /rules') return send(res, 200, { rules });
+  if (route === 'GET /rules') {
+    const own = customRules.filter(customOk).map((line) => {
+      const [type, payload, proxy] = customParts(line);
+      return { type, payload, proxy, custom: true };
+    });
+    return send(res, 200, { rules: [...own, ...rules] });
+  }
 
   if (seg[0] === 'connections') {
     if (method === 'GET') return send(res, 200, snapshot());
@@ -387,8 +405,20 @@ async function handle(req, res) {
       return send(res, 204);
     }
     if (sub === 'PUT /tun') {
-      const error = setTun(!!(await readJson(req)).enable);
+      const body = await readJson(req);
+      if (body.strict !== undefined) {
+        runtime.tun.strict = !!body.strict;
+        runtime.tun.rulesLoaded = runtime.tun.running && runtime.tun.strict;
+      }
+      const error = body.enable === undefined ? null : setTun(!!body.enable);
       return error ? fail(res, 403, error) : send(res, 204);
+    }
+    if (sub === 'GET /rules') {
+      return send(res, 200, { rules: customRules, skipped: customRules.filter((l) => !customOk(l)).map((l) => `${l}（策略不存在）`) });
+    }
+    if (sub === 'PUT /rules') {
+      customRules = ((await readJson(req)).rules || []).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+      return send(res, 200, { skipped: customRules.filter((l) => !customOk(l)).map((l) => `${l}（策略不存在）`) });
     }
     if (sub === 'GET /profiles') return send(res, 200, profiles);
     if (sub === 'POST /profiles') {

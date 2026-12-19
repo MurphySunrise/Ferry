@@ -39,6 +39,9 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
 const UDP_ORIGINS_MAX: usize = 1024;
 /// Pause before trying again to open a UDP tunnel that just failed to open.
 const UDP_RETRY_AFTER: Duration = Duration::from_secs(3);
+/// With more open connections than this, the owning program is looked up only
+/// when a rule needs it: the lookup reads the kernel's whole socket table.
+const IDENTIFY_FOR_DISPLAY_MAX: usize = 512;
 /// How long the surviving direction may stay silent after the other one ended.
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
 
@@ -82,6 +85,9 @@ impl Mode {
 pub struct Runtime {
     pub registry: Registry,
     pub rules: RuleEngine,
+    /// How many of the first rules are the user's own rather than the
+    /// subscription's.
+    pub custom_rules: usize,
 }
 
 /// Reverse lookup for the fake-IP pool.
@@ -100,6 +106,11 @@ pub struct Dispatcher {
     pub names: ArcSwap<Names>,
     pub stats: Arc<Stats>,
     mode: AtomicU8,
+    /// Signalled when a connection of this very process arrives through TUN.
+    /// Ferry's own sockets are bound to the physical interface and never
+    /// enter the tunnel by routing, so this means something is steering them
+    /// back in: strict mode's firewall rules failing to recognise Ferry.
+    pub self_capture: Notify,
 }
 
 struct Route {
@@ -116,6 +127,7 @@ impl Dispatcher {
             names: ArcSwap::from_pointee(names),
             stats,
             mode: AtomicU8::new(Mode::Rule as u8),
+            self_capture: Notify::new(),
         }
     }
 
@@ -158,7 +170,10 @@ impl Dispatcher {
             Mode::Rule => {}
         }
 
-        let domain = session.target.domain_str().map(str::to_owned);
+        let domain = session.target.domain_str().or(session.sniffed_host.as_deref()).map(str::to_owned);
+        let process = session.process.clone();
+        let process_path = session.process_path.clone();
+        let process_origin = session.process_origin.clone();
         let mut input = MatchInput {
             domain: domain.as_deref(),
             ip: session.target.socket_addr().map(|a| a.ip()).or(session.resolved_ip),
@@ -166,6 +181,9 @@ impl Dispatcher {
             src: session.source,
             dst_port: session.target.port,
             network: session.network,
+            process: process.as_deref(),
+            process_path: process_path.as_deref(),
+            process_origin: process_origin.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
         };
         let mut hit = rt.rules.find(&input);
         if let (None, Some(name)) = (input.ip, input.domain) {
@@ -192,6 +210,52 @@ impl Dispatcher {
             }
             None => fixed("DIRECT", "Match"),
         }
+    }
+
+    /// Finds out which program is behind the session: for rules that route by
+    /// program, and so that the connection list can say whose traffic it is.
+    /// The kernel is consulted once per connection or UDP association. Under
+    /// heavy load the lookup is kept only where a rule depends on it.
+    ///
+    /// Returns false for a connection that must not be carried at all: one
+    /// that Ferry itself opened and that came back in through TUN. Relaying
+    /// it would open another connection that comes back the same way.
+    #[must_use]
+    fn identify(&self, rt: &Runtime, session: &mut Session) -> bool {
+        if session.process.is_some() {
+            return true;
+        }
+        let decides_route = self.mode() == Mode::Rule && rt.rules.uses_process();
+        // Under TUN the lookup also guards against the loop described above,
+        // so it is never skipped there.
+        if !decides_route && session.inbound != InboundKind::Tun && self.stats.count() > IDENTIFY_FOR_DISPLAY_MAX {
+            return true;
+        }
+        let found = crate::process::lookup(session.network, session.source).or_else(|| {
+            // A SOCKS5 UDP association is known by its TCP control connection.
+            (session.network == Network::Udp && session.inbound != InboundKind::Tun)
+                .then(|| crate::process::lookup(Network::Tcp, session.source))
+                .flatten()
+        });
+        if let Some(found) = found {
+            if session.inbound == InboundKind::Tun && found.pid == std::process::id() {
+                self.self_capture.notify_one();
+                return false;
+            }
+            session.process_origin = found.origin.map(|o| (o.name, o.path));
+            session.process = Some(found.name);
+            session.process_path = (!found.path.is_empty()).then_some(found.path);
+        }
+        true
+    }
+
+    /// Whether to hold a connection for its first bytes to learn the host
+    /// name: only when it came addressed to a bare IP, rules are in play, and
+    /// the port is one where the client speaks first.
+    fn should_sniff(&self, session: &Session) -> bool {
+        self.mode() == Mode::Rule
+            && matches!(session.target.host, Host::Ip(_))
+            && crate::sniff::PORTS.contains(&session.target.port)
     }
 
     /// With "allow LAN" on, other machines can use the mixed port. They must
@@ -236,11 +300,20 @@ impl Dispatcher {
         } else {
             format!("{}({})", route.rule, route.payload)
         };
+        let mut what = session.target.to_string();
+        if let Some(host) = &session.sniffed_host {
+            what = format!("{what}（{host}）");
+        }
+        let who = match (&session.process, &session.process_origin) {
+            (Some(name), Some((origin, _))) => format!("{} [{name}，来自 {origin}]", session.source),
+            (Some(name), None) => format!("{} [{name}]", session.source),
+            (None, _) => session.source.to_string(),
+        };
         info!(
             "[{}] {} → {}  规则 {}  经由 {}",
             session.network.as_str().to_ascii_uppercase(),
-            session.source,
-            session.target,
+            who,
+            what,
             rule,
             via
         );
@@ -249,7 +322,7 @@ impl Dispatcher {
 
 #[async_trait]
 impl InboundHandler for Dispatcher {
-    async fn handle_tcp(&self, stream: BoxStream, mut session: Session) {
+    async fn handle_tcp(&self, mut stream: BoxStream, mut session: Session) {
         match self.restore_domain(&session.target) {
             Ok(Some(target)) => session.target = target,
             Ok(None) => {}
@@ -259,6 +332,19 @@ impl InboundHandler for Dispatcher {
             }
         }
         let rt = self.runtime.load_full();
+        // Before sniffing: a program that sends its request and closes at
+        // once may be gone from the socket table a moment later.
+        if !self.identify(&rt, &mut session) {
+            debug!("[TCP] {} → {} 是 Ferry 自己的连接又回到了虚拟网卡，丢弃", session.source, session.target);
+            return;
+        }
+        if self.should_sniff(&session) {
+            let (prefix, host) = crate::sniff::peek(&mut stream).await;
+            session.sniffed_host = host;
+            if !prefix.is_empty() {
+                stream = Box::new(crate::inbound::Prefixed { prefix, inner: stream });
+            }
+        }
         let Some(route) = self.route(&rt, &mut session).await else {
             warn!("[TCP] {} → {} 找不到可用的出口", session.source, session.target);
             return;
@@ -300,8 +386,13 @@ impl InboundHandler for Dispatcher {
         }
     }
 
-    async fn handle_udp(&self, assoc: Box<dyn UdpAssociation>, session: Session) {
+    async fn handle_udp(&self, assoc: Box<dyn UdpAssociation>, mut session: Session) {
         let assoc: Arc<dyn UdpAssociation> = Arc::from(assoc);
+        session.network = Network::Udp;
+        if !self.identify(&self.runtime.load_full(), &mut session) {
+            debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
+            return;
+        }
         // Destination as sent to the outbound -> destination as the app addressed it.
         let origins: Arc<Mutex<HashMap<Target, Target>>> = Arc::default();
         // One tunnel per outbound, with a flag its reply task clears when the
@@ -604,23 +695,24 @@ mod tests {
     }
 
     fn dispatcher() -> Arc<Dispatcher> {
+        dispatcher_with(&["DOMAIN-SUFFIX,blocked.test,REJECT", "DOMAIN-SUFFIX,proxied.test,PROXY", "MATCH,DIRECT"])
+    }
+
+    fn dispatcher_with(rules: &[&str]) -> Arc<Dispatcher> {
         let mut registry = Registry::default();
         for n in ["DIRECT", "REJECT", "node-a", "node-b"] {
             registry.add_node(Arc::new(Echo(n)));
         }
         registry.add_group(Group::new("PROXY", GroupKind::Selector, vec!["node-a".into(), "node-b".into()]));
         registry.add_group(Group::new(GLOBAL, GroupKind::Selector, vec!["node-b".into(), "DIRECT".into()]));
-        let lines: Vec<String> = ["DOMAIN-SUFFIX,blocked.test,REJECT", "DOMAIN-SUFFIX,proxied.test,PROXY", "MATCH,DIRECT"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let lines: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
         let (rules, skipped) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
         assert!(skipped.is_empty());
         let d = Dispatcher::new(
             Names { resolver: Arc::new(SystemResolver), fake: Some(Arc::new(OneFake)) },
             Arc::new(Stats::default()),
         );
-        d.runtime.store(Arc::new(Runtime { registry, rules }));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0 }));
         Arc::new(d)
     }
 
@@ -772,7 +864,7 @@ mod tests {
             Names { resolver: Arc::new(SystemResolver), fake: None },
             Arc::new(Stats::default()),
         ));
-        d.runtime.store(Arc::new(Runtime { registry, rules }));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0 }));
 
         let (app_tx, outgoing) = tokio::sync::mpsc::unbounded_channel();
         let (incoming, mut app_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -810,5 +902,116 @@ mod tests {
         let (up, down) = d.stats.totals();
         assert_eq!(up, 4);
         assert_eq!(down as usize, "DIRECT|8.8.8.8:53|ping".len());
+    }
+
+    /// Sends `payload` to `target` as an application at `source` would and
+    /// returns everything that came back.
+    async fn exchange(d: &Arc<Dispatcher>, source: std::net::SocketAddr, target: Target, payload: &[u8]) -> Vec<u8> {
+        let (mut app, core_side) = duplex(64 * 1024);
+        let session = Session::new(Network::Tcp, InboundKind::Socks5, source, target);
+        let d2 = d.clone();
+        let task = tokio::spawn(async move { d2.handle_tcp(Box::new(core_side), session).await });
+        let _ = app.write_all(payload).await;
+        let _ = app.shutdown().await;
+        let mut out = Vec::new();
+        let _ = app.read_to_end(&mut out).await;
+        task.await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_bare_ip_is_routed_by_the_name_in_its_first_bytes() {
+        let d = dispatcher();
+        let src = "127.0.0.1:40000".parse().unwrap();
+        let ip = |port| Target::from("203.0.113.9".parse::<IpAddr>().map(|ip| std::net::SocketAddr::new(ip, port)).unwrap());
+
+        // TLS: the server name picks the rule; the address stays the
+        // destination and the hello reaches the far end byte for byte.
+        let hello = crate::sniff::tests::hello("media.proxied.test");
+        let got = exchange(&d, src, ip(443), &hello).await;
+        let tag = b"node-a|203.0.113.9:443|";
+        assert_eq!(&got[..tag.len()], tag, "{}", String::from_utf8_lossy(&got[..40.min(got.len())]));
+        assert_eq!(&got[tag.len()..], &hello[..]);
+
+        let got = exchange(&d, src, ip(443), &crate::sniff::tests::hello("elsewhere.test")).await;
+        assert!(got.starts_with(b"DIRECT|203.0.113.9:443|"));
+
+        // Plain HTTP: the Host header.
+        let request = b"GET / HTTP/1.1\r\nHost: www.proxied.test\r\n\r\n";
+        let got = exchange(&d, src, ip(80), request).await;
+        assert_eq!(got, [b"node-a|203.0.113.9:80|".as_slice(), request].concat());
+        let got = exchange(&d, src, ip(80), b"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n").await;
+        assert!(got.is_empty(), "a sniffed name can also be rejected");
+
+        // Neither TLS nor HTTP: routed by address, nothing lost.
+        assert_eq!(exchange(&d, src, ip(443), b"ping").await, b"DIRECT|203.0.113.9:443|ping");
+        // A port where the server speaks first is not held up waiting.
+        let started = std::time::Instant::now();
+        assert_eq!(exchange(&d, src, ip(22), b"").await, b"DIRECT|203.0.113.9:22|");
+        assert!(started.elapsed() < crate::sniff::WAIT);
+        // Outside rule mode there is nothing to decide.
+        d.set_mode(Mode::Direct);
+        let got = exchange(&d, src, ip(443), &hello).await;
+        assert!(got.starts_with(b"DIRECT|203.0.113.9:443|"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn connections_are_routed_by_the_program_that_opened_them() {
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_str().unwrap().to_string();
+        let d = dispatcher_with(&[&format!("PROCESS-NAME,{name},PROXY"), "MATCH,DIRECT"]);
+
+        // A real socket of this process stands in for the application.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mine = client.local_addr().unwrap();
+        let got = exchange(&d, mine, Target::domain("other.test", 80), b"hi").await;
+        assert_eq!(got, b"node-a|other.test:80|hi");
+
+        // The same rule also covers what cannot be matched by name: a bare IP.
+        let bare = Target::from("203.0.113.9:3478".parse::<std::net::SocketAddr>().unwrap());
+        assert_eq!(exchange(&d, mine, bare, b"hi").await, b"node-a|203.0.113.9:3478|hi");
+
+        // A port no socket owns belongs to no program.
+        let nobody = {
+            let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap()
+        };
+        assert_eq!(exchange(&d, nobody, Target::domain("other.test", 80), b"hi").await, b"DIRECT|other.test:80|hi");
+
+        // Without a program rule the program is still found, for display.
+        let plain = dispatcher();
+        let rt = plain.runtime.load_full();
+        let mut session = Session::new(Network::Tcp, InboundKind::Socks5, mine, Target::domain("other.test", 80));
+        assert!(plain.identify(&rt, &mut session));
+        assert_eq!(session.process.as_deref(), Some(name.as_str()));
+        assert_eq!(session.process_path.as_deref().map(std::path::Path::new), Some(me.as_path()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn its_own_connection_coming_back_through_tun_is_dropped_and_reported() {
+        let d = dispatcher();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mine = client.local_addr().unwrap();
+
+        let (mut app, core_side) = duplex(4096);
+        let session = Session::new(Network::Tcp, InboundKind::Tun, mine, Target::domain("other.test", 80));
+        let d2 = d.clone();
+        let task = tokio::spawn(async move { d2.handle_tcp(Box::new(core_side), session).await });
+        let mut out = Vec::new();
+        let _ = app.read_to_end(&mut out).await;
+        task.await.unwrap();
+        assert!(out.is_empty(), "nothing is relayed");
+        tokio::time::timeout(Duration::from_secs(1), d.self_capture.notified())
+            .await
+            .expect("the loop is reported");
+
+        // The same socket seen on the mixed port is an ordinary client: tests
+        // and tools on this machine do connect to the proxy from this process.
+        let got = exchange(&d, mine, Target::domain("other.test", 80), b"hi").await;
+        assert_eq!(got, b"DIRECT|other.test:80|hi");
     }
 }

@@ -5,12 +5,13 @@ import { clock, formatBytes, h, icon } from '../util.js';
 
 const MAX_ROWS = 300;
 const COLUMNS = [
-  ['host', '主机'], ['network', '网络'], ['rule', '规则'], ['chain', '链路'],
+  ['process', '进程'], ['host', '远端'], ['network', '网络'], ['rule', '规则'], ['chain', '链路'],
   ['upload', '上传'], ['download', '下载'], ['start', '时长'],
 ];
-const SORTABLE = new Set(['host', 'upload', 'download', 'start']);
+const SORTABLE = new Set(['process', 'host', 'upload', 'download', 'start']);
 
 const hostOf = (c) => `${c.metadata.host || c.metadata.destinationIP || '?'}:${c.metadata.destinationPort}`;
+const processOf = (c) => c.metadata.process || '';
 const chainOf = (c) => [...(c.chains || [])].reverse().join(' → ');
 const ruleOf = (c) => (c.rulePayload ? `${c.rule} · ${c.rulePayload}` : c.rule || '');
 
@@ -41,7 +42,7 @@ export default {
         class: `cell c-${key} sort`, type: 'button', text: label,
         dataset: { key },
         onClick: () => {
-          sort = sort.key === key ? { key, dir: -sort.dir } : { key, dir: key === 'host' ? 1 : -1 };
+          sort = sort.key === key ? { key, dir: -sort.dir } : { key, dir: key === 'host' || key === 'process' ? 1 : -1 };
           render();
         },
       });
@@ -55,7 +56,10 @@ export default {
     ));
 
     function createRow(c) {
+      const port = h('span', { class: 'muted num' });
+      const who = h('span');
       const cells = {
+        process: h('div', { class: 'cell c-process' }, who, port),
         host: h('div', { class: 'cell c-host' }),
         network: h('div', { class: 'cell c-network muted' }),
         rule: h('div', { class: 'cell c-rule muted' }),
@@ -69,7 +73,7 @@ export default {
         onClick: () => attempt(() => api('DELETE', `/connections/${encodeURIComponent(c.id)}`)),
       }, icon('close', 12));
       const el = h('div', { class: 'row' }, Object.values(cells), h('div', { class: 'cell c-x' }, close));
-      return { el, cells, last: {} };
+      return { el, cells, who, port, last: {} };
     }
 
     function setText(row, key, text, title) {
@@ -83,9 +87,9 @@ export default {
       const all = state.conns.connections;
       let list = all;
       if (filter) {
-        list = all.filter((c) => `${hostOf(c)} ${c.metadata.destinationIP} ${ruleOf(c)} ${chainOf(c)} ${c.metadata.process} ${c.metadata.network}`.toLowerCase().includes(filter));
+        list = all.filter((c) => `${hostOf(c)} ${c.metadata.destinationIP} ${ruleOf(c)} ${chainOf(c)} ${c.metadata.process} ${c.metadata.processOrigin || ''} ${c.metadata.sourcePort} ${c.metadata.network}`.toLowerCase().includes(filter));
       }
-      const value = (c) => (sort.key === 'host' ? hostOf(c) : sort.key === 'start' ? -Date.parse(c.start) : c[sort.key]);
+      const value = (c) => (sort.key === 'host' ? hostOf(c) : sort.key === 'process' ? processOf(c).toLowerCase() : sort.key === 'start' ? -Date.parse(c.start) : c[sort.key]);
       list = [...list].sort((a, b) => {
         const va = value(a), vb = value(b);
         return (va < vb ? -1 : va > vb ? 1 : 0) * sort.dir;
@@ -107,8 +111,22 @@ export default {
           rows.set(c.id, row);
         }
         const host = hostOf(c);
-        setText(row, 'host', host, c.metadata.process ? `${host}\n进程：${c.metadata.process}` : host);
-        setText(row, 'network', `${(c.metadata.network || '').toUpperCase()}`, `入站：${c.metadata.type}\n来源：${c.metadata.sourceIP}:${c.metadata.sourcePort}`);
+        const m = c.metadata;
+        const whoText = m.processOrigin ? `${processOf(c)}（${m.processOrigin}）` : processOf(c) || '—';
+        if (row.last.process !== whoText) {
+          row.last.process = whoText;
+          row.who.textContent = whoText;
+          row.port.textContent = ` :${m.sourcePort}`;
+          row.cells.process.title = [
+            processOf(c) ? `程序：${processOf(c)}` : '没有查到是哪个程序',
+            m.processPath ? `路径：${m.processPath}` : '',
+            m.processOrigin ? `创建者或委托方：${m.processOrigin}` : '',
+            `本机地址：${m.sourceIP}:${m.sourcePort}`,
+          ].filter(Boolean).join('\n');
+        }
+        const hostTitle = [host, m.host && m.destinationIP ? `地址：${m.destinationIP}` : '', m.sniffHost ? '域名是从连接的开头读出来的' : ''].filter(Boolean).join('\n');
+        setText(row, 'host', host, hostTitle);
+        setText(row, 'network', `${(m.network || '').toUpperCase()}`, `入站：${m.type}\n来源：${m.sourceIP}:${m.sourcePort}`);
         setText(row, 'rule', ruleOf(c), ruleOf(c));
         setText(row, 'chain', chainOf(c), chainOf(c));
         setText(row, 'upload', formatBytes(c.upload));

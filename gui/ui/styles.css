@@ -306,13 +306,21 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 .table-empty { position: absolute; inset: 30px 0 0; display: grid; place-items: center; color: var(--text-3); pointer-events: none; }
 .table-note { flex: none; padding: 6px 12px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--text-3); }
 
-.conn-table .row { grid-template-columns: minmax(0, 1.25fr) 36px minmax(0, 1.35fr) minmax(0, 1.15fr) 66px 66px 46px 22px; column-gap: 10px; }
+.conn-table .row { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr) 36px minmax(0, 1.2fr) minmax(0, 1.05fr) 66px 66px 46px 22px; column-gap: 10px; }
+.conn-table .tbody .c-process .muted { font-size: 12px; }
 .conn-table .cell:is(.c-upload, .c-download, .c-start) { text-align: right; }
 .conn-table .tbody .cell:is(.c-network, .c-rule, .c-chain) { font-size: 12px; }
 .conn-table .c-x { overflow: visible; }
 
 .rule-table .row { grid-template-columns: 52px 150px minmax(0, 1fr) minmax(0, 190px); }
 .rule-table .tbody .c-type { font-size: 12px; color: var(--text-2); }
+.rule-table .tbody .c-type .badge { margin-left: 6px; }
+.custom-rules { flex: none; display: grid; gap: 8px; margin-bottom: 10px; padding: 12px; }
+.custom-rules textarea { width: 100%; min-height: 108px; padding: 8px 10px; resize: vertical; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--text); font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+.custom-rules textarea:focus-visible { outline: 2px solid var(--accent-weak); border-color: var(--accent); }
+.custom-rules .foot { display: flex; align-items: flex-start; gap: 8px; }
+.custom-rules .note { flex: 1; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; }
+.custom-rules .note.bad { color: var(--bad); }
 .rule-table .tbody .c-payload { font-family: var(--mono); font-size: 12px; -webkit-user-select: text; user-select: text; }
 .vspacer { position: relative; }
 .vwindow { position: absolute; top: 0; right: 0; left: 0; }

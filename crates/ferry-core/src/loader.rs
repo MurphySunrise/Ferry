@@ -28,6 +28,10 @@ pub struct LoadContext<'a> {
     pub geoip: Option<Arc<GeoIp>>,
     /// Saved choices for selector groups: group name -> member name.
     pub selected: &'a HashMap<String, String>,
+    /// The user's own rules. They are placed before the profile's, so they
+    /// win, and they are kept apart from it, so a subscription update does
+    /// not lose them.
+    pub extra_rules: &'a [String],
 }
 
 /// A remote rule set that still has to be downloaded or refreshed.
@@ -44,6 +48,8 @@ pub struct Loaded {
     /// The rules use GEOIP but no database is loaded.
     pub wants_geoip: bool,
     pub warnings: Vec<String>,
+    /// The user's own rules that did not take effect, each with the reason.
+    pub custom_skipped: Vec<String>,
 }
 
 #[cfg(feature = "full")]
@@ -220,7 +226,19 @@ pub fn load(profile: &Profile, ctx: &LoadContext<'_>) -> Loaded {
     }
 
     // ---- rules
-    let (rules, skipped) = RuleEngine::build(&profile.rules, &sets, ctx.geoip.as_ref(), |t| registry.contains(t));
+    let lines = ctx.extra_rules.iter().chain(profile.rules.iter());
+    let (rules, mut skipped) = RuleEngine::build(lines, &sets, ctx.geoip.as_ref(), |t| registry.contains(t));
+    // Skipped rules are reported in order, the user's own first. Counting
+    // them needs a second pass over just those few lines.
+    let custom_skipped: Vec<String> = {
+        let (_, own) = RuleEngine::build(ctx.extra_rules, &sets, ctx.geoip.as_ref(), |t| registry.contains(t));
+        skipped.drain(..own.len().min(skipped.len())).collect()
+    };
+    let custom_rules = ctx.extra_rules.len() - custom_skipped.len();
+    if !custom_skipped.is_empty() {
+        warnings.push(format!("自定义规则里有 {} 条没有生效：", custom_skipped.len()));
+        warnings.extend(summarize(custom_skipped.clone(), 8));
+    }
     if !skipped.is_empty() {
         let total = skipped.len();
         warnings.push(format!("有 {total} 条规则没有生效："));
@@ -229,10 +247,11 @@ pub fn load(profile: &Profile, ctx: &LoadContext<'_>) -> Loaded {
     let uses_geoip = rules.rules().iter().any(|r| &*r.kind == "GEOIP" && !r.payload.eq_ignore_ascii_case("LAN"));
 
     Loaded {
-        runtime: Runtime { registry, rules },
+        runtime: Runtime { registry, rules, custom_rules },
         pending_sets,
         wants_geoip: uses_geoip && ctx.geoip.is_none(),
         warnings,
+        custom_skipped,
     }
 }
 
@@ -351,7 +370,7 @@ mod tests {
     use super::*;
 
     fn ctx<'a>(dir: &'a Path, selected: &'a HashMap<String, String>) -> LoadContext<'a> {
-        LoadContext { dir, dialer: Dialer::system(), geoip: None, selected }
+        LoadContext { dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[] }
     }
 
     #[test]
@@ -479,6 +498,55 @@ rules:
         // Unpinned, the first connection races both addresses and keeps the winner.
         assert!(node.connect_tcp(&target).await.is_ok());
         assert_eq!(dialer.preference("multi.test").unwrap()[0], ip4);
+    }
+
+    #[test]
+    fn the_users_own_rules_come_first_and_report_what_did_not_fit() {
+        let profile = Profile::parse(
+            r#"
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [DIRECT]}
+rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - DOMAIN,gone.test,NOWHERE
+  - MATCH,PROXY
+"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir();
+        let selected = HashMap::new();
+        let extra: Vec<String> = [
+            "PROCESS-NAME,Skydive,PROXY",
+            "PROCESS-NAME,Other,NOT-A-GROUP",
+            "DOMAIN-SUFFIX,example.com,REJECT",
+            "MADE-UP,x,PROXY",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let loaded = load(
+            &profile,
+            &LoadContext { dir: &dir, dialer: Dialer::system(), geoip: None, selected: &selected, extra_rules: &extra },
+        );
+        let rules: Vec<String> =
+            loaded.runtime.rules.rules().iter().map(|r| format!("{},{},{}", r.kind, r.payload, r.target)).collect();
+        assert_eq!(
+            rules,
+            [
+                "PROCESS-NAME,Skydive,PROXY",
+                "DOMAIN-SUFFIX,example.com,REJECT",
+                "DOMAIN-SUFFIX,example.com,DIRECT",
+                "MATCH,,PROXY",
+            ]
+        );
+        assert_eq!(loaded.runtime.custom_rules, 2);
+        assert!(loaded.runtime.rules.uses_process());
+        assert_eq!(loaded.custom_skipped.len(), 2, "{:?}", loaded.custom_skipped);
+        assert!(loaded.custom_skipped[0].starts_with("PROCESS-NAME,Other,NOT-A-GROUP"));
+        assert!(loaded.custom_skipped[1].starts_with("MADE-UP,x,PROXY"));
+        // The subscription's own bad rule is reported separately.
+        assert!(loaded.warnings.iter().any(|w| w.contains("gone.test")));
+        assert!(!loaded.custom_skipped.iter().any(|w| w.contains("gone.test")));
     }
 
     #[test]

@@ -299,11 +299,29 @@ enum Matcher {
     DstPort(PortSet),
     SrcPort(PortSet),
     Network(Network),
+    /// Executable file name, compared without regard to case.
+    ProcessName(String),
+    ProcessPath(String),
+    ProcessNameRegex(Regex),
+    ProcessPathRegex(Regex),
     RuleSet(Arc<RuleSet>),
     Match,
 }
 
 impl Matcher {
+    /// Whether the rule looks at the program that opened the connection.
+    fn needs_process(&self) -> bool {
+        match self {
+            Matcher::ProcessName(_)
+            | Matcher::ProcessPath(_)
+            | Matcher::ProcessNameRegex(_)
+            | Matcher::ProcessPathRegex(_) => true,
+            // A classical rule set may gain process rules on any refresh.
+            Matcher::RuleSet(set) => set.behavior != "domain" && set.behavior != "ipcidr",
+            _ => false,
+        }
+    }
+
     /// Whether the rule looks at the destination IP.
     fn needs_ip(&self) -> bool {
         match self {
@@ -327,6 +345,10 @@ impl Matcher {
             Matcher::DstPort(ports) => ports.contains(input.dst_port),
             Matcher::SrcPort(ports) => ports.contains(input.src.port()),
             Matcher::Network(n) => *n == input.network,
+            Matcher::ProcessName(name) => input.programs().any(|(n, _)| n.eq_ignore_ascii_case(name)),
+            Matcher::ProcessPath(path) => input.programs().any(|(_, p)| p == path),
+            Matcher::ProcessNameRegex(r) => input.programs().any(|(n, _)| r.is_match(n)),
+            Matcher::ProcessPathRegex(r) => input.programs().any(|(_, p)| !p.is_empty() && r.is_match(p)),
             Matcher::RuleSet(set) => set.matches(input),
             Matcher::Match => true,
         }
@@ -357,6 +379,14 @@ fn parse_matcher(
             "udp" => Network::Udp,
             _ => return Err("NETWORK 只能是 tcp 或 udp".into()),
         }),
+        "PROCESS-NAME" if !payload.is_empty() => Matcher::ProcessName(payload.to_string()),
+        "PROCESS-PATH" if !payload.is_empty() => Matcher::ProcessPath(payload.to_string()),
+        "PROCESS-NAME-REGEX" => {
+            Matcher::ProcessNameRegex(Regex::new(payload).map_err(|e| format!("正则无效：{e}"))?)
+        }
+        "PROCESS-PATH-REGEX" => {
+            Matcher::ProcessPathRegex(Regex::new(payload).map_err(|e| format!("正则无效：{e}"))?)
+        }
         "RULE-SET" => Matcher::RuleSet(sets.get(payload).cloned().ok_or("引用了不存在的规则集")?),
         "MATCH" | "FINAL" => Matcher::Match,
         _ => return Err("当前版本不支持这种规则类型".into()),
@@ -386,6 +416,18 @@ pub struct MatchInput<'a> {
     pub src: SocketAddr,
     pub dst_port: u16,
     pub network: Network,
+    /// File name and full path of the program that opened the connection.
+    pub process: Option<&'a str>,
+    pub process_path: Option<&'a str>,
+    /// Name and path of the program it was opened by or for, when different.
+    pub process_origin: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> MatchInput<'a> {
+    /// (name, path) of every program with a claim on the connection.
+    fn programs(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.process.map(|name| (name, self.process_path.unwrap_or(""))).into_iter().chain(self.process_origin)
+    }
 }
 
 #[derive(Default)]
@@ -404,14 +446,16 @@ pub struct RuleEngine {
     /// Number of the first rule that needs the destination IP and does not say
     /// `no-resolve`; `NONE` when there is none.
     first_resolve: u32,
+    /// Whether any rule asks which program opened the connection.
+    uses_process: bool,
 }
 
 impl RuleEngine {
     /// Builds the engine from profile rule lines. `known_target` tells whether a
     /// policy name exists; rules pointing nowhere are dropped. Returns the
     /// engine and a description of every rule that was skipped.
-    pub fn build(
-        lines: &[String],
+    pub fn build<'a>(
+        lines: impl IntoIterator<Item = &'a String>,
         sets: &HashMap<String, Arc<RuleSet>>,
         geoip: Option<&Arc<GeoIp>>,
         known_target: impl Fn(&str) -> bool,
@@ -464,6 +508,7 @@ impl RuleEngine {
             let idx = engine.rules.len() as u32;
 
             let mut needs_ip = matcher.needs_ip();
+            engine.uses_process |= matcher.needs_process();
             match kind.as_str() {
                 "DOMAIN" => {
                     engine.domain_exact.entry(payload.to_ascii_lowercase()).or_insert(idx);
@@ -528,6 +573,14 @@ impl RuleEngine {
 
     pub fn rule(&self, index: usize) -> &Rule {
         &self.rules[index]
+    }
+
+    /// True when some rule looks at the program behind a connection, so the
+    /// caller should find it out before calling [`find`].
+    ///
+    /// [`find`]: RuleEngine::find
+    pub fn uses_process(&self) -> bool {
+        self.uses_process
     }
 
     /// True when a rule before `best` needs the destination IP, so the caller
@@ -609,7 +662,60 @@ mod tests {
             src: "127.0.0.1:50000".parse().unwrap(),
             dst_port: port,
             network: Network::Tcp,
+            process: None,
+            process_path: None,
+            process_origin: None,
         }
+    }
+
+    #[test]
+    fn routes_by_program() {
+        let e = engine(&[
+            "PROCESS-PATH,/Applications/Exact.app/Contents/MacOS/Exact,PATH",
+            "PROCESS-NAME,Skydive,NAME",
+            "PROCESS-NAME-REGEX,(?i)^codex,NAME-RE",
+            "PROCESS-PATH-REGEX,^/opt/tools/,PATH-RE",
+            "DOMAIN-SUFFIX,example.com,DOMAIN",
+            "MATCH,FINAL",
+        ]);
+        assert!(e.uses_process());
+        let by = |name: Option<&str>, path: Option<&str>, domain: Option<&str>| {
+            let mut i = input(domain, Some("203.0.113.9"), 443);
+            i.process = name;
+            i.process_path = path;
+            e.rule(e.find(&i).unwrap()).target.to_string()
+        };
+        assert_eq!(by(Some("Skydive"), Some("/Users/a/.codex/skydive/Skydive.app/Contents/MacOS/Skydive"), None), "NAME");
+        assert_eq!(by(Some("skydive"), None, None), "NAME", "case does not matter for names");
+        assert_eq!(by(Some("Skydive Helper"), None, None), "FINAL", "the whole name must match");
+        assert_eq!(by(Some("Exact"), Some("/Applications/Exact.app/Contents/MacOS/Exact"), None), "PATH");
+        assert_eq!(by(Some("Exact"), Some("/tmp/Exact"), None), "FINAL");
+        assert_eq!(by(Some("Codex (Aperitif)"), None, None), "NAME-RE");
+        assert_eq!(by(Some("x"), Some("/opt/tools/bin/x"), None), "PATH-RE");
+        // A program rule placed first wins over a later domain rule, and an
+        // unknown program falls through to the rules after it.
+        assert_eq!(by(Some("Skydive"), None, Some("www.example.com")), "NAME");
+        assert_eq!(by(None, None, Some("www.example.com")), "DOMAIN");
+        assert_eq!(by(None, None, None), "FINAL");
+
+        // A system helper working for an app is matched as the app too.
+        let mut i = input(None, Some("203.0.113.9"), 443);
+        i.process = Some("com.apple.WebKit.Networking");
+        i.process_origin = Some(("Skydive", "/Users/a/.codex/skydive/Skydive.app/Contents/MacOS/Skydive"));
+        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "NAME");
+        i.process_origin = Some(("x", "/opt/tools/bin/x"));
+        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "PATH-RE");
+        i.process_origin = None;
+        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "FINAL");
+
+        assert!(!engine(&["DOMAIN,a.test,X", "MATCH,Y"]).uses_process());
+        let (_, skipped) = RuleEngine::build(
+            &["PROCESS-NAME,,X".to_string(), "PROCESS-NAME-REGEX,(,X".to_string()],
+            &HashMap::new(),
+            None,
+            |_| true,
+        );
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
     }
 
     /// Reference implementation: plain first-match scan.

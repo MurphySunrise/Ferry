@@ -139,9 +139,9 @@ export default {
 
       const t = status.tun || {};
       if (t.enabled && t.running) {
-        tun.set(true, 'on', '已开启', `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管`);
+        tun.set(true, 'on', '已开启', `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管${t.rulesLoaded ? '，严格模式生效中' : ''}`);
       } else if (t.enabled) {
-        tun.set(true, 'bad', '未能启动', t.error || '虚拟网卡没有运行');
+        tun.set(true, 'bad', '未能启动', `${t.error || '虚拟网卡没有运行'}${t.rulesLoaded ? '。严格模式的防火墙规则还在，部分程序可能连不上网，关闭 TUN 可以移除' : ''}`);
       } else if (!status.privileged) {
         tun.set(false, 'off', '已关闭', ['需要管理员权限，', h('button', { class: 'link', type: 'button', text: '先在设置里安装服务', onClick: () => go('settings') })]);
       } else {

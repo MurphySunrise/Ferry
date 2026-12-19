@@ -70,6 +70,7 @@ pub fn router(core: App) -> Router {
         .route("/ferry/sysproxy", put(set_sysproxy))
         .route("/ferry/tun", put(set_tun))
         .route("/ferry/autoupdate", put(set_auto_update))
+        .route("/ferry/rules", get(get_custom_rules).put(set_custom_rules))
         .route("/ferry/profiles", get(list_profiles).post(import_profile))
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
@@ -321,9 +322,31 @@ async fn get_rules(State(core): State<App>) -> Json<Value> {
         .rules
         .rules()
         .iter()
-        .map(|r| json!({ "type": &*r.kind, "payload": r.payload, "proxy": &*r.target }))
+        .enumerate()
+        .map(|(i, r)| {
+            let mut rule = json!({ "type": &*r.kind, "payload": r.payload, "proxy": &*r.target });
+            if i < rt.custom_rules {
+                rule["custom"] = json!(true);
+            }
+            rule
+        })
         .collect();
     Json(json!({ "rules": rules }))
+}
+
+async fn get_custom_rules(State(core): State<App>) -> Json<Value> {
+    let (rules, skipped) = core.custom_rules();
+    Json(json!({ "rules": rules, "skipped": skipped }))
+}
+
+#[derive(Deserialize)]
+struct CustomRules {
+    rules: Vec<String>,
+}
+
+async fn set_custom_rules(State(core): State<App>, Json(body): Json<CustomRules>) -> ApiResult<Json<Value>> {
+    let skipped = core.set_custom_rules(body.rules).await?;
+    Ok(Json(json!({ "skipped": skipped })))
 }
 
 // ---------------------------------------------------------------- connections
@@ -354,6 +377,9 @@ fn connections_json(core: &Core) -> Value {
                     "destinationPort": c.session.target.port.to_string(),
                     "host": c.host,
                     "process": c.session.process.clone().unwrap_or_default(),
+                    "processPath": c.session.process_path.clone().unwrap_or_default(),
+                    "processOrigin": c.session.process_origin.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
+                    "sniffHost": c.session.sniffed_host.clone().unwrap_or_default(),
                 },
                 "upload": c.upload.load(std::sync::atomic::Ordering::Relaxed),
                 "download": c.download.load(std::sync::atomic::Ordering::Relaxed),
@@ -526,8 +552,20 @@ async fn set_auto_update(State(core): State<App>, Json(body): Json<Toggle>) -> S
     StatusCode::NO_CONTENT
 }
 
-async fn set_tun(State(core): State<App>, Json(body): Json<Toggle>) -> ApiResult<StatusCode> {
-    core.set_tun(body.enable).await?;
+#[derive(Deserialize)]
+struct TunBody {
+    enable: Option<bool>,
+    strict: Option<bool>,
+}
+
+async fn set_tun(State(core): State<App>, Json(body): Json<TunBody>) -> ApiResult<StatusCode> {
+    // Strict first, so that turning both on starts the tunnel only once.
+    if let Some(strict) = body.strict {
+        core.set_tun_strict(strict).await?;
+    }
+    if let Some(enable) = body.enable {
+        core.set_tun(enable).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

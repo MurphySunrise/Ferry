@@ -47,12 +47,22 @@ pub struct Session {
     pub target: Target,
     /// Destination IP once known (after fake-IP reversal or rule-time DNS).
     pub resolved_ip: Option<IpAddr>,
-    /// Name of the local process that opened the connection, when known.
+    /// File name of the local program that opened the connection, when known.
     pub process: Option<String>,
+    /// Full path of that program.
+    pub process_path: Option<String>,
+    /// Name and path of a second program with a claim on the connection: the
+    /// one that created the socket, or the application a system helper opened
+    /// it for. Program rules match either.
+    pub process_origin: Option<(String, String)>,
+    /// Host name read from the connection's first bytes (TLS server name or
+    /// HTTP Host) when the destination arrived as a bare IP. Used for rule
+    /// matching and display only; the connection still goes to `target`.
+    pub sniffed_host: Option<String>,
 }
 
 impl Session {
     pub fn new(network: Network, inbound: InboundKind, source: SocketAddr, target: Target) -> Self {
-        Self { network, inbound, source, target, resolved_ip: None, process: None }
+        Self { network, inbound, source, target, resolved_ip: None, process: None, process_path: None, process_origin: None, sniffed_host: None }
     }
 }

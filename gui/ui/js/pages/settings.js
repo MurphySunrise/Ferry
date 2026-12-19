@@ -94,6 +94,15 @@ export default {
       if (ok) loadCore();
     });
 
+    const strict = toggle({
+      label: '严格模式',
+      onChange: async (value) => {
+        await attempt(() => api('PUT', '/ferry/tun', { strict: value }));
+        refreshStatus();
+      },
+    });
+    const strictState = h('div', { class: 'service-state' });
+
     // ---- about
     const facts = { version: fact('内核版本'), runner: fact('运行方式'), uptime: fact('运行时间'), api: fact('控制接口'), dir: fact('数据目录') };
     facts.dir.value.classList.add('selectable');
@@ -114,6 +123,7 @@ export default {
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
         row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
+        row('严格模式', ['有些程序把端口绑在物理网卡的地址上（实时音视频常这样做），发出的数据会绕过虚拟网卡直接出去。开启后，TUN 运行时用系统防火墙把这类流量也导入虚拟网卡，再按规则分流。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些防火墙规则。', strictState], strict),
       ),
       group('关于', Object.values(facts).map((f) => f.el)),
     );
@@ -136,6 +146,15 @@ export default {
         serviceButton.disabled = !tauri;
         serviceButton.title = tauri ? '' : DESKTOP_ONLY;
       }
+      const t = status?.tun || {};
+      strict.set(!!t.strict);
+      strict.lock(!installed, installed ? '' : '需要先安装服务');
+      strictState.textContent = t.strictError
+        ? t.strictError
+        : t.rulesLoaded
+          ? (t.running ? '正在生效' : '防火墙规则还在，但虚拟网卡没有运行，这类流量可能发不出去；关闭 TUN 可以移除规则')
+          : t.strict ? '下次开启 TUN 时生效' : '';
+      strictState.style.color = t.strictError ? 'var(--bad)' : '';
       facts.version.value.textContent = status?.version || '—';
       facts.uptime.value.textContent = status ? spanText(status.uptime) : '—';
       facts.api.value.textContent = apiBase() || '—';

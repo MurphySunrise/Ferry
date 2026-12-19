@@ -330,9 +330,9 @@ fn parse_request(head: &[u8]) -> io::Result<Request> {
 }
 
 /// A stream that first yields bytes that were already read from it.
-struct Prefixed<S> {
-    prefix: Bytes,
-    inner: S,
+pub(crate) struct Prefixed<S> {
+    pub(crate) prefix: Bytes,
+    pub(crate) inner: S,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {

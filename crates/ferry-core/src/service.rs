@@ -127,6 +127,11 @@ pub fn uninstall() -> Result<()> {
     if let Err(e) = ferry_tun::recover(Path::new(DATA_DIR)) {
         eprintln!("没能恢复 TUN 改过的系统 DNS 设置：{e}");
     }
+    // Strict mode's firewall rules, which outlive the service on purpose.
+    #[cfg(feature = "full")]
+    if let Err(e) = ferry_tun::strict_clear(Path::new(DATA_DIR)) {
+        eprintln!("没能移除严格模式的防火墙规则（重启电脑可以清除）：{e}");
+    }
     // The service's copies of the subscriptions (their URLs carry tokens).
     match std::fs::remove_dir_all(DATA_DIR) {
         Ok(()) => {}
