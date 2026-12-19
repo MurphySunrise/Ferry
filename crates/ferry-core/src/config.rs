@@ -16,6 +16,10 @@ use serde_json::Value;
 pub struct Profile {
     pub general: General,
     pub dns: DnsSection,
+    /// The `dns:` mapping as written, for the DNS layer's own reader
+    /// (`ferry_dns::RawDnsConfig`), which knows every key. `None` when the
+    /// profile has no such mapping.
+    pub dns_raw: Option<Value>,
     pub tun: TunSection,
     pub proxies: Vec<ProxyConfig>,
     /// How many entries `proxies:` has in the file, including the ones that
@@ -244,6 +248,7 @@ impl Profile {
         let mut profile = Profile {
             general,
             dns: section(&map, "dns", &mut warnings),
+            dns_raw: map.get("dns").filter(|v| v.is_object()).cloned(),
             tun: section(&map, "tun", &mut warnings),
             geox_url: section(&map, "geox-url", &mut warnings),
             ..Default::default()

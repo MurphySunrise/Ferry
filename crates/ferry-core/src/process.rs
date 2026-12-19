@@ -595,6 +595,32 @@ pub(crate) mod tests {
         assert_is_me(lookup(Network::Tcp, client.local_addr().unwrap()), "tcp v6");
     }
 
+    /// What TUN hands the core for an IPv6 connection: the application's
+    /// IPv6 socket, its source and the address it connected to.
+    #[test]
+    fn identifies_ipv6_sockets_with_their_remote_end() {
+        let is_me = |found: Identity, what: &str| match found {
+            Identity::Found(info) => assert_is_me(Some(info), what),
+            other => panic!("{what}: {other:?}"),
+        };
+        let listener = TcpListener::bind("[::1]:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let local = client.local_addr().unwrap();
+        assert!(local.is_ipv6());
+        is_me(identify(&query(Network::Tcp, local, Some(listener.local_addr().unwrap()))), "tcp v6 with remote");
+        // The wrong remote end is not this socket.
+        let elsewhere: SocketAddr = "[::1]:9".parse().unwrap();
+        assert!(!matches!(identify(&query(Network::Tcp, local, Some(elsewhere))), Identity::Found(_)), "remote checked");
+
+        let udp = UdpSocket::bind("[::1]:0").unwrap();
+        is_me(identify(&query(Network::Udp, udp.local_addr().unwrap(), None)), "udp v6 bound to ::1");
+        // A wildcard IPv6 socket sending from a v6 address.
+        let any6 = UdpSocket::bind("[::]:0").unwrap();
+        let seen = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), any6.local_addr().unwrap().port());
+        is_me(identify(&query(Network::Udp, seen, None)), "udp v6 wildcard");
+    }
+
     #[test]
     fn finds_the_owner_of_a_udp_socket() {
         let bound = UdpSocket::bind("127.0.0.1:0").unwrap();

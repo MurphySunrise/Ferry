@@ -7,6 +7,8 @@ mod builtin;
 pub mod config;
 pub mod core;
 pub mod dispatcher;
+#[cfg(feature = "full")]
+pub mod dns;
 pub mod fsutil;
 pub mod geoip;
 pub mod geosite;

@@ -26,7 +26,15 @@ use crate::rules::{Inputs, PortSet, RuleEngine, RuleSet, HOLD_TARGET};
 pub struct LoadContext<'a> {
     /// The data directory; rule-set caches and relative paths live under it.
     pub dir: &'a Path,
+    /// The dialer proxy nodes reach their servers with. Its resolver is the
+    /// one for proxy servers' own names (`proxy-server-nameserver`).
     pub dialer: Dialer,
+    /// The dialer DIRECT (and `type: direct` entries) connect with, which
+    /// resolves destinations with the ordinary resolver. `None`: `dialer`.
+    pub direct_dialer: Option<Dialer>,
+    /// GEOSITE categories the DNS section names (`geosite:x` keys,
+    /// `fallback-filter.geosite`), decoded together with the rules' own.
+    pub dns_geosite: &'a [String],
     pub geoip: Option<Arc<GeoIp>>,
     /// Saved choices for selector groups: group name -> member name.
     pub selected: &'a HashMap<String, String>,
@@ -73,6 +81,14 @@ pub struct Loaded {
     pub cache_writes: Vec<(PathBuf, Vec<u8>)>,
     /// Background work for the providers and GEOSITE (`providers::spawn`).
     pub plan: Plan,
+    /// The rule providers by name, for the DNS layer's `rule-set:` keys.
+    pub rule_sets: HashMap<String, Arc<RuleSet>>,
+    /// The GEOSITE categories decoded for this load (the rules' and the DNS
+    /// section's), by request as written in lower case. Empty while the data
+    /// file is missing.
+    pub geosite: HashMap<String, Arc<crate::geosite::GeoSiteSet>>,
+    /// Whether the GEOSITE data file is missing (or unusable).
+    pub geosite_missing: bool,
 }
 
 #[cfg(feature = "full")]
@@ -291,9 +307,9 @@ fn load_provider(
         };
         for mut node in configs {
             node.name = take(&node.name, registry);
-            match build_node(&node, &ctx.dialer) {
+            match build_node(&node, dialer_for(&node, ctx)) {
                 Ok(outbound) => {
-                    registry.add_proxy_node(outbound, &node.server, &ctx.dialer);
+                    registry.add_proxy_node(outbound, &node.server, dialer_for(&node, ctx));
                 }
                 Err(e) => {
                     let reason = unusable_reason(&node, &e);
@@ -363,13 +379,23 @@ fn geosite_requests<'a>(lines: impl Iterator<Item = &'a String>) -> Vec<String> 
     out
 }
 
+/// The dialer a node configuration is built with: a `type: direct` entry
+/// connects to destinations, not to a proxy server, so it resolves them like
+/// DIRECT does.
+fn dialer_for<'c>(cfg: &ProxyConfig, ctx: &'c LoadContext<'_>) -> &'c Dialer {
+    match &ctx.direct_dialer {
+        Some(direct) if cfg.kind.eq_ignore_ascii_case("direct") => direct,
+        _ => &ctx.dialer,
+    }
+}
+
 fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loaded {
     let mut warnings = profile.warnings.clone();
     let mut registry = Registry::default();
     let mut cache_writes = Vec::new();
 
     // ---- nodes
-    let (direct, reject) = builtins(&ctx.dialer);
+    let (direct, reject) = builtins(ctx.direct_dialer.as_ref().unwrap_or(&ctx.dialer));
     registry.add_node(direct);
     registry.add_node(reject.clone());
     registry.add_node(Arc::new(Renamed { name: "REJECT-DROP", inner: reject }));
@@ -381,9 +407,9 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     let mut first_unusable: Option<String> = None;
     let mut node_types: HashMap<String, String> = HashMap::new();
     for cfg in &profile.proxies {
-        match build_node(cfg, &ctx.dialer) {
+        match build_node(cfg, dialer_for(cfg, ctx)) {
             Ok(node) => {
-                if registry.add_proxy_node(node, &cfg.server, &ctx.dialer) {
+                if registry.add_proxy_node(node, &cfg.server, dialer_for(cfg, ctx)) {
                     profile_nodes.push(cfg.name.clone());
                     node_types.insert(cfg.name.clone(), cfg.kind.clone());
                 } else {
@@ -617,7 +643,10 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
 
     // ---- GEOSITE
     let all_lines = || ctx.extra_rules.iter().chain(profile.rules.iter()).chain(profile.sub_rules.values().flatten());
-    let requests = geosite_requests(all_lines());
+    let mut requests = geosite_requests(all_lines());
+    requests.extend(ctx.dns_geosite.iter().map(|c| c.trim().to_ascii_lowercase()));
+    requests.sort();
+    requests.dedup();
     let geosite = if requests.is_empty() {
         crate::geosite::Data::Missing
     } else {
@@ -681,8 +710,10 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         HOLD_TARGET,
         "前面有规则集或 GEOSITE 数据还没有载入，这个连接本来可能该走代理；按后面的规则它会直连，所以先拒绝，数据载入后自动恢复",
     );
-    let wants_geosite = rules.wants_geosite();
-    if wants_geosite {
+    let geosite_missing = matches!(geosite, crate::geosite::Data::Missing);
+    // The DNS section's categories need the file as much as the rules do.
+    let wants_geosite = rules.wants_geosite() || (geosite_missing && !ctx.dns_geosite.is_empty());
+    if rules.wants_geosite() {
         warnings.push(
             "GEOSITE 数据还没有下载：在它就绪之前，经过 GEOSITE 规则、按后面的规则本该直连的连接会被拒绝".to_string(),
         );
@@ -746,6 +777,12 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             geosite_url: profile.geox_url.geosite.clone().filter(|u| !u.is_empty()),
             retry_sets,
         },
+        rule_sets: sets,
+        geosite: match geosite {
+            crate::geosite::Data::Loaded(map) => map,
+            crate::geosite::Data::Missing => HashMap::new(),
+        },
+        geosite_missing,
     }
 }
 
@@ -957,7 +994,7 @@ mod tests {
     use super::*;
 
     fn ctx<'a>(dir: &'a Path, selected: &'a HashMap<String, String>) -> LoadContext<'a> {
-        LoadContext { dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure: selected, fetched: None, previous: None }
+        LoadContext { dir, dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[], geoip: None, selected, extra_rules: &[], on_failure: selected, fetched: None, previous: None }
     }
 
     #[test]
@@ -1011,7 +1048,7 @@ rules:
             &profile,
             &LoadContext {
                 dir: &dir,
-                dialer: Dialer::system(),
+                dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[],
                 geoip: None,
                 selected: &selected,
                 extra_rules: &[],
@@ -1142,7 +1179,7 @@ rules:
             &profile,
             &LoadContext {
                 dir: &dir,
-                dialer: Dialer::system(),
+                dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[],
                 geoip: None,
                 selected: &selected,
                 extra_rules: &extra,
@@ -1197,7 +1234,7 @@ rules:
         let dir = std::env::temp_dir();
         load(
             &profile,
-            &LoadContext { dir: &dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure, fetched: None, previous: None },
+            &LoadContext { dir: &dir, dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[], geoip: None, selected, extra_rules: &[], on_failure, fetched: None, previous: None },
         )
     }
 

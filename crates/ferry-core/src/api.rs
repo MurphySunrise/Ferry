@@ -68,6 +68,8 @@ pub fn router(core: App) -> Router {
         .route("/memory", get(memory))
         .route("/logs", get(logs))
         .route("/ferry/status", get(status))
+        .route("/ferry/dns", get(get_dns))
+        .route("/ferry/dns/flush", axum::routing::post(flush_dns))
         .route("/ferry/sysproxy", get(get_sysproxy).put(set_sysproxy))
         .route("/ferry/tun", put(set_tun))
         .route("/ferry/tun/strict-scope", get(get_strict_scope).put(set_strict_scope))
@@ -417,6 +419,20 @@ async fn set_custom_rules(State(core): State<App>, Json(body): Json<CustomRules>
 
 // ---------------------------------------------------------------- connections
 
+/// The family of the address the application connected to: the
+/// destination's when it is an address, otherwise (a fake address turned
+/// back into its name) the family TUN received the connection in.
+fn ip_version(c: &crate::stats::Conn) -> &'static str {
+    let family = |ip: std::net::IpAddr| if ip.to_canonical().is_ipv4() { "IPv4" } else { "IPv6" };
+    if let Some(addr) = c.session.target.socket_addr() {
+        return family(addr.ip());
+    }
+    if c.session.inbound == ferry_common::InboundKind::Tun {
+        return family(c.session.source.ip());
+    }
+    c.session.resolved_ip.map(family).unwrap_or("")
+}
+
 fn connections_json(core: &Core) -> Value {
     let (up, down) = core.stats.totals();
     let connections: Vec<Value> = core
@@ -437,6 +453,10 @@ fn connections_json(core: &Core) -> Value {
                 "metadata": {
                     "network": c.session.network.as_str(),
                     "type": c.session.inbound.as_str(),
+                    // Ferry extension: the address family the application
+                    // used, `IPv4` or `IPv6` (empty when not known: a name
+                    // asked for through the mixed port).
+                    "ipVersion": ip_version(c),
                     "sourceIP": c.session.source.ip().to_string(),
                     "sourcePort": c.session.source.port().to_string(),
                     "destinationIP": destination_ip,
@@ -620,6 +640,9 @@ async fn status(State(core): State<App>) -> Json<Value> {
         "error": core.load_error(),
         "held": { "sysProxy": held_sysproxy, "tun": held_tun },
         "refused": core.dispatcher.refused(),
+        // What in the running configuration does not take effect as
+        // written (the DNS section, for now), for the user.
+        "warnings": core.dns_warnings(),
     });
     Json(json!({
         "config": config,
@@ -988,4 +1011,119 @@ mod tests {
         assert_eq!(set_listener(State(core.clone()), Path("nope".into()), Json(missing)).await.err().unwrap().0, StatusCode::NOT_FOUND);
         core.shutdown().await;
     }
+}
+
+// ---------------------------------------------------------------- DNS
+
+/// `GET /ferry/dns`: the DNS configuration in force, what in it does not
+/// take effect, and the cache and fake-IP counters.
+async fn get_dns(State(core): State<App>) -> ApiResult<Json<Value>> {
+    #[cfg(feature = "full")]
+    return Ok(Json(core.dns_view()));
+    #[cfg(not(feature = "full"))]
+    {
+        let _ = core;
+        Err(ApiError(StatusCode::NOT_IMPLEMENTED, "这个构建不包含 DNS 模块".into()))
+    }
+}
+
+/// `POST /ferry/dns/flush`: drops every cached answer, as a network change
+/// does (fake-IP mappings stay). Answers with the new state.
+async fn flush_dns(State(core): State<App>) -> ApiResult<Json<Value>> {
+    #[cfg(feature = "full")]
+    {
+        core.network_changed("按用户要求");
+        return Ok(Json(core.dns_view()));
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        let _ = core;
+        Err(ApiError(StatusCode::NOT_IMPLEMENTED, "这个构建不包含 DNS 模块".into()))
+    }
+}
+
+#[cfg(feature = "full")]
+fn cache_json(stats: &ferry_dns::CacheStats) -> Value {
+    json!({
+        "entries": stats.entries,
+        "capacity": stats.capacity,
+        "hits": stats.hits,
+        "staleHits": stats.stale_hits,
+        "misses": stats.misses,
+        "insertions": stats.insertions,
+        "negativeInsertions": stats.negative_insertions,
+        "evictions": stats.evictions,
+        "expired": stats.expired,
+        "coalesced": stats.coalesced,
+        "upstreamQueries": stats.upstream_queries,
+    })
+}
+
+#[cfg(feature = "full")]
+pub(crate) fn dns_json(
+    dns: &ferry_dns::Dns,
+    cfg: Option<&ferry_dns::DnsConfig>,
+    findings: &[ferry_dns::DnsProblem],
+    error: Option<&str>,
+    fake_range: &str,
+) -> Value {
+    let policy = |entries: &[ferry_dns::PolicyEntry]| -> Vec<Value> {
+        entries.iter().map(|e| json!({ "key": e.key, "servers": e.servers })).collect()
+    };
+    let ipv6 = match dns.ipv6_policy() {
+        ferry_dns::Ipv6Policy::Proxy => "proxy",
+        ferry_dns::Ipv6Policy::Direct => "direct",
+        ferry_dns::Ipv6Policy::Disabled => "disabled",
+    };
+    let config = cfg.map(|cfg| {
+        json!({
+            "nameserver": cfg.nameservers,
+            "defaultNameserver": cfg.default_nameservers,
+            "fallback": cfg.fallback,
+            "fallbackFilter": {
+                "geoip": cfg.fallback_filter.geoip,
+                "geoipCode": cfg.fallback_filter.geoip_code,
+                "ipcidr": cfg.fallback_filter.ipcidr,
+                "domain": cfg.fallback_filter.domain,
+                "geosite": cfg.fallback_filter.geosite,
+            },
+            "nameserverPolicy": policy(&cfg.nameserver_policy),
+            "proxyServerNameserver": cfg.proxy_server_nameservers,
+            "proxyServerNameserverPolicy": policy(&cfg.proxy_server_nameserver_policy),
+            "respectRules": cfg.respect_rules,
+            "fakeIpFilterMode": match cfg.fake_ip_filter_mode {
+                ferry_dns::FakeIpFilterMode::Blacklist => "blacklist",
+                ferry_dns::FakeIpFilterMode::Whitelist => "whitelist",
+            },
+            "fakeIpFilter": cfg.fake_ip_filter.len(),
+            "preferIpv6": cfg.prefer_ipv6,
+            "cache": {
+                "size": cfg.cache.size,
+                "minTtl": cfg.cache.min_ttl,
+                "maxTtl": cfg.cache.max_ttl,
+                "negativeTtl": cfg.cache.negative_ttl,
+            },
+        })
+    });
+    let stats = dns.stats();
+    json!({
+        "config": config,
+        // Ranges in use, which may differ from the configuration's until
+        // the next start (see `fake-ip-range-kept`).
+        "fakeIpRange": fake_range,
+        "fakeIpRange6": dns.fake_range6().map(|(net, prefix)| format!("{net}/{prefix}")),
+        "ipv6Policy": ipv6,
+        "findings": findings
+            .iter()
+            .map(|p| json!({ "code": p.code, "message": crate::dns::describe(p), "detail": p.message }))
+            .collect::<Vec<_>>(),
+        "error": error,
+        "stats": {
+            "main": cache_json(&stats.main),
+            "proxyServer": stats.proxy_server.as_ref().map(cache_json),
+            "fakeIpv4": stats.fake_ipv4,
+            "fakeIpv6": stats.fake_ipv6,
+            "networkChanges": stats.network_changes,
+        },
+    })
 }

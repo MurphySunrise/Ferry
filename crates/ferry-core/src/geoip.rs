@@ -45,6 +45,24 @@ impl GeoIp {
         }
         false
     }
+
+    /// The country code the database gives for `ip` (the first, for records
+    /// that list several), or `None` when it does not know the address.
+    pub fn country(&self, ip: IpAddr) -> Option<String> {
+        let result = self.reader.lookup(ip.to_canonical()).ok()?;
+        if let Ok(Some(Record { country: Some(CountryField { iso_code: Some(found) }) })) =
+            result.decode::<Record<'_>>()
+        {
+            return Some(found.to_string());
+        }
+        if let Ok(Some(found)) = result.decode::<String>() {
+            return (!found.is_empty()).then_some(found);
+        }
+        if let Ok(Some(found)) = result.decode::<Vec<String>>() {
+            return found.into_iter().find(|f| !f.is_empty());
+        }
+        None
+    }
 }
 
 impl fmt::Debug for GeoIp {

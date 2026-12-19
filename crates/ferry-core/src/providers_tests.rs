@@ -27,7 +27,7 @@ impl<'a> Load<'a> {
             &profile,
             &LoadContext {
                 dir: self.dir,
-                dialer: Dialer::system(),
+                dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[],
                 geoip: None,
                 selected: &self.selected,
                 extra_rules: &[],

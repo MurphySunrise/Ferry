@@ -223,6 +223,14 @@ export default {
         failure = h('div', { class: 'profile-usage bad', title: fullTime(failed.time) },
           h('span', { text: `${relTime(failed.time)}载入失败：${failed.message}${after}` }));
       }
+      // What in the running configuration does not take effect as written
+      // (the DNS section, for now). Folded: it is detail, not an error.
+      const warnings = profile.active && !blocked ? config?.warnings || [] : [];
+      const notes = warnings.length
+        ? h('details', { class: 'profile-usage warn profile-notes' },
+          h('summary', { text: `有 ${warnings.length} 处设置没有照写的生效` }),
+          warnings.map((w) => h('div', { class: 'profile-note', text: w })))
+        : null;
       return h('div', { class: `list-row profile${profile.active ? ' active' : ''}` },
         h('div', { class: 'profile-main' },
           h('div', { class: 'profile-name' }, h('span', { text: profile.name }), badge),
@@ -236,6 +244,7 @@ export default {
           ),
           usageRow(profile),
           failure,
+          notes,
         ),
         // Absent buttons leave an invisible stand-in so the columns line up across rows.
         h('div', { class: 'row-actions' },
@@ -284,7 +293,7 @@ export default {
     let configKey = '';
     const off = on('status', () => {
       const config = state.status?.config;
-      const key = JSON.stringify([config?.state, config?.error, state.status?.profile]);
+      const key = JSON.stringify([config?.state, config?.error, config?.warnings, state.status?.profile]);
       if (key === configKey) return;
       configKey = key;
       load();

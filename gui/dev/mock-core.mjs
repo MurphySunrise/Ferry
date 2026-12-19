@@ -358,6 +358,7 @@ function newConnection() {
     metadata: {
       network: udp ? 'udp' : 'tcp',
       type: viaTun ? 'Tun' : pick(['HTTP', 'Socks5']),
+      ipVersion: direct || viaTun ? 'IPv4' : '',
       sourceIP: viaTun ? '198.18.0.1' : '127.0.0.1',
       sourcePort: String(randInt(49152, 65535)),
       destinationIP: direct ? `${randInt(1, 223)}.${randInt(0, 255)}.${randInt(0, 255)}.${randInt(1, 254)}` : '',
@@ -648,6 +649,42 @@ function setConfig(value) {
   }
   profiles.forEach((p) => { p.active = value !== 'none' && p.id === 'p1'; });
 }
+// ---------------------------------------------------------------- DNS ----
+
+const DNS_FINDINGS = [
+  { code: 'enhanced-mode-ignored', message: 'DNS：enhanced-mode 只支持 fake-ip，这项设置不生效（enhanced-mode `redir-host` is not supported; Ferry\'s TUN mode always answers with fake addresses）', detail: 'enhanced-mode `redir-host` is not supported' },
+  { code: 'domain-set-pending', message: 'DNS：nameserver-policy 等处用到的规则集还没有载入，载入前其中的域名按“不在集合里”处理（rule-set:cn-domains is not loaded yet）', detail: 'rule-set:cn-domains is not loaded yet' },
+];
+const dnsStats = { entries: 312, capacity: 4096, hits: 5821, staleHits: 0, misses: 940, insertions: 1180, negativeInsertions: 41, evictions: 0, expired: 220, coalesced: 63, upstreamQueries: 1003, networkChanges: 2 };
+function dnsView() {
+  dnsStats.hits += randInt(0, 30);
+  dnsStats.misses += randInt(0, 5);
+  dnsStats.upstreamQueries = dnsStats.misses + 63;
+  const { networkChanges, ...main } = dnsStats;
+  return {
+    config: {
+      nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query'],
+      defaultNameserver: ['223.5.5.5', '119.29.29.29'],
+      fallback: [],
+      fallbackFilter: { geoip: true, geoipCode: 'CN', ipcidr: [], domain: [], geosite: [] },
+      nameserverPolicy: [{ key: 'geosite:geolocation-!cn', servers: ['https://1.1.1.1/dns-query#节点选择'] }],
+      proxyServerNameserver: ['223.5.5.5'],
+      proxyServerNameserverPolicy: [],
+      respectRules: false,
+      fakeIpFilterMode: 'blacklist',
+      fakeIpFilter: 27,
+      preferIpv6: false,
+      cache: { size: 4096, minTtl: 10, maxTtl: 3600, negativeTtl: 30 },
+    },
+    fakeIpRange: '198.18.0.1/16',
+    fakeIpRange6: null,
+    ipv6Policy: 'disabled',
+    findings: DNS_FINDINGS,
+    error: null,
+    stats: { main, proxyServer: { ...main, entries: 4, hits: 37, misses: 6, upstreamQueries: 6 }, fakeIpv4: 186, fakeIpv6: 0, networkChanges },
+  };
+}
+
 function status() {
   const config = {
     state: runtime.config === 'error' ? 'ok' : runtime.config,
@@ -655,6 +692,8 @@ function status() {
     error: runtime.config === 'error' || blocked() ? { ...LOAD_ERROR, message: blocked() ? BLOCKED_REASON : LOAD_ERROR.message } : null,
     held: runtime.held,
     refused: runtime.refused,
+    // What in the running configuration does not take effect as written.
+    warnings: runtime.config === 'ok' || runtime.config === 'error' ? DNS_FINDINGS.map((f) => f.message) : [],
   };
   return {
     config,
@@ -778,6 +817,14 @@ async function handle(req, res) {
   if (seg[0] === 'ferry') {
     const sub = `${method} /${seg.slice(1).join('/')}`;
     if (sub === 'GET /status') return send(res, 200, status());
+    if (sub === 'GET /dns') return send(res, 200, dnsView());
+    if (sub === 'POST /dns/flush') {
+      dnsStats.entries = 0;
+      dnsStats.networkChanges += 1;
+      const view = dnsView();
+      dnsStats.entries = 3;
+      return send(res, 200, view);
+    }
     if (sub === 'GET /sysproxy') {
       await later(300); // a few dozen networksetup calls
       return send(res, 200, sysproxyView());

@@ -405,6 +405,66 @@ export default {
         h('div', { class: 'setting-control' }, sw));
     }
 
+    // ---- DNS: read-only, collapsed by default (advanced)
+    const IPV6 = { proxy: '代理（IPv6 进入隧道，按规则分流）', direct: '直连（IPv6 进入隧道后直接发出）', disabled: '禁用（不应答 IPv6 地址）' };
+    const dnsFacts = {
+      servers: fact('上游服务器'), policy: fact('分域名服务器'), proxyServer: fact('代理服务器域名解析'), rules: fact('查询按规则发出'),
+      ipv6: fact('IPv6 策略'), range: fact('fake-ip 网段'), cache: fact('缓存'), hits: fact('命中 / 未命中'),
+      upstream: fact('发往上游的查询'), proxyCache: fact('代理服务器解析缓存'), fakes: fact('已分配的 fake-ip'), changes: fact('网络切换（清空缓存）次数'),
+    };
+    const dnsFindings = h('div', { class: 'dns-findings' });
+    const flushButton = h('button', { class: 'btn small', type: 'button', text: '清空 DNS 缓存' });
+    const dnsBox = h('details', { class: 'dns-advanced' },
+      h('summary', { text: '缓存与统计' }),
+      h('div', { class: 'panel list' }, Object.values(dnsFacts).map((f) => f.el), h('div', { class: 'list-row' }, dnsFindings)),
+      h('div', { class: 'dns-actions' },
+        h('span', { class: 'setting-detail', text: '清空后重新向上游查询；已分配的 fake-ip 保留，正在使用的连接不受影响。网络切换时也会自动清空。' }),
+        flushButton));
+    let dnsAt = 0;
+    const count = (n) => (n == null ? '—' : Number(n).toLocaleString());
+    function renderDns(d) {
+      if (!alive || !d) return;
+      const c = d.config || {};
+      const m = d.stats?.main || {};
+      dnsFacts.servers.value.textContent = (c.nameserver || []).join('，') || '—';
+      dnsFacts.servers.value.title = dnsFacts.servers.value.textContent;
+      dnsFacts.policy.value.textContent = c.nameserverPolicy?.length ? `${c.nameserverPolicy.length} 条` : '没有';
+      dnsFacts.proxyServer.value.textContent = c.proxyServerNameserver?.length ? c.proxyServerNameserver.join('，') : '和上游服务器相同';
+      dnsFacts.rules.value.textContent = c.respectRules ? '是（respect-rules）' : '否，直接发出';
+      dnsFacts.ipv6.value.textContent = IPV6[d.ipv6Policy] || d.ipv6Policy || '—';
+      dnsFacts.range.value.textContent = [d.fakeIpRange, d.fakeIpRange6].filter(Boolean).join('，') || '—';
+      dnsFacts.cache.value.textContent = `${count(m.entries)} / ${count(m.capacity)} 条`;
+      dnsFacts.hits.value.textContent = `${count(m.hits)} / ${count(m.misses)}`;
+      dnsFacts.upstream.value.textContent = `${count(m.upstreamQueries)}（合并重复 ${count(m.coalesced)}）`;
+      const p = d.stats?.proxyServer;
+      dnsFacts.proxyCache.value.textContent = p ? `${count(p.entries)} 条，命中 ${count(p.hits)}` : '—';
+      dnsFacts.fakes.value.textContent = `IPv4 ${count(d.stats?.fakeIpv4)}，IPv6 ${count(d.stats?.fakeIpv6)}`;
+      dnsFacts.changes.value.textContent = count(d.stats?.networkChanges);
+      const lines = (d.findings || []).map((f) => h('div', { class: 'listener-warn', text: f.message, title: f.detail }));
+      if (d.error) lines.unshift(h('div', { class: 'status-line bad', text: d.error }));
+      dnsFindings.replaceChildren(...(lines.length ? lines : [h('div', { class: 'setting-detail', text: 'DNS 设置全部生效。' })]));
+    }
+    async function loadDns(force = false) {
+      if (!dnsBox.open || (!force && Date.now() - dnsAt < 2000)) return;
+      dnsAt = Date.now();
+      try {
+        renderDns(await api('GET', '/ferry/dns'));
+      } catch (error) {
+        dnsFindings.replaceChildren(h('div', { class: 'setting-detail', text: `读取失败：${error.message}` }));
+      }
+    }
+    dnsBox.addEventListener('toggle', () => loadDns(true));
+    flushButton.addEventListener('click', async () => {
+      await busy(flushButton, '清空中…', async () => {
+        try {
+          renderDns(await api('POST', '/ferry/dns/flush'));
+          toast('DNS 缓存已清空');
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      });
+    });
+
     // ---- about
     const facts = { version: fact('内核版本'), runner: fact('运行方式'), uptime: fact('运行时间'), api: fact('控制接口'), dir: fact('数据目录') };
     facts.dir.value.classList.add('selectable');
@@ -425,6 +485,10 @@ export default {
         h('h2', { text: '独立监听端口' }),
         h('div', { class: 'setting-detail listener-intro', text: '配置文件 listeners 里的端口，每个有自己的地址、代理和认证。没写地址时只在本机监听；写了局域网地址也要打开「允许局域网连接」才会对外。开关的选择会保存，不随订阅更新改变。' }),
         h('div', { class: 'panel list' }, listenerList)),
+      h('section', { class: 'settings-group' },
+        h('h2', { text: 'DNS（高级）' }),
+        h('div', { class: 'setting-detail listener-intro', text: 'DNS 按当前订阅的 dns 部分工作，这里只显示，不能修改。' }),
+        dnsBox),
       group('订阅', row('自动更新订阅', '按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
@@ -464,7 +528,7 @@ export default {
       facts.dir.value.textContent = coreInfo?.dataDir || '~/Library/Application Support/Ferry';
     }
 
-    const offs = [on('status', render), on('status', () => loadListeners()), on('connections', renderPicker)];
+    const offs = [on('status', render), on('status', () => loadListeners()), on('status', () => loadDns()), on('connections', renderPicker)];
     render();
     loadListeners(true);
     renderApps();

@@ -171,6 +171,20 @@ pub struct Dispatcher {
     refused: AtomicU64,
     /// [`UDP_REIDENTIFY_EVERY`], in milliseconds; tests shorten it.
     udp_reidentify_ms: AtomicU64,
+    /// The IPv6 policy is `direct`: TUN connections to real (not fake) IPv6
+    /// addresses go out directly instead of by the rules.
+    ipv6_direct: AtomicBool,
+}
+
+/// Where a connection Ferry opens for itself goes (a DNS query that
+/// respects the rules): see [`Dispatcher::route_own`].
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) struct OwnRoute {
+    pub node: Arc<Node>,
+    /// As Clash reports it: the node first, then each enclosing group.
+    pub chains: Vec<String>,
+    /// The rule that decided, for logs.
+    pub rule: String,
 }
 
 struct Route {
@@ -208,6 +222,50 @@ impl Dispatcher {
             refusals: Mutex::new(HashMap::new()),
             refused: AtomicU64::new(0),
             udp_reidentify_ms: AtomicU64::new(UDP_REIDENTIFY_EVERY.as_millis() as u64),
+            ipv6_direct: AtomicBool::new(false),
+        }
+    }
+
+    /// Sets whether TUN connections to real IPv6 addresses go out directly
+    /// (the IPv6 policy `direct`) or by the rules like IPv4 (`proxy`).
+    pub fn set_ipv6_direct(&self, direct: bool) {
+        self.ipv6_direct.store(direct, Ordering::Relaxed);
+    }
+
+    /// Routes a connection Ferry itself opens, exactly as one from an
+    /// application would be routed: mode, rules, groups and their failure
+    /// policies, the blocked state. `Err` is the refusal, for the caller to
+    /// fail with; nothing in here falls back to a direct connection.
+    ///
+    /// The session's target should be an IP address (with the name, if any,
+    /// in `sniffed_host`): a rule that needs an address then never makes
+    /// this resolve anything.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    pub(crate) async fn route_own(&self, session: &mut Session) -> Result<OwnRoute, String> {
+        let rt = self.runtime.load_full();
+        match self.route(&rt, session).await {
+            Decision::Go(route) => {
+                let rule = if route.payload.is_empty() { route.rule } else { format!("{}({})", route.rule, route.payload) };
+                Ok(OwnRoute { node: route.node, chains: route.chains, rule })
+            }
+            Decision::Refuse(refusal) => Err(match refusal.rule {
+                Some(rule) => format!("{}（规则 {rule}）", refusal.reason),
+                None => refusal.reason,
+            }),
+        }
+    }
+
+    /// Where the policy (proxy or group) `name` leads right now, for
+    /// connections Ferry opens for itself. `Err`: why it cannot be used.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    pub(crate) fn route_named(&self, name: &str) -> Result<OwnRoute, String> {
+        let rt = self.runtime.load();
+        if let RuntimeState::Blocked(why) = &rt.state {
+            return Err(format!("没有可用的配置：{why}"));
+        }
+        match rt.registry.route(name) {
+            Ok(resolved) => Ok(OwnRoute { node: resolved.node, chains: resolved.chain, rule: format!("指定 {name}") }),
+            Err(failure) => Err(failure.reason),
         }
     }
 
@@ -276,6 +334,17 @@ impl Dispatcher {
         // else does.
         if let Some(proxy) = &session.special_proxy {
             return to(proxy, "Listener", session.inbound_name.as_deref().unwrap_or_default());
+        }
+        // The IPv6 policy `direct`: what TUN captures towards a real IPv6
+        // address (the DNS layer handed the application a real AAAA answer)
+        // goes out directly, as the user chose. Fake IPv6 addresses were
+        // turned back into names before this point and follow the rules.
+        if session.inbound == InboundKind::Tun && self.ipv6_direct.load(Ordering::Relaxed) {
+            if let Host::Ip(IpAddr::V6(ip)) = session.target.host {
+                if ip.to_ipv4_mapped().is_none() {
+                    return to("DIRECT", "IPv6", "direct");
+                }
+            }
         }
         match self.mode() {
             Mode::Direct => return to("DIRECT", "Direct", ""),

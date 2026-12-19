@@ -10,7 +10,9 @@ const COLUMNS = [
 ];
 const SORTABLE = new Set(['process', 'host', 'upload', 'download', 'start']);
 
-const hostOf = (c) => `${c.metadata.host || c.metadata.destinationIP || '?'}:${c.metadata.destinationPort}`;
+/** `ip:port`, with an IPv6 address in brackets. */
+const hostPort = (host, port) => `${String(host).includes(':') ? `[${host}]` : host}:${port}`;
+const hostOf = (c) => hostPort(c.metadata.host || c.metadata.destinationIP || '?', c.metadata.destinationPort);
 const processOf = (c) => c.metadata.process || '';
 /** How the program behind a connection was (not) found, said plainly. */
 function whoOf(c) {
@@ -144,14 +146,15 @@ export default {
             who.note,
             m.processPath ? `路径：${m.processPath}` : '',
             m.processOrigin ? `创建者或委托方：${m.processOrigin}` : '',
-            `本机地址：${m.sourceIP}:${m.sourcePort}`,
+            `本机地址：${hostPort(m.sourceIP, m.sourcePort)}`,
           ].filter(Boolean).join('\n');
         }
         const hostTitle = [host, m.host && m.destinationIP ? `地址：${m.destinationIP}` : '', m.sniffHost ? '域名是从连接的开头读出来的' : ''].filter(Boolean).join('\n');
         setText(row, 'host', host, hostTitle);
         const inbound = m.inboundName ? `${m.type}，监听器「${m.inboundName}」${m.specialProxy ? `（全部交给「${m.specialProxy}」）` : ''}` : m.type;
         const association = c.association ? '\n同一个 UDP 套接字发往不同目标的数据分行显示，各自记录出口和流量' : '';
-        setText(row, 'network', `${(m.network || '').toUpperCase()}`, `入站：${inbound}\n来源：${m.sourceIP}:${m.sourcePort}${association}`);
+        const v6 = m.ipVersion === 'IPv6';
+        setText(row, 'network', `${(m.network || '').toUpperCase()}${v6 ? ' · v6' : ''}`, `入站：${inbound}\n来源：${hostPort(m.sourceIP, m.sourcePort)}${m.ipVersion ? `\n地址类型：${m.ipVersion}` : ''}${association}`);
         setText(row, 'rule', ruleOf(c), ruleOf(c));
         setText(row, 'chain', chainOf(c), chainOf(c));
         setText(row, 'upload', formatBytes(c.upload));

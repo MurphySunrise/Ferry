@@ -133,6 +133,32 @@ struct Prepared {
     node_count: usize,
     /// The profile's `listeners:`.
     listeners: crate::listeners::Section,
+    /// The DNS configuration that goes with it, already validated with the
+    /// hooks it will run with.
+    #[cfg(feature = "full")]
+    dns: PreparedDns,
+}
+
+#[cfg(feature = "full")]
+struct PreparedDns {
+    cfg: ferry_dns::DnsConfig,
+    hooks: ferry_dns::DnsHooks,
+    /// The section's notes and the validation warnings, for the load report.
+    findings: Vec<ferry_dns::DnsProblem>,
+}
+
+/// The DNS configuration in force, as the API reports it.
+#[cfg(feature = "full")]
+#[derive(Default)]
+struct DnsState {
+    /// The configuration swapped in last.
+    cfg: Option<ferry_dns::DnsConfig>,
+    /// What the load found that does not take effect (section notes and
+    /// validation warnings), in the DNS layer's terms.
+    findings: Vec<ferry_dns::DnsProblem>,
+    /// Set when the last swap could not reconfigure the DNS layer, which
+    /// then kept the configuration before it.
+    error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -219,6 +245,14 @@ pub struct Core {
     strict_wake: tokio::sync::Notify,
     #[cfg(feature = "full")]
     dns: Arc<ferry_dns::Dns>,
+    /// Carries DNS queries that respect the rules; see `dns::RuleDialer`.
+    #[cfg(feature = "full")]
+    dns_dialer: Arc<crate::dns::RuleDialer>,
+    #[cfg(feature = "full")]
+    dns_state: Mutex<DnsState>,
+    /// The dialer of DIRECT: destinations are resolved with the ordinary
+    /// resolver. (`dialer` is the proxy nodes', for their servers' names.)
+    direct_dialer: Dialer,
     /// The TUN device lives in the same network as the fake-IP pool.
     #[cfg(feature = "full")]
     fake_ip_range: String,
@@ -276,31 +310,29 @@ impl crate::dispatcher::FakeIp for ferry_dns::Dns {
     }
 }
 
-/// Builds the DNS layer from the profile's `dns:` section. It is created once
-/// per process: the fake-IP pool has to outlive profile reloads, because
-/// applications keep using the fake addresses they were already given.
+/// Creates the DNS layer, once per process: the fake-IP pools have to
+/// outlive profile reloads, because applications keep using the fake
+/// addresses they were already given. The pools' ranges come from the
+/// profile the core starts with; everything else is set (and later reset)
+/// by `Dns::reload` when a configuration is swapped in (see `commit`).
 #[cfg(feature = "full")]
-fn make_dns(profile: &Profile) -> (Arc<ferry_dns::Dns>, String) {
-    let mut cfg = ferry_dns::DnsConfig::default();
-    if !profile.dns.nameserver.is_empty() {
-        cfg.nameservers = profile.dns.nameserver.clone();
-    }
-    if !profile.dns.default_nameserver.is_empty() {
-        cfg.default_nameservers = profile.dns.default_nameserver.clone();
-    }
-    if let Some(range) = profile.dns.fake_ip_range.as_ref().filter(|r| !r.is_empty()) {
-        cfg.fake_ip_range = range.clone();
-    }
-    cfg.fake_ip_filter.extend(profile.dns.fake_ip_filter.iter().cloned());
-    cfg.ipv6 = profile.dns.ipv6.unwrap_or(false);
-    let range = cfg.fake_ip_range.clone();
-    match ferry_dns::Dns::new(cfg) {
+fn make_dns(profile: Option<&Profile>, dialer: &Arc<crate::dns::RuleDialer>) -> (Arc<ferry_dns::Dns>, String) {
+    let first = crate::dns::plan(profile).map(|plan| plan.cfg).unwrap_or_default();
+    let hooks = ferry_dns::DnsHooks { dialer: Some(dialer.clone()), ..Default::default() };
+    let pools = ferry_dns::DnsConfig {
+        fake_ip_range: first.fake_ip_range.clone(),
+        fake_ip_range6: first.fake_ip_range6.clone(),
+        ipv6_policy: Some(first.effective_ipv6_policy()),
+        ..Default::default()
+    };
+    let range = pools.fake_ip_range.clone();
+    match ferry_dns::Dns::with_hooks(pools, hooks.clone()) {
         Ok(dns) => (dns, range),
         Err(e) => {
-            warn!("订阅里的 DNS 设置无法使用（{e}），改用默认 DNS");
+            warn!("订阅里的 fake-ip 网段无法使用（{e}），改用默认网段");
             let fallback = ferry_dns::DnsConfig::default();
             let range = fallback.fake_ip_range.clone();
-            (ferry_dns::Dns::new(fallback).expect("the default DNS configuration is valid"), range)
+            (ferry_dns::Dns::with_hooks(fallback, hooks).expect("the default DNS configuration is valid"), range)
         }
     }
 }
@@ -349,21 +381,29 @@ impl Core {
         let stats = Arc::new(Stats::default());
 
         #[cfg(feature = "full")]
+        let dns_dialer = crate::dns::RuleDialer::new();
+        #[cfg(feature = "full")]
         let (dns, fake_ip_range) = {
             let first = settings
                 .active_profile
                 .as_ref()
                 .and_then(|id| profiles.read(id).ok())
-                .and_then(|text| Profile::parse(&text).ok())
-                .unwrap_or_default();
-            make_dns(&first)
+                .and_then(|text| Profile::parse(&text).ok());
+            make_dns(first.as_ref(), &dns_dialer)
         };
         #[cfg(feature = "full")]
         let names = Names { resolver: dns.clone(), fake: Some(dns.clone()) };
         #[cfg(not(feature = "full"))]
         let names = Names { resolver: Arc::new(ferry_common::SystemResolver), fake: None };
 
+        // Proxy nodes find their servers through the proxy-server resolver
+        // (`proxy-server-nameserver`, always direct); DIRECT finds its
+        // destinations through the ordinary one.
+        #[cfg(feature = "full")]
+        let dialer = Dialer::new(dns.proxy_server_resolver());
+        #[cfg(not(feature = "full"))]
         let dialer = Dialer::new(names.resolver.clone());
+        let direct_dialer = Dialer::new(names.resolver.clone());
         // Restored entries are trusted like fresh ones: for half an hour, or
         // until a connection to the preferred address fails.
         if let Ok(bytes) = std::fs::read(dir.join("addresses.json")) {
@@ -375,6 +415,8 @@ impl Core {
         }
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
+        #[cfg(feature = "full")]
+        dns_dialer.attach(&dispatcher);
 
         let want_sysproxy = settings.sys_proxy;
         let want_tun = settings.tun;
@@ -403,6 +445,7 @@ impl Core {
             tun_status: Mutex::new(TunStatus { enabled: want_tun, ..Default::default() }),
             settings: Mutex::new(settings),
             dialer,
+            direct_dialer,
             geoip: Mutex::new(None),
             listener: tokio::sync::Mutex::new(None),
             listener_error: Mutex::new(None),
@@ -412,6 +455,10 @@ impl Core {
             sysproxy_turn: tokio::sync::Mutex::new(()),
             #[cfg(feature = "full")]
             dns,
+            #[cfg(feature = "full")]
+            dns_dialer,
+            #[cfg(feature = "full")]
+            dns_state: Mutex::new(DnsState::default()),
             #[cfg(feature = "full")]
             fake_ip_range,
             #[cfg(feature = "full")]
@@ -467,6 +514,8 @@ impl Core {
         tokio::spawn(watch_self_capture(core.clone()));
         #[cfg(feature = "full")]
         tokio::spawn(drive_strict(core.clone()));
+        #[cfg(feature = "full")]
+        tokio::spawn(watch_network(core.clone()));
         tokio::spawn(keep_sysproxy(core.clone()));
         // Both calls hold back by themselves while the core is blocked: the
         // wish stays saved and is acted on once a configuration loads.
@@ -716,10 +765,25 @@ impl Core {
             (of(&settings.selected), of(&settings.on_failure), rules)
         };
         let running = self.dispatcher.runtime.load_full();
+        let profile = match &text {
+            Some(text) => Some(
+                crate::profiles::validate(text).map_err(|e| CoreError::BadRequest(explain_profile_error(text, &e)))?,
+            ),
+            None => None,
+        };
+        #[cfg(feature = "full")]
+        let dns_plan = crate::dns::plan(profile.as_ref()).map_err(CoreError::BadRequest)?;
+        #[cfg(feature = "full")]
+        let dns_geosite = dns_plan.geosite.as_slice();
+        #[cfg(not(feature = "full"))]
+        let dns_geosite: &[String] = &[];
+        let geoip = self.geoip();
         let ctx = LoadContext {
             dir: &self.dir,
             dialer: self.dialer(),
-            geoip: self.geoip(),
+            direct_dialer: Some(self.direct_dialer.clone()),
+            dns_geosite,
+            geoip: geoip.clone(),
             selected: &selected,
             extra_rules: rules.unwrap_or(&saved_rules),
             on_failure: &on_failure,
@@ -728,17 +792,157 @@ impl Core {
             // and provider history carry over.
             previous: (id.is_some() && self.active_profile().as_deref() == id).then_some(&running.registry),
         };
-        let Some(text) = text else {
-            return Ok(Prepared { loaded: loader::passthrough(&ctx), geox: None, node_count: 0, listeners: Default::default() });
+        let (loaded, geox, node_count, listeners) = match (&profile, &text) {
+            (Some(profile), Some(text)) => {
+                let loaded = loader::load(profile, &ctx);
+                if let Some(why) = &loaded.blocking {
+                    return Err(CoreError::BadRequest(why.clone()));
+                }
+                (loaded, profile.geox_url.mmdb.clone(), profile.proxies.len(), crate::listeners::parse(text))
+            }
+            _ => (loader::passthrough(&ctx), None, 0, Default::default()),
         };
-        let profile = crate::profiles::validate(&text)
-            .map_err(|e| CoreError::BadRequest(explain_profile_error(&text, &e)))?;
-        let loaded = loader::load(&profile, &ctx);
-        if let Some(why) = &loaded.blocking {
-            return Err(CoreError::BadRequest(why.clone()));
+        #[cfg(feature = "full")]
+        let dns = self.prepare_dns(dns_plan, &loaded, geoip)?;
+        Ok(Prepared {
+            loaded,
+            geox,
+            node_count,
+            listeners,
+            #[cfg(feature = "full")]
+            dns,
+        })
+    }
+
+    /// The DNS half of [`prepare`](Core::prepare): the hooks backed by the
+    /// configuration being built, and the check that the DNS layer can run
+    /// the section with them. Blocking findings (a configuration the DNS
+    /// layer cannot be built from at all: no usable nameserver, an unusable
+    /// fake-IP range, a nameserver inside it, respect-rules without
+    /// proxy-server-nameserver, no usable proxy-server-nameserver) refuse
+    /// the profile, like any other configuration that cannot run; falling
+    /// back to other servers would send queries where the profile does not
+    /// say. Everything else is a warning in the load report.
+    #[cfg(feature = "full")]
+    fn prepare_dns(
+        &self,
+        plan: crate::dns::Plan,
+        loaded: &Loaded,
+        geoip: Option<Arc<GeoIp>>,
+    ) -> CoreResult<PreparedDns> {
+        let hooks = ferry_dns::DnsHooks {
+            dialer: Some(self.dns_dialer.clone()),
+            domain_sets: Some(Arc::new(crate::dns::Sets {
+                rule_sets: loaded.rule_sets.clone(),
+                geosite: loaded.geosite.clone(),
+            })),
+            geoip: geoip.map(|db| Arc::new(crate::dns::Countries(db)) as Arc<dyn ferry_dns::GeoIp>),
+        };
+        let report = plan.cfg.validate(&hooks);
+        if !report.is_usable() {
+            let reasons: Vec<String> = report.blocking.iter().map(crate::dns::describe).collect();
+            return Err(CoreError::BadRequest(format!("DNS 设置无法使用，这份配置不会启用：{}", reasons.join("；"))));
         }
-        let listeners = crate::listeners::parse(&text);
-        Ok(Prepared { loaded, geox: profile.geox_url.mmdb.clone(), node_count: profile.proxies.len(), listeners })
+        let pending = crate::dns::pending_notes(&plan, &loaded.rule_sets, loaded.geosite_missing);
+        let mut findings = plan.notes;
+        findings.extend(pending.iter().cloned());
+        findings.extend(crate::dns::without_explained(report.warnings, &pending));
+        Ok(PreparedDns { cfg: plan.cfg, hooks, findings })
+    }
+
+    /// Puts a prepared DNS configuration in force. The fake-IP mappings
+    /// stay. It was validated with these very hooks, so this does not fail
+    /// short of something like TLS setup failing; if it does, the DNS layer
+    /// keeps the configuration before it and the error is reported.
+    #[cfg(feature = "full")]
+    fn commit_dns(self: &Arc<Self>, prepared: PreparedDns) {
+        let PreparedDns { cfg, hooks, mut findings } = prepared;
+        let policy = cfg.effective_ipv6_policy();
+        match self.dns.reload(cfg.clone(), hooks) {
+            Ok(report) => {
+                // Findings only the swap can make (a fake range kept).
+                for problem in report.warnings {
+                    if !findings.contains(&problem) && problem.code == "fake-ip-range-kept" {
+                        findings.push(problem);
+                    }
+                }
+                for problem in &findings {
+                    warn!("{}", crate::dns::describe(problem));
+                }
+                self.dispatcher.set_ipv6_direct(policy == ferry_dns::Ipv6Policy::Direct);
+                *self.dns_state.lock() = DnsState { cfg: Some(cfg), findings, error: None };
+            }
+            Err(e) => {
+                let message = format!("DNS 设置没能生效，仍用之前的 DNS 设置：{e}");
+                error!("{message}");
+                self.dns_state.lock().error = Some(message);
+            }
+        }
+        // A tunnel running with the other IPv6 mode is restarted.
+        let core = self.clone();
+        tokio::spawn(async move { core.follow_ipv6_policy().await });
+    }
+
+    /// What TUN does with IPv6 under the policy in force.
+    #[cfg(feature = "full")]
+    fn tun_ipv6_mode(&self) -> ferry_tun::Ipv6Mode {
+        match self.dns.ipv6_policy() {
+            ferry_dns::Ipv6Policy::Disabled => ferry_tun::Ipv6Mode::Disabled,
+            ferry_dns::Ipv6Policy::Proxy | ferry_dns::Ipv6Policy::Direct => ferry_tun::Ipv6Mode::Capture,
+        }
+    }
+
+    /// Restarts a running tunnel whose IPv6 capture no longer matches the
+    /// IPv6 policy (a reload changed it).
+    #[cfg(feature = "full")]
+    async fn follow_ipv6_policy(self: &Arc<Self>) {
+        let capture = self.tun_ipv6_mode() == ferry_tun::Ipv6Mode::Capture;
+        let mismatch = {
+            let slot = self.tun.lock().await;
+            slot.as_ref().is_some_and(|handle| handle.is_running() && handle.ipv6_address().is_some() != capture)
+        };
+        if !mismatch {
+            return;
+        }
+        info!("IPv6 策略变了，重新启动 TUN（IPv6 {}）", if capture { "进入隧道" } else { "不进入隧道" });
+        if let Some(handle) = self.tun.lock().await.take() {
+            if let Err(e) = handle.shutdown().await {
+                warn!("重启 TUN 时恢复网络设置出错：{e}");
+            }
+        }
+        if let Err(e) = self.set_tun(true).await {
+            warn!("TUN 没能按新的 IPv6 策略重新启动：{}", e.message());
+        }
+    }
+
+    /// The machine's network changed (or the user asked to start afresh):
+    /// the DNS layer drops its answers and its servers' connections and
+    /// resolved addresses; the fake-IP mappings stay.
+    #[cfg(feature = "full")]
+    pub fn network_changed(&self, why: &str) {
+        self.dns.on_network_change();
+        info!("{why}，DNS 缓存已清空");
+    }
+
+    /// The DNS configuration in force, its findings and counters, for the API.
+    #[cfg(feature = "full")]
+    pub fn dns_view(&self) -> serde_json::Value {
+        let state = self.dns_state.lock();
+        crate::api::dns_json(&self.dns, state.cfg.as_ref(), &state.findings, state.error.as_deref(), &self.fake_ip_range)
+    }
+
+    /// The DNS findings of the configuration in force, in the user's
+    /// language, for the load report.
+    pub fn dns_warnings(&self) -> Vec<String> {
+        #[cfg(feature = "full")]
+        {
+            let state = self.dns_state.lock();
+            let mut out: Vec<String> = state.findings.iter().map(crate::dns::describe).collect();
+            out.extend(state.error.clone());
+            out
+        }
+        #[cfg(not(feature = "full"))]
+        Vec::new()
     }
 
     /// Makes a prepared configuration the running one. The router sees the
@@ -746,7 +950,12 @@ impl Core {
     /// single pointer store. Nothing in here can fail. The caller holds
     /// `reload_lock`.
     fn commit(self: &Arc<Self>, id: Option<String>, prepared: Prepared, close_connections: bool) {
+        #[cfg(feature = "full")]
+        let Prepared { loaded, geox, listeners, dns, .. } = prepared;
+        #[cfg(not(feature = "full"))]
         let Prepared { loaded, geox, listeners, .. } = prepared;
+        #[cfg(feature = "full")]
+        self.commit_dns(dns);
         // Listeners follow the new profile: changed ones restart, the rest
         // keep their ports and connections.
         self.listeners.set_profile(listeners);
@@ -1472,11 +1681,18 @@ impl Core {
                     Default::default()
                 };
                 // The rollback record must be where `recover` looks at startup.
+                // IPv6: captured unless the policy is `disabled`. The device
+                // takes the DNS layer's IPv6 fake range (`address6: None`),
+                // which `dns::plan` sets for the policy `proxy`; under
+                // `direct` there is none and the device takes ferry-tun's
+                // default network, the same one.
                 let options = ferry_tun::TunOptions {
                     address: self.fake_ip_range.clone(),
                     state_dir: self.dir.clone(),
                     strict,
                     strict_scope,
+                    ipv6: self.tun_ipv6_mode(),
+                    address6: None,
                     ..Default::default()
                 };
                 match ferry_tun::start(options, self.dispatcher.clone(), self.dns.clone()).await {
@@ -1792,6 +2008,24 @@ async fn drive_strict(core: Arc<Core>) {
             _ = core.strict_wake.notified() => {}
         }
         core.strict_round(&mut cadence).await;
+    }
+}
+
+/// Watches for network changes and tells the DNS layer: every
+/// [`crate::dns::NETWORK_CHECK_EVERY`] the interface addresses are read
+/// (`getifaddrs`, no subprocess) and compared with the last look; another
+/// address set, or a gap between the wall clock and the monotonic clock
+/// (the machine slept), counts as a change. Cheap enough to run always,
+/// with or without TUN.
+#[cfg(feature = "full")]
+async fn watch_network(core: Arc<Core>) {
+    let mut detector = crate::dns::ChangeDetector::default();
+    loop {
+        let Ok(seen) = tokio::task::spawn_blocking(crate::dns::fingerprint).await else { return };
+        if let Some(why) = detector.observe(seen, Instant::now(), std::time::SystemTime::now()) {
+            core.network_changed(why);
+        }
+        tokio::time::sleep(crate::dns::NETWORK_CHECK_EVERY).await;
     }
 }
 
@@ -2843,3 +3077,9 @@ mod sysproxy_wiring_tests {
         core.shutdown().await;
     }
 }
+
+/// The DNS layer wired into the core: policies, proxy-server resolvers,
+/// respect-rules, fallback filter, IPv6, the API.
+#[cfg(all(test, feature = "full"))]
+#[path = "dns_tests.rs"]
+mod dns_tests;
