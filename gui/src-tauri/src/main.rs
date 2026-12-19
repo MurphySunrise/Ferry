@@ -6,6 +6,7 @@ mod core;
 mod tray;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -78,12 +79,61 @@ fn autostart_set(app: AppHandle, enable: bool) -> Result<(), String> {
     if enable { manager.enable() } else { manager.disable() }.map_err(|e| e.to_string())
 }
 
+/// A message waiting for a window to show it in.
+#[derive(Default)]
+struct PendingNotice(Mutex<Option<String>>);
+
+/// Called by the page when it has loaded.
+#[tauri::command]
+fn take_notice(pending: State<'_, PendingNotice>) -> Option<String> {
+    pending.0.lock().unwrap().take()
+}
+
+/// Shows the main window. The window does not exist while the app sits in the
+/// menu bar: closing it destroys the web view, which is where nearly all of
+/// this app's memory goes, and it is built again here when wanted.
 pub fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        let _ = app.emit("ferry://visible", true);
+    let app = app.clone();
+    let on_main = app.clone();
+    let _ = on_main.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let window = app.get_webview_window("main").or_else(|| {
+            let config = app.config().app.windows.first()?.clone();
+            tauri::WebviewWindowBuilder::from_config(&app, &config)
+                .and_then(|builder| builder.build())
+                .map_err(|e| eprintln!("could not create the main window: {e}"))
+                .ok()
+        });
+        if let Some(window) = window {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            let _ = app.emit("ferry://visible", true);
+        }
+    });
+}
+
+/// Tells the user something went wrong with an action they just took from the
+/// menu bar: opens the window and shows the message there.
+pub fn notify(app: &AppHandle, message: String) {
+    if app.get_webview_window("main").is_some() {
+        show_main(app);
+        let _ = app.emit("ferry://notice", message);
+    } else {
+        // The page picks it up with `take_notice` once it has loaded.
+        *app.state::<PendingNotice>().0.lock().unwrap() = Some(message);
+        show_main(app);
+    }
+}
+
+/// Like [`notify`], for things that happened on their own: shown at once if
+/// the window is open, otherwise kept for when the user next opens it.
+fn notify_quietly(app: &AppHandle, message: String) {
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit("ferry://notice", message);
+    } else {
+        *app.state::<PendingNotice>().0.lock().unwrap() = Some(message);
     }
 }
 
@@ -101,7 +151,8 @@ fn main() {
             install_service,
             uninstall_service,
             autostart_get,
-            autostart_set
+            autostart_set,
+            take_notice
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -110,33 +161,46 @@ fn main() {
                 None => app.path().data_dir()?.join("Ferry"),
             };
             app.manage(Core::new(data_dir, app.path().resource_dir().ok()));
+            app.manage(PendingNotice::default());
             app.manage(tray::build(&handle)?);
 
-            // Keeps a core running and the tray's check marks current.
+            // Keeps a core running, the tray's check marks current, and the
+            // system proxy from pointing at a core that is no longer there.
             let watcher = handle.clone();
             std::thread::spawn(move || loop {
                 watcher.state::<Core>().ensure();
                 tray::refresh(&watcher, false);
+                if let Some(message) = watcher.state::<Core>().guard_system_proxy() {
+                    notify_quietly(&watcher, message);
+                }
                 std::thread::sleep(Duration::from_secs(3));
             });
 
-            if !start_hidden {
+            if start_hidden {
+                #[cfg(target_os = "macos")]
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            } else {
                 show_main(&handle);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window only hides it; the app lives on in the menu bar.
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-                let _ = window.emit("ferry://visible", false);
+            // The window is allowed to close for real. With it gone the app is
+            // a menu-bar item only, so it leaves the Dock as well.
+            if let WindowEvent::Destroyed = event {
+                #[cfg(target_os = "macos")]
+                let _ = window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
+                #[cfg(not(target_os = "macos"))]
+                let _ = window;
             }
         })
         .build(tauri::generate_context!())
         .expect("failed to start Ferry");
 
     app.run(|app, event| match event {
+        // Losing the last window is not a reason to quit; "退出 Ferry" in the
+        // menu-bar menu is (that one arrives with an exit code).
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main(app),
         RunEvent::Exit => app.state::<Core>().stop_child(),

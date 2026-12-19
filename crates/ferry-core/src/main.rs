@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use ferry_core::core::{Core, DEFAULT_API_ADDR};
 use ferry_core::logbus::LogBus;
-use ferry_core::{api, service};
+use ferry_core::{api, service, sysproxy};
 
 const USAGE: &str = "\
 Ferry 代理内核
@@ -13,6 +13,7 @@ Ferry 代理内核
             [--exit-with-parent]                    标准输入关闭时退出（由界面启动时使用）
   ferry service install --dir <数据目录>            安装 TUN 所需的系统服务（需要管理员权限）
   ferry service uninstall                           卸载系统服务（需要管理员权限）
+  ferry sysproxy clear --port <端口>                系统代理若仍指向本机这个端口，就把它关掉
   ferry --version
 
 数据目录默认是 ~/Library/Application Support/Ferry，控制接口默认监听 127.0.0.1:9790。";
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
             }
             None => false,
         };
+        let port = take_option(&mut args, "--port")?;
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         match words.as_slice() {
             ["run"] => run(
@@ -59,6 +61,13 @@ fn main() -> ExitCode {
                 service::install(&dir).map_err(|e| format!("{e:#}"))
             }
             ["service", "uninstall"] => service::uninstall().map_err(|e| format!("{e:#}")),
+            ["sysproxy", "clear"] => {
+                let port: u16 = port
+                    .ok_or("sysproxy clear 需要 --port <端口>")?
+                    .parse()
+                    .map_err(|_| "端口要是 1 到 65535 之间的数字".to_string())?;
+                clear_sysproxy(port)
+            }
             ["--version"] | ["-V"] | ["version"] => {
                 println!("ferry {}", env!("CARGO_PKG_VERSION"));
                 Ok(())
@@ -77,6 +86,25 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Used by the GUI when the core has died without cleaning up: a system proxy
+/// that points at a port nobody listens on cuts off every browser. Leaves the
+/// setting alone when it points anywhere else. Prints `cleared` or `not-ours`.
+fn clear_sysproxy(port: u16) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("无法启动运行时：{e}"))?;
+    runtime.block_on(async {
+        if sysproxy::points_at(port).await {
+            sysproxy::disable().await.map_err(|e| format!("{e:#}"))?;
+            println!("cleared");
+        } else {
+            println!("not-ours");
+        }
+        Ok(())
+    })
 }
 
 fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool) -> Result<(), String> {

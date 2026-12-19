@@ -119,3 +119,9 @@ if (tauri) {
 await loadConn().catch(() => {});
 route();
 start();
+// Something may have happened while there was no window to say it in.
+if (tauri) {
+  invoke('take_notice')
+    .then((message) => message && toast(String(message), 'error'))
+    .catch(() => {});
+}

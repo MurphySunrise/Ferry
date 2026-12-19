@@ -104,8 +104,7 @@ fn send(app: &AppHandle, method: &'static str, path: &'static str, body: Value) 
         refresh(&app, true);
         let _ = app.emit("ferry://changed", ());
         if let Some(message) = failure {
-            crate::show_main(&app);
-            let _ = app.emit("ferry://notice", message);
+            crate::notify(&app, message);
         }
     });
 }
@@ -122,7 +121,11 @@ pub fn refresh(app: &AppHandle, force: bool) {
         }
         serde_json::from_str(&body).ok()
     };
-    let now = match (get("/ferry/status"), get("/configs")) {
+    let status = get("/ferry/status");
+    core.note_status(status.as_ref().map(|s| {
+        (s["sysProxy"].as_bool().unwrap_or(false), s["mixedPort"].as_u64().unwrap_or(0) as u16)
+    }));
+    let now = match (status, get("/configs")) {
         (Some(status), Some(configs)) => Shown {
             reachable: true,
             sys_proxy: status["sysProxy"].as_bool().unwrap_or(false),

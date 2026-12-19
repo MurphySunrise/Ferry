@@ -19,6 +19,21 @@ const QUICK: Duration = Duration::from_millis(800);
 pub const SLOW: Duration = Duration::from_secs(15);
 /// Stop respawning after this many consecutive failed starts.
 const MAX_FAILURES: u32 = 3;
+/// How long the core may be unreachable before the system proxy is taken off
+/// it. A restart of the core takes well under this.
+const GUARD_GRACE: Duration = Duration::from_secs(6);
+
+/// What is known about the system proxy, for [`Core::guard_system_proxy`].
+#[derive(Default)]
+struct Guard {
+    /// The core last reported the system proxy as pointing at it.
+    sys_proxy: bool,
+    port: u16,
+    /// Since when the core has not been answering.
+    down_since: Option<Instant>,
+    /// Already acted on this outage.
+    handled: bool,
+}
 
 pub struct Core {
     pub data_dir: PathBuf,
@@ -30,6 +45,7 @@ pub struct Core {
     busy: AtomicBool,
     failures: AtomicU32,
     error: Mutex<Option<String>>,
+    guard: Mutex<Guard>,
 }
 
 impl Core {
@@ -49,6 +65,18 @@ impl Core {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| DEFAULT_API.parse().expect("default API address"));
+        // Before the core has answered once, go by what it last saved. This
+        // covers a core that crashed with the proxy on and now cannot start.
+        let saved: serde_json::Value = std::fs::read(data_dir.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let guard = Guard {
+            sys_proxy: saved["sysProxy"].as_bool().unwrap_or(false),
+            port: saved["mixedPort"].as_u64().unwrap_or(0) as u16,
+            down_since: None,
+            handled: false,
+        };
         Self {
             data_dir,
             api,
@@ -57,6 +85,7 @@ impl Core {
             busy: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             error: Mutex::new(None),
+            guard: Mutex::new(guard),
         }
     }
 
@@ -117,6 +146,53 @@ impl Core {
             Ok(child) => *guard = Some(child),
             Err(message) => *self.error.lock().unwrap() = Some(message),
         }
+    }
+
+    /// Records what a status poll found: `Some((system proxy on, mixed port))`
+    /// when the core answered, `None` when it did not.
+    pub fn note_status(&self, status: Option<(bool, u16)>) {
+        let mut guard = self.guard.lock().unwrap();
+        match status {
+            Some((sys_proxy, port)) => {
+                guard.sys_proxy = sys_proxy;
+                guard.port = port;
+                guard.down_since = None;
+                guard.handled = false;
+            }
+            None => {
+                guard.down_since.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    /// If the core has been gone for a while and left the system proxy
+    /// pointing at its port, turns the system proxy off, so the rest of the
+    /// machine keeps its network. The core turns it back on by itself when it
+    /// next starts, because its saved setting is unchanged. Returns a message
+    /// for the user when it acted.
+    pub fn guard_system_proxy(&self) -> Option<String> {
+        if self.busy.load(Ordering::SeqCst) {
+            return None;
+        }
+        let port = {
+            let mut guard = self.guard.lock().unwrap();
+            let overdue = guard.down_since.is_some_and(|since| since.elapsed() >= GUARD_GRACE);
+            if !overdue || guard.handled || !guard.sys_proxy || guard.port == 0 {
+                return None;
+            }
+            guard.handled = true;
+            guard.port
+        };
+        // The core binary knows how to check and clear the setting; it only
+        // touches a proxy that points at this port.
+        let bin = self.binary()?;
+        let out = Command::new(bin)
+            .args(["sysproxy", "clear", "--port", &port.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        let cleared = out.status.success() && String::from_utf8_lossy(&out.stdout).contains("cleared");
+        cleared.then(|| "内核没有在运行，已先关闭系统代理，避免其他程序断网；内核恢复后会自动重新开启".to_string())
     }
 
     /// Clears the failure count and tries again.
