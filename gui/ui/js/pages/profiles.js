@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { refreshStatus } from '../store.js';
+import { on, refreshStatus, state } from '../store.js';
 import { attempt, busy, confirmButton, emptyState, toast } from '../ui.js';
 import { clear, formatBytes, fullTime, h, relTime } from '../util.js';
 
@@ -129,9 +129,23 @@ export default {
         }
       });
       remove.classList.add('small');
+      const config = state.status?.config;
+      const blocked = profile.active && config?.state === 'blocked';
+      const failed = config?.error?.profile === profile.id ? config.error : null;
+      let badge = null;
+      if (blocked) badge = h('span', { class: 'badge bad', text: '未能载入，正在拒绝所有连接' });
+      else if (profile.active) badge = h('span', { class: 'badge on', text: '使用中' });
+      // A failed update leaves the version before it running; a failed
+      // activation leaves the profile before it running.
+      let failure = null;
+      if (failed) {
+        const after = blocked ? '' : profile.active ? '；仍在使用更新前的版本' : '；仍在使用原来的订阅';
+        failure = h('div', { class: 'profile-usage bad', title: fullTime(failed.time) },
+          h('span', { text: `${relTime(failed.time)}载入失败：${failed.message}${after}` }));
+      }
       return h('div', { class: `list-row profile${profile.active ? ' active' : ''}` },
         h('div', { class: 'profile-main' },
-          h('div', { class: 'profile-name' }, h('span', { text: profile.name }), profile.active && h('span', { class: 'badge on', text: '使用中' })),
+          h('div', { class: 'profile-name' }, h('span', { text: profile.name }), badge),
           h('div', { class: 'profile-meta' },
             h('span', { text: sourceOf(profile) }),
             h('span', { class: 'num', text: `${profile.nodeCount} 个节点` }),
@@ -141,6 +155,7 @@ export default {
               : null,
           ),
           usageRow(profile),
+          failure,
         ),
         // Absent buttons leave an invisible stand-in so the columns line up across rows.
         h('div', { class: 'row-actions' },
@@ -150,14 +165,9 @@ export default {
       );
     }
 
-    async function load() {
-      let list;
-      try {
-        list = await api('GET', '/ferry/profiles');
-      } catch {
-        return;
-      }
-      if (!alive) return;
+    let list = null;
+    function render() {
+      if (!alive || !list) return;
       clear(listEl);
       if (!list.length) {
         listEl.append(emptyState('还没有订阅', '在上面粘贴订阅链接，或者导入一个 Clash 格式的 YAML 文件。'));
@@ -165,10 +175,30 @@ export default {
       }
       listEl.append(...list.map(row));
     }
+
+    async function load() {
+      try {
+        list = await api('GET', '/ferry/profiles');
+      } catch {
+        return;
+      }
+      render();
+    }
     load();
+
+    // A load that failed (or stopped failing) changes what the rows say.
+    let configKey = '';
+    const off = on('status', () => {
+      const config = state.status?.config;
+      const key = JSON.stringify([config?.state, config?.error, state.status?.profile]);
+      if (key === configKey) return;
+      configKey = key;
+      load();
+    });
 
     return () => {
       alive = false;
+      off();
     };
   },
 };

@@ -18,6 +18,9 @@ pub struct Profile {
     pub dns: DnsSection,
     pub tun: TunSection,
     pub proxies: Vec<ProxyConfig>,
+    /// How many entries `proxies:` has in the file, including the ones that
+    /// could not be read at all.
+    pub declared_proxies: usize,
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<String>,
     pub rule_providers: BTreeMap<String, RuleProviderConfig>,
@@ -90,6 +93,10 @@ pub struct GroupConfig {
     pub include_all: bool,
     #[serde(default)]
     pub include_all_proxies: bool,
+    /// Ferry extension: what the group does when it has no usable member,
+    /// `reject` (the default) or `direct`. The user's own setting wins.
+    #[serde(default)]
+    pub on_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,6 +175,7 @@ impl Profile {
             ..Default::default()
         };
 
+        profile.declared_proxies = list(&map, "proxies").len();
         for (i, item) in list(&map, "proxies").iter().enumerate() {
             match ProxyConfig::deserialize(item) {
                 Ok(p) if !p.name.is_empty() => profile.proxies.push(p),
@@ -260,10 +268,14 @@ rules:
         let p = Profile::parse(SAMPLE).unwrap();
         assert_eq!(p.general.mixed_port, Some(7890));
         assert_eq!(p.proxies.len(), 2);
+        assert_eq!(p.declared_proxies, 4, "unreadable entries count as declared");
         assert_eq!(p.proxies[1].port, 443);
         assert_eq!(p.groups.len(), 2);
         assert_eq!(p.groups[1].kind, "url-test");
         assert_eq!(p.groups[1].interval, Some(300));
+        assert_eq!(p.groups[0].on_failure, None);
+        let p2 = Profile::parse("proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT], on-failure: direct}\n").unwrap();
+        assert_eq!(p2.groups[0].on_failure.as_deref(), Some("direct"));
         assert_eq!(p.rules.len(), 4);
         assert_eq!(p.rule_providers["ads"].behavior, "domain");
         assert_eq!(p.dns.nameserver.len(), 2);

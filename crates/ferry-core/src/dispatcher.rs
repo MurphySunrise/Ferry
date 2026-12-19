@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -44,6 +44,11 @@ const UDP_RETRY_AFTER: Duration = Duration::from_secs(3);
 const IDENTIFY_FOR_DISPLAY_MAX: usize = 512;
 /// How long the surviving direction may stay silent after the other one ended.
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
+/// Refused connections are logged once per reason in this long; a program
+/// that keeps retrying would otherwise fill the log with the same line.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(5);
+/// Most distinct refusal reasons remembered for that.
+const REFUSAL_REASONS_MAX: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -80,14 +85,51 @@ impl Mode {
     }
 }
 
+/// What kind of configuration is running. It decides what happens to a
+/// connection that nothing in the configuration speaks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeState {
+    /// No profile is selected, as on a fresh install: the core passes
+    /// everything through directly. This is the one state in which a
+    /// connection no rule matched goes out, and the interface says so.
+    NoProfile,
+    /// A profile is loaded. Only what its rules, its groups or the user say
+    /// may go direct does; a connection no rule matches is refused.
+    Profile,
+    /// There is no valid configuration to run (the first load failed, or
+    /// nothing has been loaded yet). Every connection is refused, in every
+    /// mode, with this reason.
+    Blocked(String),
+}
+
 /// Everything that is replaced as a unit when a profile is (re)loaded.
-#[derive(Default)]
 pub struct Runtime {
     pub registry: Registry,
     pub rules: RuleEngine,
     /// How many of the first rules are the user's own rather than the
     /// subscription's.
     pub custom_rules: usize,
+    pub state: RuntimeState,
+}
+
+impl Runtime {
+    /// A runtime that refuses everything. It has no outbounds at all, so
+    /// nothing in it could carry a connection even by mistake.
+    pub fn blocked(reason: impl Into<String>) -> Runtime {
+        Runtime {
+            registry: Registry::default(),
+            rules: RuleEngine::default(),
+            custom_rules: 0,
+            state: RuntimeState::Blocked(reason.into()),
+        }
+    }
+}
+
+/// Until something is loaded, nothing passes.
+impl Default for Runtime {
+    fn default() -> Self {
+        Runtime::blocked("内核还没有载入配置")
+    }
 }
 
 /// Reverse lookup for the fake-IP pool.
@@ -111,6 +153,10 @@ pub struct Dispatcher {
     /// enter the tunnel by routing, so this means something is steering them
     /// back in: strict mode's firewall rules failing to recognise Ferry.
     pub self_capture: Notify,
+    /// When each refusal reason was last logged, and how many refusals for
+    /// the same reason went unlogged since.
+    refusals: Mutex<HashMap<String, (Instant, u32)>>,
+    refused: AtomicU64,
 }
 
 struct Route {
@@ -118,6 +164,23 @@ struct Route {
     chains: Vec<String>,
     rule: String,
     payload: String,
+    /// Set when the exit is DIRECT only by a group's failure policy: why.
+    fallback: Option<String>,
+}
+
+/// A connection that is not carried, and why. This is not the user's own
+/// REJECT, which is a route like any other: it is the configuration having
+/// nothing usable for the connection.
+struct Refusal {
+    /// For the user; refusals with the same reason share one log line.
+    reason: String,
+    /// The rule that sent the connection there, if one did.
+    rule: Option<String>,
+}
+
+enum Decision {
+    Go(Route),
+    Refuse(Refusal),
 }
 
 impl Dispatcher {
@@ -128,7 +191,15 @@ impl Dispatcher {
             stats,
             mode: AtomicU8::new(Mode::Rule as u8),
             self_capture: Notify::new(),
+            refusals: Mutex::new(HashMap::new()),
+            refused: AtomicU64::new(0),
         }
+    }
+
+    /// How many connections (and UDP packets) were refused because the
+    /// configuration had nothing usable for them.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
     }
 
     pub fn mode(&self) -> Mode {
@@ -155,18 +226,30 @@ impl Dispatcher {
         }
     }
 
-    async fn route(&self, rt: &Runtime, session: &mut Session) -> Option<Route> {
-        let fixed = |name: &str, label: &str| {
-            rt.registry.resolve(name).map(|(node, chains)| Route {
-                node,
-                chains,
-                rule: label.to_string(),
-                payload: String::new(),
-            })
+    /// Decides where a connection goes. Every way to a direct connection in
+    /// here is one the user asked for: direct mode, a rule or a group member
+    /// naming DIRECT, a group's failure policy, or having no profile at all.
+    /// Whatever else cannot be routed is refused.
+    async fn route(&self, rt: &Runtime, session: &mut Session) -> Decision {
+        if let RuntimeState::Blocked(why) = &rt.state {
+            return Decision::Refuse(Refusal { reason: format!("没有可用的配置：{why}"), rule: None });
+        }
+        let to = |name: &str, kind: &str, payload: &str| match rt.registry.route(name) {
+            Ok(resolved) => Decision::Go(Route {
+                node: resolved.node,
+                chains: resolved.chain,
+                rule: kind.to_string(),
+                payload: payload.to_string(),
+                fallback: resolved.fallback.map(|f| f.reason),
+            }),
+            Err(failure) => Decision::Refuse(Refusal {
+                reason: failure.reason,
+                rule: Some(if payload.is_empty() { format!("{kind} → {name}") } else { format!("{kind}({payload}) → {name}") }),
+            }),
         };
         match self.mode() {
-            Mode::Direct => return fixed("DIRECT", "Direct"),
-            Mode::Global => return fixed(GLOBAL, "Global").or_else(|| fixed("DIRECT", "Global")),
+            Mode::Direct => return to("DIRECT", "Direct", ""),
+            Mode::Global => return to(GLOBAL, "Global", ""),
             Mode::Rule => {}
         }
 
@@ -205,11 +288,64 @@ impl Dispatcher {
         match hit {
             Some(index) => {
                 let rule = rt.rules.rule(index);
-                let (node, chains) = rt.registry.resolve(&rule.target)?;
-                Some(Route { node, chains, rule: rule.kind.to_string(), payload: rule.payload.clone() })
+                to(&rule.target, &rule.kind, &rule.payload)
             }
-            None => fixed("DIRECT", "Match"),
+            // Nothing speaks for this connection. Without a profile the core
+            // is a pass-through; with one, a connection the profile says
+            // nothing about does not get out on its own.
+            None => match rt.state {
+                RuntimeState::NoProfile => to("DIRECT", "Match", ""),
+                _ => Decision::Refuse(Refusal {
+                    reason: "没有规则匹配，配置里也没有兜底的 MATCH 规则".to_string(),
+                    rule: None,
+                }),
+            },
         }
+    }
+
+    /// Counts a refusal and says whether to log it now: `Some(n)` at most
+    /// once per reason every few seconds, with `n` the refusals for that
+    /// reason that went unlogged since the last line.
+    fn note_refusal(&self, reason: &str, now: Instant) -> Option<u32> {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        let mut seen = self.refusals.lock();
+        if seen.len() >= REFUSAL_REASONS_MAX && !seen.contains_key(reason) {
+            seen.retain(|_, (at, _)| now.duration_since(*at) < REFUSAL_LOG_EVERY);
+            if seen.len() >= REFUSAL_REASONS_MAX {
+                seen.clear();
+            }
+        }
+        match seen.get_mut(reason) {
+            Some((at, unlogged)) if now.duration_since(*at) < REFUSAL_LOG_EVERY => {
+                *unlogged += 1;
+                None
+            }
+            Some((at, unlogged)) => {
+                *at = now;
+                Some(std::mem::take(unlogged))
+            }
+            None => {
+                seen.insert(reason.to_string(), (now, 0));
+                Some(0)
+            }
+        }
+    }
+
+    /// Logs a refused connection with its reason.
+    fn report_refusal(&self, session: &Session, target: &Target, refusal: &Refusal) {
+        let Some(unlogged) = self.note_refusal(&refusal.reason, Instant::now()) else { return };
+        let rule = refusal.rule.as_ref().map(|r| format!("（规则 {r}）")).unwrap_or_default();
+        let more = match unlogged {
+            0 => String::new(),
+            n => format!("；此前另有 {n} 个连接因同样原因被拒绝"),
+        };
+        warn!(
+            "[{}] {} → {} 已拒绝：{}{rule}{more}",
+            session.network.as_str().to_ascii_uppercase(),
+            session.source,
+            target,
+            refusal.reason
+        );
     }
 
     /// Finds out which program is behind the session: for rules that route by
@@ -309,6 +445,10 @@ impl Dispatcher {
             (Some(name), None) => format!("{} [{name}]", session.source),
             (None, _) => session.source.to_string(),
         };
+        let via = match &route.fallback {
+            Some(why) => format!("{via}（{why}，按失败策略直连）"),
+            None => via,
+        };
         info!(
             "[{}] {} → {}  规则 {}  经由 {}",
             session.network.as_str().to_ascii_uppercase(),
@@ -345,9 +485,12 @@ impl InboundHandler for Dispatcher {
                 stream = Box::new(crate::inbound::Prefixed { prefix, inner: stream });
             }
         }
-        let Some(route) = self.route(&rt, &mut session).await else {
-            warn!("[TCP] {} → {} 找不到可用的出口", session.source, session.target);
-            return;
+        let route = match self.route(&rt, &mut session).await {
+            Decision::Go(route) => route,
+            Decision::Refuse(refusal) => {
+                self.report_refusal(&session, &session.target, &refusal);
+                return;
+            }
         };
         Self::log_route(&session, &route);
         if route.node.outbound.kind() == "Reject" {
@@ -421,7 +564,13 @@ impl InboundHandler for Dispatcher {
             packet_session.network = Network::Udp;
             packet_session.target = out_target.clone();
             let rt = self.runtime.load_full();
-            let Some(route) = self.route(&rt, &mut packet_session).await else { continue };
+            let route = match self.route(&rt, &mut packet_session).await {
+                Decision::Go(route) => route,
+                Decision::Refuse(refusal) => {
+                    self.report_refusal(&packet_session, &out_target, &refusal);
+                    continue;
+                }
+            };
             if route.node.outbound.kind() == "Reject" {
                 continue;
             }
@@ -706,13 +855,13 @@ mod tests {
         registry.add_group(Group::new("PROXY", GroupKind::Selector, vec!["node-a".into(), "node-b".into()]));
         registry.add_group(Group::new(GLOBAL, GroupKind::Selector, vec!["node-b".into(), "DIRECT".into()]));
         let lines: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
-        let (rules, skipped) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
-        assert!(skipped.is_empty());
+        let (rules, report) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
+        assert!(report.skipped.is_empty());
         let d = Dispatcher::new(
             Names { resolver: Arc::new(SystemResolver), fake: Some(Arc::new(OneFake)) },
             Arc::new(Stats::default()),
         );
-        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0 }));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0, state: RuntimeState::Profile }));
         Arc::new(d)
     }
 
@@ -864,7 +1013,7 @@ mod tests {
             Names { resolver: Arc::new(SystemResolver), fake: None },
             Arc::new(Stats::default()),
         ));
-        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0 }));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0, state: RuntimeState::Profile }));
 
         let (app_tx, outgoing) = tokio::sync::mpsc::unbounded_channel();
         let (incoming, mut app_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1013,5 +1162,217 @@ mod tests {
         // and tools on this machine do connect to the proxy from this process.
         let got = exchange(&d, mine, Target::domain("other.test", 80), b"hi").await;
         assert_eq!(got, b"DIRECT|other.test:80|hi");
+    }
+
+    // ---------------------------------------------------------- fail closed
+
+    /// A registry of echo outbounds: DIRECT, REJECT and two proxy nodes.
+    fn echo_registry() -> Registry {
+        let mut registry = Registry::default();
+        for n in ["DIRECT", "REJECT", "node-a", "node-b"] {
+            registry.add_node(Arc::new(Echo(n)));
+        }
+        registry
+    }
+
+    fn dispatcher_of(registry: Registry, rules: &[&str], state: RuntimeState) -> Arc<Dispatcher> {
+        let lines: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
+        let (rules, _) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
+        let d = Dispatcher::new(Names { resolver: Arc::new(SystemResolver), fake: None }, Arc::new(Stats::default()));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0, state }));
+        Arc::new(d)
+    }
+
+    #[tokio::test]
+    async fn nothing_is_carried_before_a_configuration_is_loaded_or_when_it_is_blocked() {
+        // A dispatcher that was never given a runtime.
+        let fresh = Arc::new(Dispatcher::new(
+            Names { resolver: Arc::new(SystemResolver), fake: None },
+            Arc::new(Stats::default()),
+        ));
+        assert!(matches!(fresh.runtime.load().state, RuntimeState::Blocked(_)));
+        for mode in [Mode::Rule, Mode::Global, Mode::Direct] {
+            fresh.set_mode(mode);
+            assert_eq!(talk(&fresh, Target::domain("any.test", 80)).await, "", "{mode:?}");
+        }
+        assert_eq!(fresh.refused(), 3);
+
+        // Blocked refuses even with outbounds present, in every mode.
+        let mut runtime = Runtime::blocked("测试");
+        runtime.registry = echo_registry();
+        runtime.registry.add_group(Group::new(GLOBAL, GroupKind::Selector, vec!["DIRECT".into()]));
+        let d = dispatcher_of(Registry::default(), &[], RuntimeState::Profile);
+        d.runtime.store(Arc::new(runtime));
+        for mode in [Mode::Rule, Mode::Global, Mode::Direct] {
+            d.set_mode(mode);
+            assert_eq!(talk(&d, Target::domain("any.test", 80)).await, "", "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_no_rule_matches_is_refused_unless_there_is_no_profile() {
+        let rules = ["DOMAIN-SUFFIX,direct.test,DIRECT", "DOMAIN-SUFFIX,proxied.test,node-a"];
+        // With a profile loaded, what no rule speaks for does not get out.
+        let d = dispatcher_of(echo_registry(), &rules, RuntimeState::Profile);
+        assert_eq!(talk(&d, Target::domain("unlisted.test", 80)).await, "");
+        assert_eq!(talk(&d, Target::from_host_port("8.8.8.8", 53)).await, "");
+        assert_eq!(d.refused(), 2);
+        // The rules the user wrote still do what they say, DIRECT included.
+        assert_eq!(talk(&d, Target::domain("a.direct.test", 80)).await, "DIRECT|a.direct.test:80|ping");
+        assert_eq!(talk(&d, Target::domain("a.proxied.test", 80)).await, "node-a|a.proxied.test:80|ping");
+        assert_eq!(d.refused(), 2);
+
+        // Without a profile the core is a pass-through, as on a fresh install.
+        let d = dispatcher_of(echo_registry(), &["DOMAIN-SUFFIX,blocked.test,REJECT"], RuntimeState::NoProfile);
+        assert_eq!(talk(&d, Target::domain("unlisted.test", 80)).await, "DIRECT|unlisted.test:80|ping");
+        assert_eq!(talk(&d, Target::domain("blocked.test", 80)).await, "");
+        assert_eq!(d.refused(), 0, "the user's own REJECT is a route, not a failure");
+    }
+
+    #[tokio::test]
+    async fn a_rule_whose_policy_is_missing_or_unusable_refuses_instead_of_falling_through() {
+        let mut registry = echo_registry();
+        registry.add_unavailable("hy2-node", "hysteria2 协议暂不支持");
+        registry.add_group(Group::new("EMPTY", GroupKind::Selector, vec![]));
+        let d = dispatcher_of(
+            registry,
+            &[
+                "DOMAIN-SUFFIX,gone.test,NOWHERE",
+                "DOMAIN-SUFFIX,hy2.test,hy2-node",
+                "DOMAIN-SUFFIX,empty.test,EMPTY",
+                "MATCH,DIRECT",
+            ],
+            RuntimeState::Profile,
+        );
+        // Each of these would have reached MATCH,DIRECT had its rule been dropped.
+        for name in ["www.gone.test", "www.hy2.test", "www.empty.test"] {
+            assert_eq!(talk(&d, Target::domain(name, 443)).await, "", "{name}");
+        }
+        assert_eq!(d.refused(), 3);
+        // The catch-all the user wrote still catches everything else.
+        assert_eq!(talk(&d, Target::domain("other.test", 443)).await, "DIRECT|other.test:443|ping");
+
+        // Global mode goes where GLOBAL points and nowhere else.
+        let mut registry = echo_registry();
+        registry.add_group(Group::new("EMPTY", GroupKind::Selector, vec![]));
+        registry.add_group(Group::new(GLOBAL, GroupKind::Selector, vec!["EMPTY".into(), "DIRECT".into()]));
+        let d = dispatcher_of(registry, &["MATCH,DIRECT"], RuntimeState::Profile);
+        d.set_mode(Mode::Global);
+        assert_eq!(talk(&d, Target::domain("other.test", 443)).await, "", "no silent DIRECT behind GLOBAL");
+        // A registry without GLOBAL at all: the same.
+        let d = dispatcher_of(echo_registry(), &["MATCH,DIRECT"], RuntimeState::Profile);
+        d.set_mode(Mode::Global);
+        assert_eq!(talk(&d, Target::domain("other.test", 443)).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_failing_group_refuses_or_goes_direct_as_its_policy_says() {
+        use crate::proxies::{OnFailure, PolicySource};
+        let mut registry = echo_registry();
+        registry.add_group(Group::new("EMPTY", GroupKind::UrlTest, vec![]));
+        registry.add_group(Group::new("PROXY", GroupKind::Selector, vec!["EMPTY".into(), "node-a".into()]));
+        let d = dispatcher_of(registry, &["MATCH,PROXY"], RuntimeState::Profile);
+        let target = || Target::domain("site.test", 443);
+        assert_eq!(talk(&d, target()).await, "", "refused by default");
+
+        let rt = d.runtime.load_full();
+        rt.registry.group("EMPTY").unwrap().set_on_failure(OnFailure::Direct, PolicySource::User);
+        assert_eq!(talk(&d, target()).await, "DIRECT|site.test:443|ping", "direct only by the user's policy");
+        rt.registry.group("EMPTY").unwrap().set_on_failure(OnFailure::Reject, PolicySource::User);
+        assert_eq!(talk(&d, target()).await, "");
+        // The enclosing group's policy catches a failure of the member it selected.
+        rt.registry.group("PROXY").unwrap().set_on_failure(OnFailure::Direct, PolicySource::User);
+        assert_eq!(talk(&d, target()).await, "DIRECT|site.test:443|ping");
+        rt.registry.group("PROXY").unwrap().set_on_failure(OnFailure::Reject, PolicySource::User);
+        // Selecting a member that works needs no policy.
+        assert!(rt.registry.group("PROXY").unwrap().select("node-a"));
+        assert_eq!(talk(&d, target()).await, "node-a|site.test:443|ping");
+    }
+
+    /// A proxy node whose server cannot be reached.
+    struct Unreachable;
+
+    #[async_trait]
+    impl Outbound for Unreachable {
+        fn name(&self) -> &str {
+            "down"
+        }
+        fn kind(&self) -> &'static str {
+            "Shadowsocks"
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_cannot_be_reached_fails_the_connection_without_retrying_direct() {
+        let mut registry = echo_registry();
+        registry.add_node(Arc::new(Unreachable));
+        registry.add_group(Group::new("PROXY", GroupKind::Selector, vec!["down".into(), "DIRECT".into()]));
+        let d = dispatcher_of(registry, &["MATCH,PROXY"], RuntimeState::Profile);
+        assert_eq!(talk(&d, Target::domain("site.test", 443)).await, "", "the chosen node is down: no data, no DIRECT");
+        assert_eq!(d.refused(), 0, "a failed dial is not a routing refusal");
+        assert_eq!(d.stats.count(), 0);
+        // DIRECT is used when the user selects it, and only then.
+        d.runtime.load().registry.group("PROXY").unwrap().select("DIRECT");
+        assert_eq!(talk(&d, Target::domain("site.test", 443)).await, "DIRECT|site.test:443|ping");
+    }
+
+    #[test]
+    fn refusals_are_logged_once_per_reason_every_few_seconds() {
+        let d = dispatcher_of(echo_registry(), &[], RuntimeState::Profile);
+        let start = Instant::now();
+        assert_eq!(d.note_refusal("甲", start), Some(0), "the first one is logged");
+        for i in 1..=40 {
+            assert_eq!(d.note_refusal("甲", start + Duration::from_millis(i * 100)), None);
+        }
+        assert_eq!(d.note_refusal("乙", start + Duration::from_secs(1)), Some(0), "another reason has its own line");
+        assert_eq!(d.note_refusal("甲", start + REFUSAL_LOG_EVERY), Some(40), "then one line says how many more");
+        assert_eq!(d.note_refusal("甲", start + REFUSAL_LOG_EVERY * 2), Some(0));
+        assert_eq!(d.refused(), 44);
+        // The memory of reasons is bounded.
+        for i in 0..(REFUSAL_REASONS_MAX * 3) {
+            d.note_refusal(&format!("原因 {i}"), start + REFUSAL_LOG_EVERY * 3);
+        }
+        assert!(d.refusals.lock().len() <= REFUSAL_REASONS_MAX);
+    }
+
+    #[tokio::test]
+    async fn udp_packets_with_no_usable_route_are_dropped_not_sent_direct() {
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = Registry::default();
+        registry.add_node(Arc::new(FlakyUdp { opened: opened.clone() })); // named DIRECT
+        registry.add_group(Group::new("EMPTY", GroupKind::Selector, vec![]));
+        let lines = ["DST-PORT,53,DIRECT".to_string(), "DST-PORT,443,EMPTY".to_string()];
+        let (rules, _) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
+        let d = Arc::new(Dispatcher::new(
+            Names { resolver: Arc::new(SystemResolver), fake: None },
+            Arc::new(Stats::default()),
+        ));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0, state: RuntimeState::Profile }));
+
+        let (app_tx, outgoing) = tokio::sync::mpsc::unbounded_channel();
+        let (incoming, mut app_rx) = tokio::sync::mpsc::unbounded_channel();
+        let assoc = TestAssoc { outgoing: tokio::sync::Mutex::new(outgoing), incoming };
+        let session =
+            Session::new(Network::Udp, InboundKind::Socks5, "127.0.0.1:40000".parse().unwrap(), Target::from_host_port("9.9.9.9", 443));
+        let d2 = d.clone();
+        let task = tokio::spawn(async move { d2.handle_udp(Box::new(assoc), session).await });
+
+        // To the empty group (443) and to a port no rule covers (5000): dropped.
+        for target in [Target::from_host_port("9.9.9.9", 443), Target::from_host_port("9.9.9.9", 5000)] {
+            app_tx.send((bytes::Bytes::from_static(b"x"), target)).unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(150), app_rx.recv()).await.is_err());
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 0, "no direct socket was opened for them");
+        assert_eq!(d.refused(), 2);
+        // The rule that says DIRECT works on the same association.
+        app_tx.send((bytes::Bytes::from_static(b"y"), Target::from_host_port("9.9.9.9", 53))).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), app_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(reply, b"y");
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        drop(app_tx);
+        task.await.unwrap();
     }
 }

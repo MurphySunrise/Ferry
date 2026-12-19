@@ -237,6 +237,20 @@ impl ProfileStore {
         info: &SubscriptionInfo,
     ) -> Result<ProfileMeta> {
         let parsed = validate(content)?;
+        self.add_checked(name, url, content, info, parsed.proxies.len())
+    }
+
+    /// Stores `content` as a new profile without looking inside it. For a
+    /// caller that has already parsed and checked it, which is the only way
+    /// to be sure the file is written exactly when it is good.
+    pub fn add_checked(
+        &self,
+        name: Option<String>,
+        url: Option<String>,
+        content: &str,
+        info: &SubscriptionInfo,
+        node_count: usize,
+    ) -> Result<ProfileMeta> {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let name = name
             .map(|n| n.trim().to_string())
@@ -249,7 +263,7 @@ impl ProfileStore {
             name,
             url,
             updated_at: now_rfc3339(),
-            node_count: parsed.proxies.len(),
+            node_count,
             usage: info.usage.clone(),
             update_interval_hours: info.update_interval_hours,
         };
@@ -263,11 +277,26 @@ impl ProfileStore {
     /// Replaces the content of an existing profile.
     pub fn replace(&self, id: &str, content: &str, info: &SubscriptionInfo) -> Result<ProfileMeta> {
         let parsed = validate(content)?;
+        self.replace_checked(id, content, info, parsed.proxies.len())
+    }
+
+    /// Replaces the content of an existing profile without looking inside
+    /// it; see [`add_checked`]. The file is replaced in one step: a reader
+    /// sees the old content or the new, never a mixture.
+    ///
+    /// [`add_checked`]: ProfileStore::add_checked
+    pub fn replace_checked(
+        &self,
+        id: &str,
+        content: &str,
+        info: &SubscriptionInfo,
+        node_count: usize,
+    ) -> Result<ProfileMeta> {
         let mut index = self.index.lock();
         let meta = index.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
         fsutil::write_private(&self.path(id), content.as_bytes())?;
         meta.updated_at = now_rfc3339();
-        meta.node_count = parsed.proxies.len();
+        meta.node_count = node_count;
         // A server that stops sending the headers keeps the last known values.
         if info.usage.is_some() {
             meta.usage = info.usage.clone();
@@ -294,7 +323,7 @@ impl ProfileStore {
 }
 
 /// A profile must parse and must contain something to route with.
-fn validate(content: &str) -> Result<Profile> {
+pub fn validate(content: &str) -> Result<Profile> {
     let parsed = Profile::parse(content)?;
     if parsed.proxies.is_empty() && parsed.groups.is_empty() && parsed.rules.is_empty() {
         bail!("内容里没有节点、代理组或规则，不像是 Clash 格式的订阅");

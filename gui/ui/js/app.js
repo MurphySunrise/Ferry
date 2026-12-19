@@ -76,14 +76,32 @@ const retryButton = h('button', {
     refreshStatus();
   },
 });
+const profilesButton = h('button', { class: 'btn small', type: 'button', text: '去订阅页', hidden: true, onClick: () => go('profiles') });
 bannerEl.append(bannerText);
 if (tauri) bannerEl.append(retryButton);
+bannerEl.append(profilesButton);
 
 async function renderLink() {
   const ok = state.connected;
   dot.className = `dot ${ok ? 'on' : ok === false ? 'bad' : ''}`;
   linkText.textContent = ok ? '内核运行中' : ok === false ? '内核未连接' : '正在连接…';
-  bannerEl.hidden = ok !== false;
+  // A core that runs without a valid configuration refuses every connection.
+  // That is never to look like an ordinary running state, on any page.
+  const config = ok ? state.status?.config : null;
+  const blocked = config?.state === 'blocked';
+  if (blocked) {
+    dot.className = 'dot bad';
+    linkText.textContent = '内核在拒绝所有连接';
+  }
+  bannerEl.hidden = ok !== false && !blocked;
+  bannerEl.classList.toggle('bad', blocked);
+  retryButton.hidden = blocked;
+  profilesButton.hidden = !blocked;
+  if (blocked) {
+    const held = [config.held?.sysProxy && '系统代理', config.held?.tun && 'TUN'].filter(Boolean);
+    bannerText.textContent = `没有可用的配置，所有连接都会被拒绝：${config.reason || '原因未知'}${held.length ? `。${held.join('和')}已暂缓开启，配置恢复后自动开启` : ''}`;
+    return;
+  }
   if (ok === false) {
     let detail = '';
     if (tauri) {

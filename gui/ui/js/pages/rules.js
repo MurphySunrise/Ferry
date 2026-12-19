@@ -37,7 +37,7 @@ export default {
     function showSkipped(skipped) {
       note.classList.toggle('bad', skipped.length > 0);
       note.textContent = skipped.length
-        ? `已保存，但有 ${skipped.length} 条在当前订阅下没有生效：\n${skipped.join('\n')}`
+        ? `已保存，但有 ${skipped.length} 条不会照写的那样生效（看不懂的不会匹配；目标用不了的，命中的连接会被拒绝，不会改为直连）：\n${skipped.join('\n')}`
         : HINT;
     }
     async function openEditor() {
@@ -65,7 +65,7 @@ export default {
         const data = await api('PUT', '/ferry/rules', { rules: text.value.split('\n') });
         const skipped = data?.skipped || [];
         showSkipped(skipped);
-        toast(skipped.length ? `已保存，${skipped.length} 条没有生效` : '自定义规则已保存', skipped.length ? 'error' : 'info');
+        toast(skipped.length ? `已保存，${skipped.length} 条有问题` : '自定义规则已保存', skipped.length ? 'error' : 'info');
         await load();
       } catch (e) {
         toast(e.message || '保存失败', 'error');
@@ -95,7 +95,9 @@ export default {
           h('div', { class: 'cell c-index num muted', text: String(rule.index) }),
           h('div', { class: 'cell c-type' }, rule.type, rule.custom ? h('span', { class: 'badge on', text: '自定义' }) : null),
           h('div', { class: 'cell c-payload', text: rule.payload || '—', title: rule.payload }),
-          h('div', { class: 'cell c-proxy', text: rule.proxy, title: rule.proxy }),
+          rule.refuses
+            ? h('div', { class: 'cell c-proxy refuses', text: `${rule.proxy}（拒绝）`, title: `${rule.refuses}：命中这条规则的连接会被拒绝` })
+            : h('div', { class: 'cell c-proxy', text: rule.proxy, title: rule.proxy }),
         ));
       }
       windowEl.replaceChildren(...rows);
@@ -117,8 +119,8 @@ export default {
       try {
         const data = await api('GET', '/rules');
         all = (data.rules || []).map((r, i) => ({
-          index: i + 1, type: r.type, payload: r.payload || '', proxy: r.proxy, custom: !!r.custom,
-          search: `${r.type} ${r.payload} ${r.proxy}${r.custom ? ' 自定义' : ''}`.toLowerCase(),
+          index: i + 1, type: r.type, payload: r.payload || '', proxy: r.proxy, custom: !!r.custom, refuses: r.refuses || '',
+          search: `${r.type} ${r.payload} ${r.proxy}${r.custom ? ' 自定义' : ''}${r.refuses ? ' 拒绝 不可用' : ''}`.toLowerCase(),
         }));
       } catch {
         all = [];

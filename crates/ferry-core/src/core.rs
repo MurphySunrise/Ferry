@@ -15,16 +15,17 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+#[cfg(feature = "full")]
 use crate::config::Profile;
-use crate::dispatcher::{Dispatcher, Mode, Names, Runtime};
+use crate::dispatcher::{Dispatcher, Mode, Names, Runtime, RuntimeState};
 use crate::geoip::GeoIp;
 use crate::inbound::{self, MixedListener};
-use crate::loader::{self, LoadContext, PendingSet};
+use crate::loader::{self, LoadContext, Loaded, PendingSet};
 use crate::logbus::LogBus;
 use crate::profiles::{download_any, download_any_with_info, ProfileMeta, ProfileStore, SubscriptionInfo};
-use crate::proxies::{Group, GroupKind};
+use crate::proxies::{Group, GroupKind, OnFailure, PolicySource};
 use crate::stats::Stats;
-use crate::{fsutil, sysproxy};
+use crate::fsutil;
 
 pub const DEFAULT_API_ADDR: &str = "127.0.0.1:9790";
 
@@ -52,6 +53,10 @@ pub struct Settings {
     pub auto_update: bool,
     /// Profile id -> group name -> chosen member.
     pub selected: HashMap<String, HashMap<String, String>>,
+    /// Profile id -> group name -> what the group does when it has no usable
+    /// member: `reject` or `direct`. Absent means the profile's own
+    /// `on-failure`, else `reject`.
+    pub on_failure: HashMap<String, HashMap<String, String>>,
 }
 
 impl Default for Settings {
@@ -68,6 +73,7 @@ impl Default for Settings {
             active_profile: None,
             auto_update: true,
             selected: HashMap::new(),
+            on_failure: HashMap::new(),
         }
     }
 }
@@ -91,6 +97,35 @@ pub struct TunStatus {
     /// Why strict mode switched itself off, if it did.
     #[serde(rename = "strictError", skip_serializing_if = "Option::is_none")]
     pub strict_error: Option<String>,
+}
+
+/// A load that failed while the configuration before it kept running.
+#[derive(Clone, Debug, Serialize)]
+pub struct LoadError {
+    /// The profile that was being loaded, if it has an id yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub message: String,
+    pub time: String,
+}
+
+/// Where a configuration to build comes from.
+enum Source<'a> {
+    /// No profile: the pass-through configuration.
+    None,
+    /// The stored profile with this id.
+    Stored(&'a str),
+    /// Profile text that is not stored yet: a new import (no id), or the
+    /// new content of the profile with this id.
+    Text { id: Option<&'a str>, text: &'a str },
+}
+
+/// A complete configuration, built and checked, that is not running yet.
+struct Prepared {
+    loaded: Loaded,
+    /// Where the profile wants its GeoIP database from.
+    geox: Option<String>,
+    node_count: usize,
 }
 
 #[derive(Debug)]
@@ -141,6 +176,16 @@ pub struct Core {
     tun_status: Mutex<TunStatus>,
     /// The user's own rules that the last load could not use, with reasons.
     custom_skipped: Mutex<Vec<String>>,
+    /// The last load that failed; cleared by the next one that succeeds.
+    load_error: Mutex<Option<LoadError>>,
+    /// The saved settings ask for the system proxy (or TUN), but it was not
+    /// turned on because there is no valid configuration to send traffic
+    /// through. It is turned on when one loads.
+    held_sysproxy: AtomicBool,
+    held_tun: AtomicBool,
+    /// What `system_proxy` was asked to do, in order. Tests read it.
+    #[cfg(test)]
+    system_proxy_calls: Mutex<Vec<Option<u16>>>,
     /// Why strict mode switched itself off; cleared when it is turned on again.
     strict_error: Mutex<Option<String>>,
     #[cfg(feature = "full")]
@@ -275,6 +320,11 @@ impl Core {
             logs,
             profiles,
             custom_skipped: Mutex::new(Vec::new()),
+            load_error: Mutex::new(None),
+            held_sysproxy: AtomicBool::new(false),
+            held_tun: AtomicBool::new(false),
+            #[cfg(test)]
+            system_proxy_calls: Mutex::new(Vec::new()),
             strict_error: Mutex::new(None),
             tun_status: Mutex::new(TunStatus {
                 enabled: want_tun,
@@ -313,9 +363,14 @@ impl Core {
             }
         }
 
+        // There is no earlier configuration to keep when the very first load
+        // fails. Running without one must not mean running open: the core
+        // then refuses every connection, and does not take over the system's
+        // network (below) even though the saved settings ask for it.
         if let Err(e) = core.apply_profile(active, false).await {
-            error!("载入订阅失败，先以全部直连运行：{}", e.message());
-            let _ = core.apply_profile(None, false).await;
+            let reason = format!("启动时订阅没能载入（{}）", e.message());
+            error!("{reason}。所有连接都会被拒绝，系统代理和 TUN 不会自动开启；请更新、更换或删除这个订阅");
+            core.block(reason);
         }
         core.restart_listener().await;
         tokio::spawn(auto_update(core.clone()));
@@ -324,6 +379,8 @@ impl Core {
         tokio::spawn(keep_tun_up(core.clone()));
         #[cfg(feature = "full")]
         tokio::spawn(watch_self_capture(core.clone()));
+        // Both calls hold back by themselves while the core is blocked: the
+        // wish stays saved and is acted on once a configuration loads.
         if want_sysproxy {
             if let Err(e) = core.set_sysproxy(true).await {
                 warn!("恢复系统代理失败：{}", e.message());
@@ -395,10 +452,31 @@ impl Core {
             let head: String = long.chars().take(40).collect();
             return Err(CoreError::BadRequest(format!("这条规则太长了：{head}…")));
         }
-        self.update_settings(|s| s.custom_rules = lines);
+        // The configuration with the new rules is built first; the rules are
+        // saved and take effect together, or not at all.
+        let _guard = self.reload_lock.lock().await;
         let active = self.active_profile();
-        self.apply_profile(active, false).await?;
-        Ok(self.custom_skipped.lock().clone())
+        let source = match &active {
+            Some(id) => Source::Stored(id),
+            None => Source::None,
+        };
+        match self.prepare(source, Some(&lines)) {
+            Ok(prepared) => {
+                self.update_settings(|s| s.custom_rules = lines);
+                self.commit(active, prepared, false);
+                Ok(self.custom_skipped.lock().clone())
+            }
+            Err(e) if self.blocked().is_some() => {
+                // Nothing is running that the new rules could replace. Keep
+                // them for when a configuration loads.
+                self.update_settings(|s| s.custom_rules = lines);
+                Err(CoreError::BadRequest(format!("规则已保存，但当前没有可用的配置，它们还没有生效：{}", e.message())))
+            }
+            Err(e) => {
+                self.note_load_failure(active, &e);
+                Err(e)
+            }
+        }
     }
 
     pub fn set_auto_update(&self, enable: bool) {
@@ -430,7 +508,7 @@ impl Core {
             return Err(CoreError::Internal(e));
         }
         if self.sysproxy_on.load(Ordering::Relaxed) {
-            sysproxy::enable(self.mixed_port()).await?;
+            self.system_proxy(Some(self.mixed_port())).await?;
         }
         Ok(())
     }
@@ -509,33 +587,57 @@ impl Core {
         slot.clone()
     }
 
-    /// Loads profile `id` (or an empty all-direct configuration for `None`)
-    /// and makes it the running one.
-    pub async fn apply_profile(self: &Arc<Self>, id: Option<String>, close_connections: bool) -> CoreResult<()> {
-        let _guard = self.reload_lock.lock().await;
-        let profile = match &id {
-            Some(id) => {
+    /// Builds the complete configuration for `source` and checks it, without
+    /// touching anything that is running or stored. `rules` stands in for
+    /// the user's own rules when they are the thing being changed.
+    ///
+    /// It fails when the text is not a profile, and when the profile could
+    /// carry nothing at all (see `Loaded::blocking`). Everything short of
+    /// that loads, with what cannot be routed refused and reported.
+    fn prepare(&self, source: Source<'_>, rules: Option<&[String]>) -> CoreResult<Prepared> {
+        let (id, text) = match source {
+            Source::None => (None, None),
+            Source::Stored(id) => {
                 let text = self.profiles.read(id).map_err(|e| CoreError::NotFound(format!("{e:#}")))?;
-                Profile::parse(&text).map_err(|e| CoreError::BadRequest(format!("{e:#}")))?
+                (Some(id), Some(std::borrow::Cow::Owned(text)))
             }
-            None => Profile::default(),
+            Source::Text { id, text } => (id, Some(std::borrow::Cow::Borrowed(text))),
         };
-        let selected = id
-            .as_ref()
-            .and_then(|id| self.settings.lock().selected.get(id).cloned())
-            .unwrap_or_default();
-        let extra_rules = self.settings.lock().custom_rules.clone();
-        let loaded = loader::load(
-            &profile,
-            &LoadContext {
-                dir: &self.dir,
-                dialer: self.dialer(),
-                geoip: self.geoip(),
-                selected: &selected,
-                extra_rules: &extra_rules,
-            },
-        );
-        *self.custom_skipped.lock() = loaded.custom_skipped.clone();
+        let (selected, on_failure, saved_rules) = {
+            let settings = self.settings.lock();
+            let of = |map: &HashMap<String, HashMap<String, String>>| {
+                id.and_then(|id| map.get(id).cloned()).unwrap_or_default()
+            };
+            let rules = if rules.is_some() { Vec::new() } else { settings.custom_rules.clone() };
+            (of(&settings.selected), of(&settings.on_failure), rules)
+        };
+        let ctx = LoadContext {
+            dir: &self.dir,
+            dialer: self.dialer(),
+            geoip: self.geoip(),
+            selected: &selected,
+            extra_rules: rules.unwrap_or(&saved_rules),
+            on_failure: &on_failure,
+        };
+        let Some(text) = text else {
+            return Ok(Prepared { loaded: loader::passthrough(&ctx), geox: None, node_count: 0 });
+        };
+        let profile = crate::profiles::validate(&text)
+            .map_err(|e| CoreError::BadRequest(explain_profile_error(&text, &e)))?;
+        let loaded = loader::load(&profile, &ctx);
+        if let Some(why) = &loaded.blocking {
+            return Err(CoreError::BadRequest(why.clone()));
+        }
+        Ok(Prepared { loaded, geox: profile.geox_url.mmdb.clone(), node_count: profile.proxies.len() })
+    }
+
+    /// Makes a prepared configuration the running one. The router sees the
+    /// old configuration or the new, whole, never a mixture: the swap is a
+    /// single pointer store. Nothing in here can fail. The caller holds
+    /// `reload_lock`.
+    fn commit(self: &Arc<Self>, id: Option<String>, prepared: Prepared, close_connections: bool) {
+        let Prepared { loaded, geox, .. } = prepared;
+        *self.custom_skipped.lock() = loaded.custom_skipped;
         for warning in &loaded.warnings {
             warn!("{warning}");
         }
@@ -550,11 +652,13 @@ impl Core {
             self.stats.close_all();
         }
         self.update_settings(|s| s.active_profile = id.clone());
+        *self.load_error.lock() = None;
         match id.as_ref().and_then(|id| self.profiles.get(id)) {
             Some(meta) => info!(
-                "已载入订阅「{}」：{} 个节点，{} 个代理组，{} 条规则",
+                "已载入订阅「{}」：{} 个节点可用，{} 个不可用，{} 个代理组，{} 条规则",
                 meta.name,
                 runtime.registry.node_order.len().saturating_sub(3),
+                runtime.registry.unavailable_order.len(),
                 runtime.registry.group_order.len(),
                 runtime.rules.rules().len()
             ),
@@ -563,8 +667,6 @@ impl Core {
 
         // Parsing a large profile allocates several times what the result
         // keeps; hand the difference back to the system instead of holding it.
-        let geox = profile.geox_url.mmdb.clone();
-        drop(profile);
         release_free_memory();
         // The caller (an import or update request) still holds the profile
         // text at this point; ask again once it has let go.
@@ -578,7 +680,94 @@ impl Core {
             tasks.push(tokio::spawn(fetch_assets(self.clone(), loaded.pending_sets, loaded.wants_geoip, geox)));
         }
         *self.background.lock() = tasks;
-        Ok(())
+
+        // With a configuration running again, do what the saved settings
+        // asked for and a failed first load had held back.
+        let sysproxy = self.held_sysproxy.swap(false, Ordering::Relaxed) && self.settings.lock().sys_proxy;
+        let tun = self.held_tun.swap(false, Ordering::Relaxed) && self.settings.lock().tun;
+        if sysproxy || tun {
+            let core = self.clone();
+            tokio::spawn(async move {
+                if sysproxy {
+                    match core.set_sysproxy(true).await {
+                        Ok(()) => info!("配置已恢复，系统代理按之前的设置开启"),
+                        Err(e) => warn!("配置已恢复，但系统代理没能开启：{}", e.message()),
+                    }
+                }
+                if tun {
+                    match core.set_tun(true).await {
+                        Ok(()) => info!("配置已恢复，TUN 模式按之前的设置开启"),
+                        Err(e) => warn!("配置已恢复，但 TUN 模式没能开启：{}", e.message()),
+                    }
+                }
+            });
+        }
+    }
+
+    /// Runs the configuration that refuses everything. Only for when there
+    /// is nothing valid to run instead.
+    fn block(&self, reason: String) {
+        let old_tasks: Vec<JoinHandle<()>> = self.background.lock().drain(..).collect();
+        for task in old_tasks {
+            task.abort();
+        }
+        self.dispatcher.runtime.store(Arc::new(Runtime::blocked(reason)));
+        self.stats.close_all();
+    }
+
+    /// Why every connection is being refused, when there is no valid
+    /// configuration running.
+    pub fn blocked(&self) -> Option<String> {
+        match &self.dispatcher.runtime.load().state {
+            RuntimeState::Blocked(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// The last load that failed, if none has succeeded since.
+    pub fn load_error(&self) -> Option<LoadError> {
+        self.load_error.lock().clone()
+    }
+
+    /// Whether the system proxy and TUN are wanted but held back for lack
+    /// of a configuration.
+    pub fn held(&self) -> (bool, bool) {
+        (self.held_sysproxy.load(Ordering::Relaxed), self.held_tun.load(Ordering::Relaxed))
+    }
+
+    /// Remembers and logs a load that failed. What was running before it
+    /// still is.
+    fn note_load_failure(&self, id: Option<String>, error: &CoreError) {
+        let name = id.as_ref().and_then(|id| self.profiles.get(id)).map(|m| m.name);
+        match (&name, self.blocked()) {
+            (Some(name), None) => error!("订阅「{name}」没能载入，继续使用之前的配置：{}", error.message()),
+            (None, None) => error!("配置没能载入，继续使用之前的配置：{}", error.message()),
+            (_, Some(_)) => error!("配置没能载入，仍然没有可用的配置：{}", error.message()),
+        }
+        *self.load_error.lock() =
+            Some(LoadError { profile: id, message: error.message().to_string(), time: crate::profiles::now_rfc3339() });
+    }
+
+    /// Loads profile `id` (or the pass-through configuration for `None`)
+    /// and makes it the running one. The new configuration is built and
+    /// checked in full first; if that fails, nothing changes: what was
+    /// running keeps running and the error is returned and remembered.
+    pub async fn apply_profile(self: &Arc<Self>, id: Option<String>, close_connections: bool) -> CoreResult<()> {
+        let _guard = self.reload_lock.lock().await;
+        let source = match &id {
+            Some(id) => Source::Stored(id),
+            None => Source::None,
+        };
+        match self.prepare(source, None) {
+            Ok(prepared) => {
+                self.commit(id, prepared, close_connections);
+                Ok(())
+            }
+            Err(e) => {
+                self.note_load_failure(id, &e);
+                Err(e)
+            }
+        }
     }
 
     /// `apply_profile` behind a boxed future, for callers that are themselves
@@ -608,12 +797,18 @@ impl Core {
             (None, Some(url)) => self.download_profile(url).await?,
             (None, None) => return Err(CoreError::BadRequest("需要订阅地址或配置内容".into())),
         };
+        // Checked before it is stored: text that is not a profile, or a
+        // profile that could carry nothing, leaves no file behind.
+        let _guard = self.reload_lock.lock().await;
+        let prepared = self.prepare(Source::Text { id: None, text: &content }, None)?;
         let meta = self
             .profiles
-            .add(name, url, &content, &info)
-            .map_err(|e| CoreError::BadRequest(explain_profile_error(&content, &e)))?;
-        if self.active_profile().is_none() {
-            self.apply_profile(Some(meta.id.clone()), true).await?;
+            .add_checked(name, url, &content, &info, prepared.node_count)
+            .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
+        // The first profile is put to use at once, and so is one imported
+        // while nothing valid is running.
+        if self.active_profile().is_none() || self.blocked().is_some() {
+            self.commit(Some(meta.id.clone()), prepared, true);
         }
         Ok(meta)
     }
@@ -633,13 +828,27 @@ impl Core {
     pub async fn update_profile(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
         let url = meta.url.ok_or_else(|| CoreError::BadRequest("这个订阅是从本地文件导入的，没有地址可更新".into()))?;
+        // In this order, so that a failure at any step leaves both the stored
+        // file and the running configuration exactly as they were: download,
+        // build and check the new configuration, replace the file (one
+        // rename), swap the configuration in (cannot fail).
         let (content, info) = self.download_profile(&url).await?;
+        let _guard = self.reload_lock.lock().await;
+        let prepared = match self.prepare(Source::Text { id: Some(id), text: &content }, None) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                if self.active_profile().as_deref() == Some(id) {
+                    self.note_load_failure(Some(id.to_string()), &e);
+                }
+                return Err(e);
+            }
+        };
         let meta = self
             .profiles
-            .replace(id, &content, &info)
-            .map_err(|e| CoreError::BadRequest(explain_profile_error(&content, &e)))?;
+            .replace_checked(id, &content, &info, prepared.node_count)
+            .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
         if self.active_profile().as_deref() == Some(id) {
-            self.apply_profile(Some(id.to_string()), false).await?;
+            self.commit(Some(id.to_string()), prepared, false);
         }
         Ok(meta)
     }
@@ -655,6 +864,7 @@ impl Core {
         self.profiles.remove(id).map_err(|e| CoreError::NotFound(format!("{e:#}")))?;
         self.update_settings(|s| {
             s.selected.remove(id);
+            s.on_failure.remove(id);
         });
         if self.active_profile().as_deref() == Some(id) {
             self.apply_profile(None, true).await?;
@@ -685,7 +895,57 @@ impl Core {
         Ok(())
     }
 
+    /// Sets what a group does when it has no usable member, and remembers
+    /// it for this profile. It takes effect for the next connection.
+    pub async fn set_group_failure(&self, group: &str, policy: OnFailure) -> CoreResult<()> {
+        // Under the reload lock, so that a reload in progress cannot build
+        // its groups from the settings as they were a moment ago.
+        let _guard = self.reload_lock.lock().await;
+        let rt = self.dispatcher.runtime.load_full();
+        let g = rt.registry.group(group).ok_or_else(|| CoreError::NotFound(format!("没有名为 {group} 的代理组")))?;
+        g.set_on_failure(policy, PolicySource::User);
+        if let Some(profile) = self.active_profile() {
+            self.update_settings(|s| {
+                s.on_failure.entry(profile).or_default().insert(group.to_string(), policy.as_str().to_string());
+            });
+        }
+        // What already went out under the old policy must not outlive it.
+        self.stats.close_where(|c| c.chains.iter().any(|name| name == group));
+        match policy {
+            OnFailure::Reject => info!("代理组 {group} 的失败策略设为拒绝连接"),
+            OnFailure::Direct => warn!("代理组 {group} 的失败策略设为直连：它没有可用成员时，连接会不经代理直接发出"),
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ system proxy
+
+    /// Points the system's proxy settings at `port`, or turns them off for
+    /// `None`. This is the one place the core changes them. A test build
+    /// runs nothing and only records the call: a test must never change the
+    /// settings of the machine it happens to run on.
+    async fn system_proxy(&self, port: Option<u16>) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            self.system_proxy_calls.lock().push(port);
+            Ok(())
+        }
+        #[cfg(not(test))]
+        match port {
+            Some(port) => crate::sysproxy::enable(port).await,
+            None => crate::sysproxy::disable().await,
+        }
+    }
+
+    /// While there is no valid configuration, every connection is refused,
+    /// so taking over the system's traffic (system proxy, TUN) would only
+    /// cut the machine off. This marks `what` as wanted but held back and
+    /// returns what to tell the user; `None` when there is nothing to wait for.
+    fn hold_while_blocked(&self, held: &AtomicBool, what: &str) -> Option<String> {
+        let why = self.blocked()?;
+        held.store(true, Ordering::Relaxed);
+        Some(format!("现在没有可用的配置（{why}），{what}先不开启；配置恢复后会自动开启"))
+    }
 
     pub fn sysproxy_on(&self) -> bool {
         self.sysproxy_on.load(Ordering::Relaxed)
@@ -693,12 +953,20 @@ impl Core {
 
     pub async fn set_sysproxy(&self, enable: bool) -> CoreResult<()> {
         if enable {
+            // With nothing valid to route by, every connection is refused.
+            // Pointing the system at the core then cuts the machine off, so
+            // the wish is recorded and acted on when a configuration loads.
+            if let Some(message) = self.hold_while_blocked(&self.held_sysproxy, "系统代理") {
+                self.update_settings(|s| s.sys_proxy = true);
+                return Err(CoreError::BadRequest(message));
+            }
             if let Some(e) = self.listener_error() {
                 return Err(CoreError::Internal(format!("本地端口没有起来，不能把系统代理指过去：{e}")));
             }
-            sysproxy::enable(self.mixed_port()).await?;
+            self.system_proxy(Some(self.mixed_port())).await?;
         } else {
-            sysproxy::disable().await?;
+            self.held_sysproxy.store(false, Ordering::Relaxed);
+            self.system_proxy(None).await?;
         }
         self.sysproxy_on.store(enable, Ordering::Relaxed);
         self.update_settings(|s| s.sys_proxy = enable);
@@ -773,6 +1041,20 @@ impl Core {
         // The user's wish is recorded first: if starting fails for a reason
         // that can pass (no network yet at boot), `keep_tun_up` keeps trying.
         self.update_settings(|s| s.tun = enable);
+        if !enable {
+            self.held_tun.store(false, Ordering::Relaxed);
+        }
+        // With nothing valid to route by, capturing all traffic would cut the
+        // machine off. The tunnel is started when a configuration loads.
+        if enable && self.tun.lock().await.is_none() {
+            if let Some(message) = self.hold_while_blocked(&self.held_tun, "TUN 模式") {
+                let mut status = self.tun_status.lock();
+                status.enabled = true;
+                status.running = false;
+                status.error = Some(message.clone());
+                return Err(CoreError::BadRequest(message));
+            }
+        }
         let mut slot = self.tun.lock().await;
         // A stack that stopped by itself has already undone its changes;
         // clear it out so that it can be started again.
@@ -865,7 +1147,7 @@ impl Core {
         #[cfg(feature = "full")]
         self.clear_strict_rules();
         if self.sysproxy_on.swap(false, Ordering::Relaxed) {
-            if let Err(e) = sysproxy::disable().await {
+            if let Err(e) = self.system_proxy(None).await {
                 warn!("退出时关闭系统代理出错：{e:#}");
             }
         }
@@ -924,7 +1206,8 @@ async fn keep_tun_up(core: Arc<Core>) {
     let mut last_error = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        if !core.privileged || !core.settings.lock().tun {
+        // Not while the core has nothing to route by: see `set_tun`.
+        if !core.privileged || !core.settings.lock().tun || core.blocked().is_some() {
             last_error.clear();
             continue;
         }
@@ -1041,7 +1324,9 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"mixedPort":17890}"#).unwrap();
         assert!(s.auto_update && s.mixed_port == 17890 && !s.sys_proxy);
         let s: Settings = serde_json::from_str(r#"{"autoUpdate":false}"#).unwrap();
-        assert!(!s.auto_update && s.mixed_port == 7890);
+        assert!(!s.auto_update && s.mixed_port == 7890 && s.on_failure.is_empty());
+        let s: Settings = serde_json::from_str(r#"{"onFailure":{"p1":{"PROXY":"direct"}}}"#).unwrap();
+        assert_eq!(s.on_failure["p1"]["PROXY"], "direct");
     }
 }
 
@@ -1067,8 +1352,14 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
     rule_targets.sort_unstable();
     rule_targets.dedup();
 
+    // A group whose members all failed their test refuses connections (or
+    // goes direct, if its policy says so). The failure may have been the
+    // network and not the nodes, so such a group is tested again soon,
+    // whatever its interval, until something answers.
+    const RETEST_DEAD_AFTER: Duration = Duration::from_secs(15);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut due: Vec<Option<Instant>> = vec![Some(Instant::now()); groups.len()];
+    let mut retest: Vec<Option<Instant>> = vec![None; groups.len()];
     loop {
         let roots = match core.dispatcher.mode() {
             Mode::Rule => rule_targets.clone(),
@@ -1078,20 +1369,34 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
         let in_use = runtime.registry.groups_in_use(roots);
         let mut tested = false;
         for (i, group) in groups.iter().enumerate() {
-            if in_use.contains(&group.name) && due[i].is_some_and(|t| Instant::now() >= t) {
+            if !in_use.contains(&group.name) {
+                retest[i] = None;
+                continue;
+            }
+            let scheduled = due[i].is_some_and(|t| Instant::now() >= t);
+            if scheduled || retest[i].is_some_and(|t| Instant::now() >= t) {
                 runtime.registry.test_group(group, &group.url, Duration::from_secs(5)).await;
                 tested = true;
-                // interval 0 means "test once".
-                due[i] = (group.interval > 0).then(|| Instant::now() + Duration::from_secs(group.interval.max(30)));
+                if scheduled {
+                    // interval 0 means "test once".
+                    due[i] = (group.interval > 0).then(|| Instant::now() + Duration::from_secs(group.interval.max(30)));
+                }
+                retest[i] = None;
+            }
+            // Also notices a group that a test asked for by hand left dead.
+            if runtime.registry.all_dead(group) {
+                retest[i].get_or_insert_with(|| Instant::now() + RETEST_DEAD_AFTER);
+            } else {
+                retest[i] = None;
             }
         }
         if tested {
             core.save_addresses();
         }
-        if due.iter().all(Option::is_none) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // With nothing scheduled any more there is only the dead-group watch
+        // left to do, which can be slower.
+        let idle = due.iter().all(Option::is_none) && retest.iter().all(Option::is_none);
+        tokio::time::sleep(Duration::from_secs(if idle { 30 } else { 5 })).await;
     }
 }
 
@@ -1158,4 +1463,552 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
         return;
     }
     warn!("GeoIP 数据库下载不到，GEOIP 规则暂时不会匹配");
+}
+
+/// Helpers for tests that run a whole core in a temporary directory.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use ferry_common::{InboundHandler, InboundKind, Network, Session, Target};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A data directory under the system's temporary directory, removed on drop.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new(tag: &str) -> TempDir {
+            let name = format!("ferry-{tag}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Starts a core in `dir` with `settings` (plus a private mixed port).
+    pub async fn start(dir: &TempDir, mut settings: serde_json::Value) -> Arc<Core> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        settings["mixedPort"] = serde_json::json!(free_port());
+        settings["autoUpdate"] = serde_json::json!(false);
+        std::fs::write(dir.0.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        Core::start(dir.0.clone(), LogBus::new(), None).await.unwrap()
+    }
+
+    /// Puts `content` in the profile store as it is, unchecked, the way a
+    /// file left by an earlier run would be found. Returns the profile's id.
+    pub fn seed(dir: &TempDir, content: &str) -> String {
+        let store = ProfileStore::open(&dir.0.join("profiles")).unwrap();
+        store.add_checked(Some("seeded".into()), None, content, &SubscriptionInfo::default(), 0).unwrap().id
+    }
+
+    /// A loopback server standing for a destination on the internet. It
+    /// counts the connections that reach it and greets each one. A hit here
+    /// is a connection that left the core through a direct outbound.
+    pub struct Probe {
+        pub port: u16,
+        pub hits: Arc<AtomicUsize>,
+    }
+
+    impl Probe {
+        pub async fn new() -> Probe {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let _ = stream.write_all(b"HIT").await;
+                    });
+                }
+            });
+            Probe { port, hits }
+        }
+
+        pub fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Opens a connection to the loopback port through the core, the way a
+    /// program using the mixed port would. True when it got through.
+    pub async fn reach(core: &Arc<Core>, port: u16) -> bool {
+        let (mut app, core_side) = tokio::io::duplex(4096);
+        let session = Session::new(
+            Network::Tcp,
+            InboundKind::Http,
+            "127.0.0.1:40000".parse().unwrap(),
+            Target::from_host_port("127.0.0.1", port),
+        );
+        let dispatcher = core.dispatcher.clone();
+        let task = tokio::spawn(async move { dispatcher.handle_tcp(Box::new(core_side), session).await });
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut out)).await;
+        drop(app);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        out == b"HIT"
+    }
+
+    /// A subscription server on loopback whose answer the test sets.
+    pub struct Subscription {
+        pub url: String,
+        answer: Arc<Mutex<(u16, String)>>,
+    }
+
+    impl Subscription {
+        pub async fn new(body: &str) -> Subscription {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}/sub", listener.local_addr().unwrap().port());
+            let answer = Arc::new(Mutex::new((200u16, body.to_string())));
+            let shared = answer.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (status, body) = shared.lock().clone();
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut buf).await {
+                                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let reply = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    });
+                }
+            });
+            Subscription { url, answer }
+        }
+
+        pub fn serve(&self, status: u16, body: &str) {
+            *self.answer.lock() = (status, body.to_string());
+        }
+    }
+}
+
+/// Fail closed: with made-up profiles and loopback destinations, nothing
+/// leaves through a direct outbound that the user did not ask for.
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::testing::*;
+    use super::*;
+    use serde_json::json;
+
+    const GOOD: &str = "rules:\n  - DST-PORT,{A},DIRECT\n  - MATCH,REJECT\n";
+
+    /// Profiles that cannot be run at all.
+    const BROKEN: &[(&str, &str)] = &[
+        (
+            "all nodes unsupported and nothing else to go by",
+            "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+             proxy-groups:\n  - {name: PROXY, type: select, proxies: [odd]}\n\
+             rules:\n  - DST-PORT,{A},PROXY\n  - MATCH,PROXY\n",
+        ),
+        ("garbage", "this is {{{ not a profile"),
+        ("a web page", "<html><body>Subscription expired</body></html>"),
+        ("a base64 link list", "c3M6Ly9ZV1Z6TFRFeU9DMW5ZMjA2Y0dGemMzZHZjbVJBWlhoaGJYQnNaUzVqYjIwNk9ETTRPQT09I2hr"),
+        ("YAML with nothing to route with", "mixed-port: 7890\nallow-lan: false\n"),
+        (
+            "nodes only from proxy providers, which cannot be read yet",
+            "proxy-providers:\n  p1: {type: http, url: 'http://127.0.0.1:1/p.yaml'}\n\
+             proxy-groups:\n  - {name: PROXY, type: select, use: [p1]}\n\
+             rules:\n  - DST-PORT,{A},PROXY\n  - MATCH,PROXY\n",
+        ),
+    ];
+
+    struct Degraded {
+        name: &'static str,
+        yaml: &'static str,
+        /// The profile itself says port A goes direct (a rule, or DIRECT
+        /// listed first in the group the rule names).
+        a_direct: bool,
+        /// The profile itself makes global mode direct (its first group
+        /// starts on DIRECT).
+        global_direct: bool,
+    }
+
+    /// Profiles that load, with something in them that cannot be used.
+    const DEGRADED: &[Degraded] = &[
+        Degraded {
+            name: "all nodes unsupported, one rule for DIRECT",
+            yaml: "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                   proxy-groups:\n  - {name: PROXY, type: select, proxies: [odd]}\n\
+                   rules:\n  - DST-PORT,{A},DIRECT\n  - MATCH,PROXY\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "empty groups of every kind",
+            yaml: "proxy-groups:\n  - {name: PROXY, type: select, proxies: []}\n  - {name: AUTO, type: url-test, proxies: [ghost]}\n\
+                   \x20 - {name: FB, type: fallback, proxies: []}\n  - {name: LB, type: load-balance, proxies: [LB]}\n\
+                   rules:\n  - DST-PORT,{A},AUTO\n  - DST-PORT,{B},FB\n  - NETWORK,udp,LB\n  - MATCH,PROXY\n",
+            a_direct: false,
+            global_direct: false,
+        },
+        Degraded {
+            name: "a rule to a policy that does not exist, before the user's MATCH,DIRECT",
+            yaml: "rules:\n  - DST-PORT,{B},NOWHERE\n  - DST-PORT,{A},DIRECT\n  - MATCH,DIRECT\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "a rule naming an unsupported node, before the user's MATCH,DIRECT",
+            yaml: "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                   rules:\n  - DST-PORT,{B},odd\n  - MATCH,DIRECT\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "no MATCH rule",
+            yaml: "rules:\n  - DST-PORT,{A},DIRECT\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "rules that cannot be read, and no catch-all",
+            yaml: "rules:\n  - MADE-UP,x,DIRECT\n  - AND,((DST-PORT,{B}),(NETWORK,tcp)),DIRECT\n  - DST-PORT,{B}\n  - DST-PORT,{A},DIRECT\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "a group of an unsupported kind",
+            yaml: "proxy-groups:\n  - {name: CHAIN, type: relay, proxies: [DIRECT]}\n\
+                   rules:\n  - DST-PORT,{A},CHAIN\n  - MATCH,CHAIN\n",
+            a_direct: false,
+            global_direct: false,
+        },
+        Degraded {
+            name: "a selector whose proxy is unusable, with DIRECT listed after it",
+            yaml: "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                   proxy-groups:\n  - {name: PROXY, type: select, proxies: [odd, DIRECT]}\n\
+                   rules:\n  - DST-PORT,{A},DIRECT\n  - MATCH,PROXY\n",
+            a_direct: true,
+            global_direct: false,
+        },
+        Degraded {
+            name: "DIRECT written first in the group: the profile's own choice",
+            yaml: "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                   proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT, odd]}\n\
+                   rules:\n  - DST-PORT,{A},PROXY\n",
+            a_direct: true,
+            global_direct: true,
+        },
+    ];
+
+    fn fill(yaml: &str, a: &Probe, b: &Probe) -> String {
+        yaml.replace("{A}", &a.port.to_string()).replace("{B}", &b.port.to_string())
+    }
+
+    async fn reach_in(core: &Arc<Core>, mode: Mode, port: u16) -> bool {
+        core.dispatcher.set_mode(mode);
+        let got = reach(core, port).await;
+        core.dispatcher.set_mode(Mode::Rule);
+        got
+    }
+
+    #[tokio::test]
+    async fn broken_profiles_never_open_a_direct_path_the_user_did_not_write() {
+        // Two destinations. No profile below ever says B may go direct.
+        let (a, b) = (Probe::new().await, Probe::new().await);
+
+        // ---- profiles that load with something unusable in them
+        for row in DEGRADED {
+            let dir = TempDir::new("degraded");
+            let core = start(&dir, json!({})).await;
+            core.import_profile(Some(row.name.into()), None, Some(fill(row.yaml, &a, &b)))
+                .await
+                .unwrap_or_else(|e| panic!("{}: {}", row.name, e.message()));
+            assert_eq!(core.blocked(), None, "{}", row.name);
+            assert!(core.active_profile().is_some(), "{}", row.name);
+
+            let before = (a.hits(), b.hits());
+            assert_eq!(reach_in(&core, Mode::Rule, a.port).await, row.a_direct, "{}: A by rule", row.name);
+            assert!(!reach_in(&core, Mode::Rule, b.port).await, "{}: B by rule", row.name);
+            assert_eq!(a.hits() - before.0, usize::from(row.a_direct), "{}", row.name);
+            assert_eq!(b.hits(), before.1, "{}: B was reached", row.name);
+
+            let before = (a.hits(), b.hits());
+            assert_eq!(reach_in(&core, Mode::Global, a.port).await, row.global_direct, "{}: A in global mode", row.name);
+            assert_eq!(reach_in(&core, Mode::Global, b.port).await, row.global_direct, "{}: B in global mode", row.name);
+            let expected = usize::from(row.global_direct);
+            assert_eq!((a.hits() - before.0, b.hits() - before.1), (expected, expected), "{}", row.name);
+            core.shutdown().await;
+        }
+
+        // ---- profiles that cannot be run, arriving while a good one runs
+        for (name, yaml) in BROKEN {
+            let dir = TempDir::new("after-good");
+            let core = start(&dir, json!({})).await;
+            let good = core.import_profile(Some("good".into()), None, Some(fill(GOOD, &a, &b))).await.unwrap();
+            let running = core.dispatcher.runtime.load_full();
+            let stored = std::fs::read_to_string(core.profiles.path(&good.id)).unwrap();
+
+            // Imported: refused, and nothing is stored.
+            let refused = core.import_profile(Some("bad".into()), None, Some(fill(yaml, &a, &b))).await;
+            assert!(refused.is_err(), "{name}: import");
+            assert_eq!(core.profiles.list().len(), 1, "{name}: nothing stored");
+            // Found on disk (left by an earlier version, say) and activated: refused.
+            let id = seed(&dir, &fill(yaml, &a, &b));
+            // (The running core's index does not list a file that appeared
+            // behind its back, so it is loaded by id.)
+            let err = core.apply_profile(Some(id.clone()), true).await.err();
+            let err = err.unwrap_or_else(|| panic!("{name}: activation must fail"));
+            assert!(!err.message().is_empty());
+
+            // The previous configuration is still the running one, untouched.
+            assert!(Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()), "{name}: runtime replaced");
+            assert_eq!(core.active_profile().as_deref(), Some(good.id.as_str()), "{name}");
+            assert_eq!(std::fs::read_to_string(core.profiles.path(&good.id)).unwrap(), stored, "{name}");
+            let failure = core.load_error().unwrap_or_else(|| panic!("{name}: the failure is reported"));
+            assert_eq!(failure.profile.as_deref(), Some(id.as_str()));
+            let before = b.hits();
+            assert!(reach(&core, a.port).await, "{name}: the good profile's DIRECT rule still works");
+            assert!(!reach(&core, b.port).await, "{name}");
+            assert_eq!(b.hits(), before, "{name}");
+            core.shutdown().await;
+        }
+
+        // ---- the same profiles as the very first thing the core loads
+        for (name, yaml) in BROKEN.iter().copied().chain([("a profile whose file is gone", "")]) {
+            let dir = TempDir::new("first-load");
+            let id = seed(&dir, &fill(yaml, &a, &b));
+            if yaml.is_empty() {
+                std::fs::remove_file(dir.0.join("profiles").join(format!("{id}.yaml"))).unwrap();
+            }
+            let core = start(&dir, json!({ "activeProfile": id, "sysProxy": true })).await;
+            let why = core.blocked().unwrap_or_else(|| panic!("{name}: must be blocked"));
+            assert!(why.contains("启动时订阅没能载入"), "{name}: {why}");
+            let before = (a.hits(), b.hits());
+            for mode in [Mode::Rule, Mode::Global, Mode::Direct] {
+                assert!(!reach_in(&core, mode, a.port).await, "{name}: A in {mode:?}");
+                assert!(!reach_in(&core, mode, b.port).await, "{name}: B in {mode:?}");
+            }
+            assert_eq!((a.hits(), b.hits()), before, "{name}");
+            // The system's network was not taken over, though the settings ask for it.
+            assert!(core.system_proxy_calls.lock().is_empty(), "{name}: system proxy touched");
+            assert!(!core.sysproxy_on() && core.settings().sys_proxy && core.held().0, "{name}");
+            assert_eq!(core.active_profile().as_deref(), Some(id.as_str()), "{name}: the choice stays saved");
+            core.shutdown().await;
+            assert!(core.system_proxy_calls.lock().is_empty(), "{name}: nothing to turn off either");
+        }
+        assert_eq!(b.hits(), DEGRADED.iter().filter(|r| r.global_direct).count(), "B only ever by the profile's own DIRECT-first group");
+    }
+
+    #[tokio::test]
+    async fn with_no_profile_selected_the_core_stays_a_pass_through() {
+        let a = Probe::new().await;
+        let dir = TempDir::new("no-profile");
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        assert_eq!(core.blocked(), None);
+        assert!(reach(&core, a.port).await, "no subscription yet: everything passes through");
+        // Not blocked, so the saved wish is acted on at startup as before.
+        let port = core.mixed_port();
+        assert_eq!(*core.system_proxy_calls.lock(), [Some(port)]);
+        assert!(core.sysproxy_on());
+        // Deleting the active profile comes back to this state.
+        let meta = core.import_profile(None, None, Some("rules:\n  - MATCH,REJECT\n".into())).await.unwrap();
+        assert!(!reach(&core, a.port).await);
+        core.delete_profile(&meta.id).await.unwrap();
+        assert!(reach(&core, a.port).await);
+        core.shutdown().await;
+        assert_eq!(*core.system_proxy_calls.lock(), [Some(port), None]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_load_holds_back_the_takeover_until_a_configuration_loads() {
+        let (a, b) = (Probe::new().await, Probe::new().await);
+        let dir = TempDir::new("held");
+        let id = seed(&dir, "not a profile {{{");
+        let core = start(&dir, json!({ "activeProfile": id, "sysProxy": true, "mode": "direct" })).await;
+        assert!(core.blocked().is_some());
+        assert!(core.system_proxy_calls.lock().is_empty());
+        assert_eq!(core.held(), (true, false));
+        // Even direct mode carries nothing: there is no configuration.
+        assert_eq!(core.dispatcher.mode(), Mode::Direct);
+        assert!(!reach(&core, a.port).await);
+        core.set_mode(Mode::Rule);
+
+        // Asking again by hand does not get around it, and says why.
+        let err = core.set_sysproxy(true).await.err().unwrap();
+        assert!(err.message().contains("没有可用的配置") && err.message().contains("自动开启"), "{}", err.message());
+        assert!(core.system_proxy_calls.lock().is_empty());
+        // The same hold applies to TUN.
+        let message = core.hold_while_blocked(&core.held_tun, "TUN 模式").unwrap();
+        assert!(message.contains("TUN 模式"));
+        assert_eq!(core.held(), (true, true));
+        // Turning the wish off needs no configuration.
+        core.set_sysproxy(false).await.unwrap();
+        assert_eq!(*core.system_proxy_calls.lock(), [None]);
+        assert!(!core.held().0 && !core.settings().sys_proxy);
+        core.system_proxy_calls.lock().clear();
+        assert!(core.set_sysproxy(true).await.is_err());
+        assert!(core.held().0 && core.settings().sys_proxy, "the wish is saved again");
+
+        // The user's rules can be edited meanwhile; they wait.
+        let rule = format!("DST-PORT,{},DIRECT", a.port);
+        let err = core.set_custom_rules(vec![rule.clone()]).await.err().unwrap();
+        assert!(err.message().contains("规则已保存"), "{}", err.message());
+        assert_eq!(core.settings().custom_rules, [rule]);
+        assert!(!reach(&core, a.port).await, "still blocked");
+
+        // A profile that loads ends it: imported while blocked, it is used.
+        let good = core.import_profile(None, None, Some("rules:\n  - MATCH,REJECT\n".into())).await.unwrap();
+        assert_eq!(core.blocked(), None);
+        assert_eq!(core.active_profile().as_deref(), Some(good.id.as_str()));
+        assert!(core.load_error().is_none());
+        assert!(reach(&core, a.port).await, "the user's saved rule for A is in force");
+        assert!(!reach(&core, b.port).await);
+        assert_eq!(b.hits(), 0);
+        // ... and the held wish is acted on.
+        let port = core.mixed_port();
+        for _ in 0..100 {
+            if core.sysproxy_on() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*core.system_proxy_calls.lock(), [Some(port)]);
+        assert_eq!(core.held(), (false, false));
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_update_is_checked_first_and_swapped_in_whole_or_not_at_all() {
+        let (a, b) = (Probe::new().await, Probe::new().await);
+        let v1 = fill(GOOD, &a, &b);
+        let v2 = fill("rules:\n  - DST-PORT,{B},DIRECT\n  - MATCH,REJECT\n", &a, &b);
+        let server = Subscription::new(&v1).await;
+        let dir = TempDir::new("update");
+        let core = start(&dir, json!({})).await;
+
+        // A download that fails or is not a profile is not imported.
+        server.serve(500, "oops");
+        assert!(core.import_profile(None, Some(server.url.clone()), None).await.is_err());
+        server.serve(200, "<html>login</html>");
+        assert!(core.import_profile(None, Some(server.url.clone()), None).await.is_err());
+        assert!(core.profiles.list().is_empty() && core.active_profile().is_none());
+
+        server.serve(200, &v1);
+        let meta = core.import_profile(None, Some(server.url.clone()), None).await.unwrap();
+        let path = core.profiles.path(&meta.id);
+        let running = core.dispatcher.runtime.load_full();
+        assert!(reach(&core, a.port).await && !reach(&core, b.port).await);
+
+        let unchanged = |what: &str| {
+            assert!(Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()), "{what}: runtime replaced");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), v1, "{what}: stored file changed");
+            assert_eq!(core.profiles.get(&meta.id).unwrap().updated_at, meta.updated_at, "{what}: metadata changed");
+            assert_eq!(core.active_profile().as_deref(), Some(meta.id.as_str()));
+        };
+        let blocking = fill(BROKEN[0].1, &a, &b);
+        for (what, status, body) in [
+            ("server error", 500, "oops"),
+            ("garbage", 200, "this is {{{ not a profile"),
+            ("a web page", 200, "<html>expired</html>"),
+            ("nothing to route with", 200, "mixed-port: 1\n"),
+            ("a profile that can carry nothing", 200, blocking.as_str()),
+        ] {
+            server.serve(status, body);
+            let err = core.update_profile(&meta.id).await.err().unwrap_or_else(|| panic!("{what}: must fail"));
+            assert!(!err.message().is_empty());
+            unchanged(what);
+            if status == 200 {
+                let failure = core.load_error().unwrap_or_else(|| panic!("{what}: reported"));
+                assert_eq!(failure.profile.as_deref(), Some(meta.id.as_str()), "{what}");
+            }
+        }
+        // Activating something that is not there changes nothing either.
+        assert!(core.activate_profile("no-such-id").await.is_err());
+        unchanged("unknown id");
+        let before = b.hits();
+        assert!(reach(&core, a.port).await && !reach(&core, b.port).await);
+        assert_eq!(b.hits(), before);
+
+        // A good update replaces file and runtime together.
+        server.serve(200, &v2);
+        core.update_profile(&meta.id).await.unwrap();
+        assert!(!Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v2);
+        assert!(core.load_error().is_none(), "a success clears the reported failure");
+        assert!(!reach(&core, a.port).await && reach(&core, b.port).await, "the new rules are the ones in force");
+
+        // A profile that is not the active one: stored when good, never
+        // touched when bad, and the running configuration is left alone.
+        let running = core.dispatcher.runtime.load_full();
+        server.serve(200, &v1);
+        let other = core.import_profile(Some("other".into()), Some(server.url.clone()), None).await.unwrap();
+        let other_path = core.profiles.path(&other.id);
+        server.serve(200, "garbage {{{");
+        assert!(core.update_profile(&other.id).await.is_err());
+        assert_eq!(std::fs::read_to_string(&other_path).unwrap(), v1);
+        server.serve(200, &v2);
+        core.update_profile(&other.id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&other_path).unwrap(), v2);
+        assert!(Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()));
+        assert_eq!(core.active_profile().as_deref(), Some(meta.id.as_str()));
+
+        // The user's own rules: built into a new runtime, then saved and swapped.
+        let rule = format!("DST-PORT,{},DIRECT", a.port);
+        let problems = core.set_custom_rules(vec![rule.clone(), "DOMAIN,x.test,NOWHERE".into()]).await.unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("会被拒绝"));
+        assert_eq!(core.settings().custom_rules.len(), 2);
+        assert!(reach(&core, a.port).await);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_failure_policy_is_set_per_group_and_remembered_per_profile() {
+        let (a, b) = (Probe::new().await, Probe::new().await);
+        let dir = TempDir::new("policy");
+        let core = start(&dir, json!({})).await;
+        let yaml = fill(
+            "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+             proxy-groups:\n  - {name: PROXY, type: select, proxies: [odd]}\n  - {name: OTHER, type: fallback, proxies: [odd]}\n\
+             rules:\n  - DST-PORT,{A},PROXY\n  - DST-PORT,{B},OTHER\n  - MATCH,DIRECT\n",
+            &a,
+            &b,
+        );
+        let meta = core.import_profile(None, None, Some(yaml)).await.unwrap();
+        assert!(!reach(&core, a.port).await && !reach(&core, b.port).await, "reject is the default");
+
+        core.set_group_failure("PROXY", OnFailure::Direct).await.unwrap();
+        assert!(reach(&core, a.port).await, "the user allowed PROXY to fall back");
+        assert!(!reach(&core, b.port).await, "which says nothing about OTHER");
+        assert_eq!(core.settings().on_failure[&meta.id]["PROXY"], "direct");
+        // It survives a reload and a restart of the runtime.
+        core.apply_profile(Some(meta.id.clone()), false).await.unwrap();
+        let rt = core.dispatcher.runtime.load_full();
+        let group = rt.registry.group("PROXY").unwrap();
+        assert_eq!((group.on_failure(), group.policy_source()), (OnFailure::Direct, PolicySource::User));
+        assert!(reach(&core, a.port).await);
+
+        core.set_group_failure("PROXY", OnFailure::Reject).await.unwrap();
+        assert!(!reach(&core, a.port).await);
+        assert_eq!(core.settings().on_failure[&meta.id]["PROXY"], "reject");
+        assert!(matches!(core.set_group_failure("NOPE", OnFailure::Direct).await, Err(CoreError::NotFound(_))));
+        assert_eq!(b.hits(), 0);
+
+        // Deleting the profile forgets its policies.
+        core.delete_profile(&meta.id).await.unwrap();
+        assert!(core.settings().on_failure.is_empty());
+        core.shutdown().await;
+    }
 }

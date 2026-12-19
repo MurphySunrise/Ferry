@@ -96,7 +96,11 @@ export default {
       profile: stat('当前订阅'), uptime: stat('运行时间'), port: stat('混合端口'), version: stat('内核版本'),
     };
 
+    // What the running configuration is, when that is not simply "the profile".
+    const configNote = h('div', { class: 'note-bar', hidden: true });
+
     root.append(
+      configNote,
       h('div', { class: 'grid two' }, sys.el, tun.el),
       h('div', { class: 'panel mode-row' }, h('div', { class: 'row-label', text: '代理模式' }), mode, modeNote),
       h('div', { class: 'panel traffic' },
@@ -133,12 +137,20 @@ export default {
       }
       if (!status || !configs) return;
       const port = status.mixedPort;
+      const config = status.config || {};
+      renderConfigNote(config);
 
-      sys.set(status.sysProxy, status.sysProxy ? 'on' : 'off', status.sysProxy ? '已开启' : '已关闭',
-        status.sysProxy ? `系统的 HTTP 和 SOCKS 代理指向 127.0.0.1:${port}` : '只有手动填了代理地址的程序会经过 Ferry');
+      if (!status.sysProxy && config.held?.sysProxy) {
+        sys.set(true, 'bad', '暂缓开启', '现在没有可用的配置，接管系统代理只会让所有程序断网；配置恢复后自动开启');
+      } else {
+        sys.set(status.sysProxy, status.sysProxy ? 'on' : 'off', status.sysProxy ? '已开启' : '已关闭',
+          status.sysProxy ? `系统的 HTTP 和 SOCKS 代理指向 127.0.0.1:${port}` : '只有手动填了代理地址的程序会经过 Ferry');
+      }
 
       const t = status.tun || {};
-      if (t.enabled && t.running) {
+      if (config.held?.tun && !t.running) {
+        tun.set(true, 'bad', '暂缓开启', '现在没有可用的配置，接管全部流量只会让所有程序断网；配置恢复后自动开启');
+      } else if (t.enabled && t.running) {
         tun.set(true, 'on', '已开启', `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管${t.rulesLoaded ? '，严格模式生效中' : ''}`);
       } else if (t.enabled) {
         tun.set(true, 'bad', '未能启动', `${t.error || '虚拟网卡没有运行'}${t.rulesLoaded ? '。严格模式的防火墙规则还在，部分程序可能连不上网，关闭 TUN 可以移除' : ''}`);
@@ -157,6 +169,21 @@ export default {
       if (status.profile !== profilesFor) loadProfiles(status.profile);
       stats.profile.value.textContent = status.profile ? profileNames?.get(status.profile) ?? '…' : '未选择';
       stats.profile.value.title = stats.profile.value.textContent;
+    }
+    function renderConfigNote(config) {
+      const error = config.error;
+      let text = '';
+      let tone = '';
+      if (config.state === 'none') {
+        text = '还没有选择订阅：所有连接都直连，不经过代理。';
+      } else if (error && config.state !== 'blocked') {
+        const name = error.profile ? profileNames?.get(error.profile) : null;
+        text = `${name ? `订阅「${name}」` : '配置'}没能载入，仍在使用之前的配置：${error.message}`;
+        tone = 'warn';
+      }
+      configNote.hidden = !text;
+      configNote.className = `note-bar${tone ? ` ${tone}` : ''}`;
+      configNote.textContent = text;
     }
     function renderTraffic() {
       upNow.textContent = formatSpeed(state.traffic.up);

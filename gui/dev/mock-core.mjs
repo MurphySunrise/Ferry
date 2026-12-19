@@ -6,6 +6,16 @@
 //   PORT=9790 FERRY_SECRET=... node ...   to stand in for the real core
 //   MOCK_PRIVILEGED=1                     pretend to run as the root service
 //   MOCK_LOG=1                            print every request
+//   MOCK_CONFIG=blocked|error|none        start in that configuration state
+//
+// Fail-closed states to look at: the profile has unusable nodes, an empty
+// group, an all-dead url-test group, a selector stuck on a failing member and
+// one group whose failure policy is `direct`. Switch the whole configuration
+// state while it runs with
+//   curl -X PUT -H 'Authorization: Bearer dev' -d '{"config":"blocked"}' http://127.0.0.1:9791/mock
+// where config is ok (a profile loaded), none (no profile: pass-through),
+// error (the last update failed, the old version runs) or blocked (the first
+// load failed: everything refused, system proxy and TUN held back).
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -28,7 +38,13 @@ const runtime = {
   privileged: process.env.MOCK_PRIVILEGED === '1',
   sysProxy: false,
   tun: { enabled: false, running: false },
+  config: ['ok', 'none', 'error', 'blocked'].includes(process.env.MOCK_CONFIG) ? process.env.MOCK_CONFIG : 'ok',
+  held: { sysProxy: false, tun: false },
+  refused: 0,
 };
+const BLOCKED_REASON = '启动时订阅没能载入（下载到的是一个网页，不是 Clash 配置：服务器可能要求登录，或者订阅已过期）';
+const LOAD_ERROR = { profile: 'p1', message: '订阅更新失败：下载到的内容不是 Clash 配置（YAML 第 1 行解析失败）', time: new Date(Date.now() - 20 * 60e3).toISOString() };
+const blocked = () => runtime.config === 'blocked';
 
 const proxies = {};
 const nodeNames = [];
@@ -47,11 +63,28 @@ for (const [region, count, base] of regions) {
     nodeNames.push(name);
   }
 }
+// The German servers are down: every test fails.
+for (const name of nodeNames.filter((n) => n.startsWith('德国'))) proxies[name].dead = true;
 proxies.DIRECT = { name: 'DIRECT', type: 'Direct', udp: true, history: [], base: 8 };
 proxies.REJECT = { name: 'REJECT', type: 'Reject', udp: true, history: [], base: 0 };
+
+// What the profile declares but Ferry cannot build: never routed through.
+const unavailable = {};
+for (let i = 1; i <= 3; i++) {
+  unavailable[`香港 Hy2 0${i}`] = 'hysteria2 协议或它的某个选项暂不支持（unsupported proxy type "hysteria2"）';
+}
+unavailable['日本 Tuic 01'] = 'tuic 协议或它的某个选项暂不支持（unsupported proxy type "tuic"）';
+unavailable['链式中转'] = '代理组类型 relay 暂不支持';
+
 const byRegion = (r) => nodeNames.filter((n) => n.startsWith(r));
-const group = (name, type, all, now) => {
-  proxies[name] = { name, type, udp: true, history: [], all, now: now ?? all[0] };
+/** `listed` is the profile's member list; unusable names are kept apart, with the reason. */
+const group = (name, type, listed, now, onFailure) => {
+  const all = listed.filter((m) => !unavailable[m]);
+  const gone = listed.filter((m) => unavailable[m]).map((m) => ({ name: m, reason: unavailable[m] }));
+  proxies[name] = {
+    name, type, udp: true, history: [], all, unavailable: gone, now: now ?? all[0] ?? '',
+    onFailure: onFailure ?? 'reject', onFailureFrom: onFailure ? 'profile' : 'default', rr: 0,
+  };
 };
 group('自动选择', 'URLTest', [...nodeNames]);
 group('故障转移', 'Fallback', [...byRegion('香港'), ...byRegion('日本')]);
@@ -59,18 +92,96 @@ group('负载均衡', 'LoadBalance', byRegion('新加坡'));
 group('节点选择', 'Selector', ['自动选择', '故障转移', '负载均衡', 'DIRECT', ...nodeNames], '自动选择');
 group('流媒体', 'Selector', ['节点选择', ...byRegion('香港'), ...byRegion('新加坡'), ...byRegion('美国')]);
 group('AI 服务', 'Selector', ['节点选择', ...byRegion('美国'), ...byRegion('日本')], byRegion('美国')[0]);
+// Every member unsupported: empty, refuses.
+group('Hysteria 专线', 'Selector', Object.keys(unavailable).filter((n) => n.includes('Hy2')));
+// Every member dead: refuses by default ...
+group('德国自动', 'URLTest', byRegion('德国'));
+// ... unless the profile says `on-failure: direct`.
+group('欧洲备用', 'Fallback', [...byRegion('德国'), '日本 Tuic 01'], undefined, 'direct');
+// Stuck on a member that fails: refuses until another member is chosen.
+group('游戏', 'Selector', ['Hysteria 专线', '节点选择', 'DIRECT'], 'Hysteria 专线');
 group('广告拦截', 'Selector', ['REJECT', 'DIRECT']);
 group('漏网之鱼', 'Selector', ['节点选择', 'DIRECT']);
-const groupOrder = ['节点选择', '自动选择', '故障转移', '负载均衡', '流媒体', 'AI 服务', '广告拦截', '漏网之鱼'];
+const groupOrder = ['节点选择', '自动选择', '故障转移', '负载均衡', '流媒体', 'AI 服务', 'Hysteria 专线', '德国自动', '欧洲备用', '游戏', '广告拦截', '漏网之鱼'];
 group('GLOBAL', 'Selector', ['DIRECT', 'REJECT', ...groupOrder, ...nodeNames], '节点选择');
+
+/**
+ * Where a policy name leads, as the core decides it: { node, chain, fallback }
+ * or { failure: { kind, at, reason } }. Nothing becomes DIRECT on its own.
+ */
+function route(name, depth = 0) {
+  const p = proxies[name];
+  if (!p) {
+    return unavailable[name]
+      ? { failure: { kind: 'unavailable', at: name, reason: `${name} 不可用：${unavailable[name]}` } }
+      : { failure: { kind: 'missing', at: name, reason: `策略 ${name} 不存在` } };
+  }
+  if (!p.all) return { node: name, chain: [name] };
+  if (depth >= 16) return { failure: { kind: 'loop', at: name, reason: `代理组 ${name} 嵌套太深或互相引用` } };
+  const chosen = choose(p, depth);
+  if (!chosen.failure) return { ...chosen, chain: [...chosen.chain, name] };
+  if (p.onFailure === 'direct') return { node: 'DIRECT', chain: ['DIRECT', name], fallback: chosen.failure };
+  return chosen;
+}
+function emptyFailure(g) {
+  let reason = `代理组 ${g.name} 没有成员`;
+  if (g.all.length) reason = `代理组 ${g.name} 的成员都走不通`;
+  else if (g.unavailable.length) {
+    const [first] = g.unavailable;
+    const more = g.unavailable.length > 1 ? ` 等 ${g.unavailable.length} 个` : '';
+    reason = `代理组 ${g.name} 没有可用成员：${first.name}${more}不可用（${first.reason}）`;
+  }
+  return { failure: { kind: 'empty', at: g.name, reason } };
+}
+function choose(g, depth) {
+  if (g.type === 'Selector') {
+    if (!g.all.length) return emptyFailure(g);
+    const inner = route(g.now, depth + 1);
+    if (!inner.failure) return inner;
+    return { failure: { kind: 'member-failed', at: g.name, reason: `代理组 ${g.name} 当前选中的 ${g.now} 走不通（${inner.failure.reason}）` } };
+  }
+  let order = g.all;
+  if (g.type === 'URLTest') order = [g.now, ...g.all.filter((m) => m !== g.now)];
+  if (g.type === 'LoadBalance' && g.all.length) {
+    const start = g.rr++ % g.all.length;
+    order = [...g.all.slice(start), ...g.all.slice(0, start)];
+  }
+  let dead = 0;
+  for (const member of order) {
+    const r = route(member, depth + 1);
+    if (r.failure) continue;
+    const last = proxies[r.node].history.at(-1);
+    if (last && last.delay === 0) dead++;
+    else return r;
+  }
+  if (!dead) return emptyFailure(g);
+  return { failure: { kind: 'all-dead', at: g.name, reason: `代理组 ${g.name} 的 ${dead} 个可用成员测速全部失败` } };
+}
+function groupStatus(g) {
+  const r = route(g.name);
+  if (r.failure) return { state: r.failure.kind, reason: r.failure.reason, exit: 'REJECT', exitByPolicy: false, now: g.now };
+  if (r.fallback) {
+    const state = r.fallback.at === g.name ? r.fallback.kind : 'member-failed';
+    return { state, reason: `${r.fallback.reason}；按代理组 ${r.fallback.at} 的失败策略改为直连`, exit: 'DIRECT', exitByPolicy: true, now: g.now };
+  }
+  return { state: 'ok', reason: null, exit: r.node, exitByPolicy: false, now: r.chain.at(-2) ?? g.now };
+}
+/** The target of a rule, when it can never be carried out. */
+function targetProblem(target) {
+  if (proxies[target]) return null;
+  return unavailable[target] ? `${target} 不可用：${unavailable[target]}` : `策略 ${target} 不存在`;
+}
 
 function measure(name) {
   const p = proxies[name];
   if (!p) return 0;
-  if (p.all) return measure(p.now);
+  if (p.all) {
+    const r = route(name);
+    return r.failure ? 0 : measure(r.node);
+  }
   if (p.type === 'Reject') return 0;
-  let delay = Math.random() < 0.08 ? 0 : Math.round(p.base * rand(0.8, 1.9) + rand(0, 25));
-  if (p.pool) {
+  let delay = p.dead || Math.random() < 0.08 ? 0 : Math.round(p.base * rand(0.8, 1.9) + rand(0, 25));
+  if (p.pool && !p.dead) {
     // One result per address, best first; the node's delay is the best one.
     p.addresses = p.pool
       .map((ip) => ({ ip, delay: Math.random() < 0.3 ? 0 : Math.round(p.base * rand(0.8, 2.4) + rand(0, 25)) }))
@@ -97,6 +208,10 @@ const rules = [];
     else if (kind < 10) rules.push({ type: 'IP-CIDR', payload: `${randInt(1, 223)}.${randInt(0, 255)}.${randInt(0, 255)}.0/24`, proxy: pick(targets) });
     else rules.push({ type: 'DOMAIN', payload: `cdn${i}.${pick(sites)}.${pick(tlds)}`, proxy: pick(targets) });
   }
+  // Rules whose target cannot be used: in force, and they refuse.
+  rules.unshift({ type: 'DOMAIN-SUFFIX', payload: 'steampowered.com', proxy: '游戏' });
+  rules.unshift({ type: 'DOMAIN-SUFFIX', payload: 'relay.example', proxy: '链式中转' });
+  rules.unshift({ type: 'DOMAIN', payload: 'hk-only.example', proxy: '香港 Hy2 01' });
   rules.push({ type: 'IP-CIDR', payload: '192.168.0.0/16', proxy: 'DIRECT' });
   rules.push({ type: 'IP-CIDR', payload: '10.0.0.0/8', proxy: 'DIRECT' });
   rules.push({ type: 'GEOIP', payload: 'CN', proxy: 'DIRECT' });
@@ -113,24 +228,30 @@ const hosts = ['www.google.com', 'api.github.com', 'i.ytimg.com', 'chat.openai.c
 const processes = ['Safari', 'Google Chrome', 'Code Helper', 'Telegram', 'cargo', 'git', 'Skydive', ''];
 let customRules = [];
 const customParts = (line) => line.split(',').map((s) => s.trim());
-const customOk = (line) => {
-  const p = customParts(line);
-  return p.length >= 3 && (['DIRECT', 'REJECT'].includes(p[2]) || groupOrder.includes(p[2]));
-};
+const customOk = (line) => customParts(line).length >= 3;
+/** Like the core: lines that cannot be read, then rules whose policy cannot be used. */
+const customProblems = () => [
+  ...customRules.filter((l) => !customOk(l)).map((l) => `${l}（看不懂这条规则）`),
+  ...customRules.filter(customOk).flatMap((l) => {
+    const problem = targetProblem(customParts(l)[2]);
+    return problem ? [`${l}（${problem}，命中的连接会被拒绝）`] : [];
+  }),
+];
 let connections = [];
 const totals = { up: 0, down: 0 };
 const traffic = { up: 0, down: 0 };
 
 function resolveChain(name) {
-  const chain = [name];
-  while (proxies[chain[0]]?.all) chain.unshift(proxies[chain[0]].now);
-  return chain; // leaf first, like Clash
+  const r = route(name);
+  return r.failure ? null : r.chain; // leaf first, like Clash
 }
 function newConnection() {
   const host = pick(hosts);
   const udp = Math.random() < 0.15;
   const direct = /bilibili|taobao|icloud/.test(host);
   const viaTun = runtime.tun.running;
+  const chains = direct ? ['DIRECT'] : resolveChain(/openai/.test(host) ? 'AI 服务' : /netflix|ytimg/.test(host) ? '流媒体' : '节点选择');
+  if (!chains) return null; // refused: never shows up as a connection
   return {
     id: randomUUID(),
     metadata: {
@@ -149,17 +270,27 @@ function newConnection() {
     upload: 0,
     download: 0,
     start: new Date().toISOString(),
-    chains: direct ? ['DIRECT'] : resolveChain(/openai/.test(host) ? 'AI 服务' : /netflix|ytimg/.test(host) ? '流媒体' : '节点选择'),
+    chains,
     rule: direct ? 'GEOIP' : 'DOMAIN-SUFFIX',
     rulePayload: direct ? 'CN' : host.split('.').slice(-2).join('.'),
   };
 }
 for (let i = 0; i < 14; i++) connections.push(newConnection());
+connections = connections.filter(Boolean);
 
 const levels = ['debug', 'info', 'warning', 'error'];
 function logLine() {
+  if (blocked()) {
+    runtime.refused++;
+    return ['warning', `[TCP] 127.0.0.1:${randInt(49152, 65535)} → ${pick(hosts)}:443 已拒绝：没有可用的配置：${BLOCKED_REASON}`];
+  }
   const c = newConnection();
+  if (!c) return ['debug', '[TCP] 连接被拒绝'];
   const roll = Math.random();
+  if (roll < 0.06) {
+    runtime.refused++;
+    return ['warning', `[TCP] 127.0.0.1:${randInt(49152, 65535)} → store.steampowered.com:443 已拒绝：${groupStatus(proxies['游戏']).reason}（规则 DOMAIN-SUFFIX(steampowered.com) → 游戏）`];
+  }
   if (roll < 0.45) return ['debug', `[DNS] ${c.metadata.host} --> 198.18.${randInt(0, 3)}.${randInt(2, 250)} (fake-ip)`];
   if (roll < 0.9) return ['info', `[${c.metadata.network.toUpperCase()}] ${c.metadata.sourceIP}:${c.metadata.sourcePort} --> ${c.metadata.host}:${c.metadata.destinationPort} match ${c.rule}(${c.rulePayload}) using ${[...c.chains].reverse().join(' / ')}`];
   if (roll < 0.97) return ['warning', `[TCP] dial ${pick(nodeNames)} (match ${c.rule}/${c.rulePayload}) to ${c.metadata.host}:443 error: i/o timeout`];
@@ -212,7 +343,9 @@ function upgrade(req, socket) {
 setInterval(() => {
   // connections come and go, and the live ones move data
   const busy = runtime.sysProxy || runtime.tun.running ? 1 : 0.35;
-  for (let i = randInt(0, 3); i > 0; i--) connections.push(newConnection());
+  if (blocked()) connections = [];
+  else for (let i = randInt(0, 3); i > 0; i--) connections.push(newConnection());
+  connections = connections.filter(Boolean);
   connections = connections.filter(() => Math.random() > 0.07);
   if (connections.length > 60) connections.splice(0, connections.length - 60);
   let up = 0, down = 0;
@@ -276,10 +409,23 @@ async function serveStatic(res, pathname) {
 }
 
 function proxyView(p) {
-  const { base, pool, ...view } = p;
+  const { base, pool, dead, rr, ...view } = p;
+  if (p.all) {
+    Object.assign(view, groupStatus(p));
+    const r = route(p.name);
+    view.history = r.failure ? [] : proxies[r.node].history;
+  }
   return view;
 }
+function unavailableView(name) {
+  return { name, type: 'Unavailable', udp: false, history: [], state: 'unavailable', reason: unavailable[name] };
+}
 function setTun(enable) {
+  if (!enable) runtime.held.tun = false;
+  if (enable && blocked()) {
+    runtime.held.tun = true;
+    return `现在没有可用的配置（${BLOCKED_REASON}），TUN 模式先不开启；配置恢复后会自动开启`;
+  }
   if (enable && !runtime.privileged) return '内核没有管理员权限，无法开启 TUN，请先安装服务';
   const strict = !!runtime.tun.strict;
   runtime.tun = enable
@@ -288,8 +434,35 @@ function setTun(enable) {
   configs.tun.enable = enable;
   return null;
 }
+function setConfig(value) {
+  const was = runtime.config;
+  runtime.config = value;
+  if (value === 'blocked') {
+    // The takeover is held back, the wish kept.
+    if (was !== 'blocked') {
+      const held = { sysProxy: runtime.sysProxy, tun: !!runtime.tun.running };
+      runtime.sysProxy = false;
+      setTun(false);
+      runtime.held = held;
+    }
+  } else {
+    const held = runtime.held;
+    runtime.held = { sysProxy: false, tun: false };
+    if (held.sysProxy) runtime.sysProxy = true;
+    if (held.tun) setTun(true);
+  }
+  profiles.forEach((p) => { p.active = value !== 'none' && p.id === 'p1'; });
+}
 function status() {
+  const config = {
+    state: runtime.config === 'error' ? 'ok' : runtime.config,
+    reason: blocked() ? BLOCKED_REASON : null,
+    error: runtime.config === 'error' || blocked() ? { ...LOAD_ERROR, message: blocked() ? BLOCKED_REASON : LOAD_ERROR.message } : null,
+    held: runtime.held,
+    refused: runtime.refused,
+  };
   return {
+    config,
     version: '0.1.0',
     uptime: Math.round((Date.now() - STARTED) / 1000),
     privileged: runtime.privileged,
@@ -298,7 +471,7 @@ function status() {
     mixedPort: configs['mixed-port'],
     profile: profiles.find((p) => p.active)?.id ?? null,
     autoUpdate: runtime.autoUpdate ?? true,
-    groups: groupOrder,
+    groups: blocked() || runtime.config === 'none' ? [] : groupOrder,
   };
 }
 
@@ -343,9 +516,18 @@ async function handle(req, res) {
 
   if (seg[0] === 'proxies') {
     if (method === 'GET' && seg.length === 1) {
-      return send(res, 200, { proxies: Object.fromEntries(Object.values(proxies).map((p) => [p.name, proxyView(p)])) });
+      // A blocked core has no outbound at all.
+      if (blocked()) return send(res, 200, { proxies: {}, unavailable: {} });
+      return send(res, 200, {
+        proxies: Object.fromEntries(Object.values(proxies).map((p) => [p.name, proxyView(p)])),
+        unavailable: runtime.config === 'none' ? {} : unavailable,
+      });
     }
-    const p = proxies[seg[1]];
+    if (unavailable[seg[1]] && !blocked()) {
+      if (method === 'GET' && seg.length === 2) return send(res, 200, unavailableView(seg[1]));
+      if (method === 'GET' && seg[2] === 'delay') return fail(res, 503, `${seg[1]} 不可用：${unavailable[seg[1]]}`);
+    }
+    const p = blocked() ? null : proxies[seg[1]];
     if (!p) return fail(res, 404, `找不到代理：${seg[1]}`);
     if (method === 'GET' && seg.length === 2) return send(res, 200, proxyView(p));
     if (method === 'PUT' && seg.length === 2) {
@@ -378,11 +560,16 @@ async function handle(req, res) {
   }
 
   if (route === 'GET /rules') {
+    if (blocked()) return send(res, 200, { rules: [] });
     const own = customRules.filter(customOk).map((line) => {
       const [type, payload, proxy] = customParts(line);
       return { type, payload, proxy, custom: true };
     });
-    return send(res, 200, { rules: [...own, ...rules] });
+    const marked = [...own, ...rules].map((r) => {
+      const problem = targetProblem(r.proxy);
+      return problem ? { ...r, refuses: problem } : r;
+    });
+    return send(res, 200, { rules: marked });
   }
 
   if (seg[0] === 'connections') {
@@ -397,7 +584,22 @@ async function handle(req, res) {
     const sub = `${method} /${seg.slice(1).join('/')}`;
     if (sub === 'GET /status') return send(res, 200, status());
     if (sub === 'PUT /sysproxy') {
-      runtime.sysProxy = !!(await readJson(req)).enable;
+      const enable = !!(await readJson(req)).enable;
+      if (enable && blocked()) {
+        runtime.held.sysProxy = true;
+        return fail(res, 400, `现在没有可用的配置（${BLOCKED_REASON}），系统代理先不开启；配置恢复后会自动开启`);
+      }
+      if (!enable) runtime.held.sysProxy = false;
+      runtime.sysProxy = enable;
+      return send(res, 204);
+    }
+    if (method === 'PUT' && seg[1] === 'groups' && seg[3] === 'failure' && seg.length === 4) {
+      const { policy } = await readJson(req);
+      if (!['reject', 'direct'].includes(policy)) return fail(res, 400, 'policy 只能是 reject 或 direct');
+      const g = blocked() ? null : proxies[seg[2]];
+      if (!g?.all) return fail(res, 404, `没有名为 ${seg[2]} 的代理组`);
+      g.onFailure = policy;
+      g.onFailureFrom = 'user';
       return send(res, 204);
     }
     if (sub === 'PUT /autoupdate') {
@@ -414,11 +616,12 @@ async function handle(req, res) {
       return error ? fail(res, 403, error) : send(res, 204);
     }
     if (sub === 'GET /rules') {
-      return send(res, 200, { rules: customRules, skipped: customRules.filter((l) => !customOk(l)).map((l) => `${l}（策略不存在）`) });
+      return send(res, 200, { rules: customRules, skipped: customProblems() });
     }
     if (sub === 'PUT /rules') {
       customRules = ((await readJson(req)).rules || []).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-      return send(res, 200, { skipped: customRules.filter((l) => !customOk(l)).map((l) => `${l}（策略不存在）`) });
+      if (blocked()) return fail(res, 400, `规则已保存，但当前没有可用的配置，它们还没有生效：${BLOCKED_REASON}`);
+      return send(res, 200, { skipped: customProblems() });
     }
     if (sub === 'GET /profiles') return send(res, 200, profiles);
     if (sub === 'POST /profiles') {
@@ -445,6 +648,8 @@ async function handle(req, res) {
       if (!profile) return fail(res, 404, '找不到这个订阅');
       if (method === 'PUT' && seg[3] === 'activate') {
         await later(300);
+        // Any profile that loads ends a blocked (or no-profile) state.
+        if (blocked() || runtime.config === 'none') setConfig('ok');
         profiles.forEach((p) => { p.active = p === profile; });
         return send(res, 204);
       }
@@ -465,6 +670,10 @@ async function handle(req, res) {
   if (route === 'PUT /mock') {
     const body = await readJson(req);
     if (body.privileged !== undefined) runtime.privileged = !!body.privileged;
+    if (body.config !== undefined) {
+      if (!['ok', 'none', 'error', 'blocked'].includes(body.config)) return fail(res, 400, 'config 只能是 ok、none、error 或 blocked');
+      setConfig(body.config);
+    }
     return send(res, 204);
   }
 
@@ -485,6 +694,7 @@ server.on('upgrade', (req, socket) => {
   trace('ws', req);
   upgrade(req, socket);
 });
+if (runtime.config !== 'ok') setConfig(runtime.config);
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`mock core on http://127.0.0.1:${PORT}/  (secret: ${SECRET})`);
 });

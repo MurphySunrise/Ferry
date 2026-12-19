@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -206,15 +206,72 @@ impl GroupKind {
     }
 }
 
+/// What a group does when it has nothing usable to send a connection through:
+/// no member at all, or (for the automatic kinds) every member known dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OnFailure {
+    /// Refuse the connection. The default: nothing leaves unproxied unless
+    /// the user said it may.
+    Reject = 0,
+    /// The user's explicit permission to connect directly instead.
+    Direct = 1,
+}
+
+impl OnFailure {
+    pub fn parse(s: &str) -> Option<OnFailure> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "reject" => OnFailure::Reject,
+            "direct" => OnFailure::Direct,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OnFailure::Reject => "reject",
+            OnFailure::Direct => "direct",
+        }
+    }
+}
+
+/// Who chose a group's failure policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PolicySource {
+    Default = 0,
+    /// The profile's `on-failure` key.
+    Profile = 1,
+    /// The user's own setting, which wins over the profile.
+    User = 2,
+}
+
+impl PolicySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PolicySource::Default => "default",
+            PolicySource::Profile => "profile",
+            PolicySource::User => "user",
+        }
+    }
+}
+
 pub struct Group {
     pub name: String,
     pub kind: GroupKind,
+    /// The members that can be routed through.
     pub members: Vec<String>,
+    /// Members the profile lists that cannot be used (unsupported protocol,
+    /// a name that does not exist, a reference back to this group), each
+    /// with the reason. They are shown, never routed through.
+    pub unavailable: Vec<(String, String)>,
     pub url: String,
     pub interval: u64,
     pub tolerance: u16,
     selected: Mutex<String>,
     round_robin: AtomicUsize,
+    on_failure: AtomicU8,
+    policy_source: AtomicU8,
 }
 
 impl Group {
@@ -224,11 +281,14 @@ impl Group {
             name: name.to_string(),
             kind,
             members,
+            unavailable: Vec::new(),
             url: DEFAULT_TEST_URL.to_string(),
             interval: 300,
             tolerance: 50,
             selected: Mutex::new(first),
             round_robin: AtomicUsize::new(0),
+            on_failure: AtomicU8::new(OnFailure::Reject as u8),
+            policy_source: AtomicU8::new(PolicySource::Default as u8),
         }
     }
 
@@ -245,15 +305,116 @@ impl Group {
         *self.selected.lock() = member.to_string();
         true
     }
+
+    /// Leaves a selector on a member that cannot be used, so that it refuses
+    /// until the user picks another. For the loader, when the member the
+    /// profile lists first is unusable and the only thing left to slide to
+    /// would be DIRECT: going direct has to be somebody's choice.
+    pub fn hold_on_unusable(&self, member: &str) {
+        *self.selected.lock() = member.to_string();
+    }
+
+    pub fn on_failure(&self) -> OnFailure {
+        match self.on_failure.load(Ordering::Relaxed) {
+            1 => OnFailure::Direct,
+            _ => OnFailure::Reject,
+        }
+    }
+
+    pub fn policy_source(&self) -> PolicySource {
+        match self.policy_source.load(Ordering::Relaxed) {
+            1 => PolicySource::Profile,
+            2 => PolicySource::User,
+            _ => PolicySource::Default,
+        }
+    }
+
+    /// Takes effect for the next connection; no reload needed.
+    pub fn set_on_failure(&self, policy: OnFailure, source: PolicySource) {
+        self.on_failure.store(policy as u8, Ordering::Relaxed);
+        self.policy_source.store(source as u8, Ordering::Relaxed);
+    }
 }
+
+/// Why a policy name leads nowhere right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// Nothing by that name exists.
+    Missing,
+    /// The profile declares it, but it could not be built.
+    Unavailable,
+    /// A group with no member that can be routed through.
+    Empty,
+    /// An automatic group whose usable members all failed their last test.
+    AllDead,
+    /// A group whose current member leads nowhere.
+    Member,
+    /// Groups nested too deep (a reference cycle the loader did not remove).
+    Loop,
+}
+
+impl FailureKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailureKind::Missing => "missing",
+            FailureKind::Unavailable => "unavailable",
+            FailureKind::Empty => "empty",
+            FailureKind::AllDead => "all-dead",
+            FailureKind::Member => "member-failed",
+            FailureKind::Loop => "loop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    /// The policy at which it went wrong.
+    pub at: String,
+    /// For the user: what is wrong, in one phrase.
+    pub reason: String,
+}
+
+/// Where a policy name leads.
+pub struct Resolved {
+    pub node: Arc<Node>,
+    /// As Clash reports it: the node first, then each enclosing group outward.
+    pub chain: Vec<String>,
+    /// Set when the node is DIRECT only because a group's failure policy
+    /// allows it: what failed.
+    pub fallback: Option<Failure>,
+}
+
+/// What a group does with a connection right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupStatus {
+    /// `ok`, or the [`FailureKind`] name.
+    pub state: &'static str,
+    pub reason: Option<String>,
+    /// The node the connection leaves through, or `REJECT` when it is refused.
+    pub exit: String,
+    /// The exit is DIRECT by a failure policy, not by selection.
+    pub by_policy: bool,
+    /// The member in use.
+    pub now: String,
+}
+
+/// Groups may nest; this bounds how deep a lookup follows them.
+const MAX_DEPTH: usize = 16;
 
 /// Every outbound of the active profile, by name.
 #[derive(Default)]
 pub struct Registry {
     nodes: HashMap<String, Arc<Node>>,
     groups: HashMap<String, Arc<Group>>,
+    /// Nodes and groups the profile declares that could not be built, with
+    /// the reason. A name in here is known but never routed through: what
+    /// points at it is refused.
+    unavailable: HashMap<String, String>,
     /// Node names in profile order (built-ins first).
     pub node_order: Vec<String>,
+    /// Names of the unusable nodes and groups, in profile order.
+    pub unavailable_order: Vec<String>,
     /// Group names in profile order, without GLOBAL.
     pub group_order: Vec<String>,
 }
@@ -263,11 +424,21 @@ pub const GLOBAL: &str = "GLOBAL";
 impl Registry {
     pub fn add_node(&mut self, outbound: Arc<dyn Outbound>) -> bool {
         let name = outbound.name().to_string();
-        if self.contains(&name) {
+        if self.declares(&name) {
             return false;
         }
         self.node_order.push(name.clone());
         self.nodes.insert(name, Node::new(outbound));
+        true
+    }
+
+    /// Records a node or group of the profile that cannot be used, and why.
+    pub fn add_unavailable(&mut self, name: &str, reason: &str) -> bool {
+        if self.declares(name) {
+            return false;
+        }
+        self.unavailable_order.push(name.to_string());
+        self.unavailable.insert(name.to_string(), reason.to_string());
         true
     }
 
@@ -276,7 +447,7 @@ impl Registry {
     /// choose from and is added as a plain node.
     pub fn add_proxy_node(&mut self, outbound: Arc<dyn Outbound>, server: &str, dialer: &Dialer) -> bool {
         let name = outbound.name().to_string();
-        if self.contains(&name) {
+        if self.declares(&name) {
             return false;
         }
         let literal = server.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok();
@@ -291,7 +462,7 @@ impl Registry {
     }
 
     pub fn add_group(&mut self, group: Group) -> bool {
-        if self.contains(&group.name) {
+        if self.declares(&group.name) {
             return false;
         }
         if group.name != GLOBAL {
@@ -301,8 +472,31 @@ impl Registry {
         true
     }
 
+    /// Whether `name` is a node or group that can be routed through.
     pub fn contains(&self, name: &str) -> bool {
         self.nodes.contains_key(name) || self.groups.contains_key(name)
+    }
+
+    /// Whether the name is taken, by something usable or not.
+    pub fn declares(&self, name: &str) -> bool {
+        self.contains(name) || self.unavailable.contains_key(name)
+    }
+
+    /// Why the profile's node or group `name` cannot be used, if that is so.
+    pub fn unavailable(&self, name: &str) -> Option<&str> {
+        self.unavailable.get(name).map(String::as_str)
+    }
+
+    /// Why a rule naming `target` can never be carried out, whatever the
+    /// groups select: the target does not exist or could not be built.
+    pub fn target_problem(&self, target: &str) -> Option<String> {
+        if self.contains(target) {
+            return None;
+        }
+        Some(match self.unavailable.get(target) {
+            Some(why) => format!("{target} 不可用：{why}"),
+            None => format!("策略 {target} 不存在"),
+        })
     }
 
     pub fn node(&self, name: &str) -> Option<&Arc<Node>> {
@@ -317,23 +511,145 @@ impl Registry {
         self.groups.values()
     }
 
-    /// Follows group selections from `name` down to a node. Returns the node
-    /// and the chain as Clash reports it: the node first, then each enclosing
-    /// group outward.
+    /// Follows group selections from `name` down to a node, or says why
+    /// there is none. Nothing in here ever substitutes DIRECT on its own:
+    /// the only way to DIRECT is a member, a rule or a failure policy that
+    /// the user or the profile wrote.
+    pub fn route(&self, name: &str) -> Result<Resolved, Failure> {
+        self.walk(name, 0)
+    }
+
+    /// [`route`] for callers that only want the node and its chain.
+    ///
+    /// [`route`]: Registry::route
     pub fn resolve(&self, name: &str) -> Option<(Arc<Node>, Vec<String>)> {
-        let mut chain = Vec::new();
-        let mut current = name.to_string();
-        for _ in 0..16 {
-            if let Some(node) = self.nodes.get(&current) {
-                chain.push(current);
-                chain.reverse();
-                return Some((node.clone(), chain));
-            }
-            let group = self.groups.get(&current)?;
-            chain.push(current);
-            current = self.pick(group);
+        self.route(name).ok().map(|r| (r.node, r.chain))
+    }
+
+    fn walk(&self, name: &str, depth: usize) -> Result<Resolved, Failure> {
+        if let Some(node) = self.nodes.get(name) {
+            return Ok(Resolved { node: node.clone(), chain: vec![name.to_string()], fallback: None });
         }
-        None
+        let Some(group) = self.groups.get(name) else {
+            let (kind, reason) = match self.unavailable.get(name) {
+                Some(why) => (FailureKind::Unavailable, format!("{name} 不可用：{why}")),
+                None => (FailureKind::Missing, format!("策略 {name} 不存在")),
+            };
+            return Err(Failure { kind, at: name.to_string(), reason });
+        };
+        if depth >= MAX_DEPTH {
+            return Err(Failure {
+                kind: FailureKind::Loop,
+                at: name.to_string(),
+                reason: format!("代理组 {name} 嵌套太深或互相引用"),
+            });
+        }
+        match self.choose(group, depth) {
+            Ok(mut resolved) => {
+                resolved.chain.push(group.name.clone());
+                Ok(resolved)
+            }
+            Err(failure) => match (group.on_failure(), self.nodes.get("DIRECT")) {
+                (OnFailure::Direct, Some(direct)) => Ok(Resolved {
+                    node: direct.clone(),
+                    chain: vec!["DIRECT".to_string(), group.name.clone()],
+                    fallback: Some(failure),
+                }),
+                _ => Err(failure),
+            },
+        }
+    }
+
+    /// The member of `group` a connection goes through now, resolved down to
+    /// its node. A selector follows its selection. The automatic kinds take
+    /// the first member, in their own order, that leads to a node not known
+    /// to be dead; a member that leads nowhere is passed over.
+    fn choose(&self, group: &Group, depth: usize) -> Result<Resolved, Failure> {
+        if group.kind == GroupKind::Selector {
+            if group.members.is_empty() {
+                return Err(self.empty(group));
+            }
+            let member = group.now();
+            return self.walk(&member, depth + 1).map_err(|inner| Failure {
+                kind: FailureKind::Member,
+                at: group.name.clone(),
+                reason: format!("代理组 {} 当前选中的 {} 走不通（{}）", group.name, member, inner.reason),
+            });
+        }
+
+        let n = group.members.len();
+        let order: Vec<&String> = match group.kind {
+            GroupKind::UrlTest => {
+                let current = group.now();
+                let first = group.members.iter().find(|m| **m == current);
+                first.into_iter().chain(group.members.iter().filter(|m| **m != current)).collect()
+            }
+            GroupKind::LoadBalance if n > 0 => {
+                let start = group.round_robin.fetch_add(1, Ordering::Relaxed);
+                (0..n).map(|i| &group.members[(start + i) % n]).collect()
+            }
+            _ => group.members.iter().collect(),
+        };
+        let mut dead = 0usize;
+        for member in order {
+            match self.walk(member, depth + 1) {
+                Ok(resolved) if resolved.node.last_delay() != Some(0) => return Ok(resolved),
+                Ok(_) => dead += 1,
+                Err(_) => {}
+            }
+        }
+        if dead == 0 {
+            return Err(self.empty(group));
+        }
+        Err(Failure {
+            kind: FailureKind::AllDead,
+            at: group.name.clone(),
+            reason: format!("代理组 {} 的 {} 个可用成员测速全部失败", group.name, dead),
+        })
+    }
+
+    fn empty(&self, group: &Group) -> Failure {
+        let reason = if !group.members.is_empty() {
+            format!("代理组 {} 的成员都走不通", group.name)
+        } else if let Some((name, why)) = group.unavailable.first() {
+            let more = match group.unavailable.len() {
+                1 => String::new(),
+                n => format!(" 等 {n} 个"),
+            };
+            format!("代理组 {} 没有可用成员：{name}{more}不可用（{why}）", group.name)
+        } else {
+            format!("代理组 {} 没有成员", group.name)
+        };
+        Failure { kind: FailureKind::Empty, at: group.name.clone(), reason }
+    }
+
+    /// What the group `name` does with a connection right now.
+    pub fn group_status(&self, name: &str) -> Option<GroupStatus> {
+        let group = self.groups.get(name)?;
+        Some(match self.route(name) {
+            Ok(resolved) => {
+                let exit = resolved.node.name.clone();
+                match resolved.fallback {
+                    None => {
+                        let now = resolved.chain.iter().rev().nth(1).cloned().unwrap_or_else(|| group.now());
+                        GroupStatus { state: "ok", reason: None, exit, by_policy: false, now }
+                    }
+                    Some(failure) => {
+                        // The policy that applied may be an inner group's.
+                        let state = if failure.at == name { failure.kind.as_str() } else { FailureKind::Member.as_str() };
+                        let reason = format!("{}；按代理组 {} 的失败策略改为直连", failure.reason, failure.at);
+                        GroupStatus { state, reason: Some(reason), exit, by_policy: true, now: group.now() }
+                    }
+                }
+            }
+            Err(failure) => GroupStatus {
+                state: failure.kind.as_str(),
+                reason: Some(failure.reason),
+                exit: "REJECT".to_string(),
+                by_policy: false,
+                now: group.now(),
+            },
+        })
     }
 
     /// The groups that traffic entering at `roots` can currently reach. A
@@ -357,34 +673,7 @@ impl Registry {
 
     /// Latest delay of whatever `name` currently leads to.
     fn delay_of(&self, name: &str) -> Option<u16> {
-        self.resolve(name).and_then(|(node, _)| node.last_delay())
-    }
-
-    fn alive(&self, name: &str) -> bool {
-        !matches!(self.delay_of(name), Some(0))
-    }
-
-    fn pick(&self, group: &Group) -> String {
-        match group.kind {
-            GroupKind::Selector | GroupKind::UrlTest => group.now(),
-            GroupKind::Fallback => group
-                .members
-                .iter()
-                .find(|m| self.alive(m))
-                .or(group.members.first())
-                .cloned()
-                .unwrap_or_default(),
-            GroupKind::LoadBalance => {
-                let n = group.members.len().max(1);
-                let start = group.round_robin.fetch_add(1, Ordering::Relaxed);
-                (0..n)
-                    .map(|i| &group.members[(start + i) % n])
-                    .find(|m| self.alive(m))
-                    .or(group.members.first())
-                    .cloned()
-                    .unwrap_or_default()
-            }
-        }
+        self.route(name).ok().and_then(|r| r.node.last_delay())
     }
 
     /// Re-evaluates the current member of an automatic group from the latest
@@ -410,17 +699,32 @@ impl Registry {
                 }
             }
             GroupKind::Fallback | GroupKind::LoadBalance => {
-                *group.selected.lock() = self.pick(group);
+                // The member last on the chain is the one the group picked.
+                if let Ok(resolved) = self.choose(group, 0) {
+                    if let Some(member) = resolved.chain.last() {
+                        *group.selected.lock() = member.clone();
+                    }
+                }
             }
         }
     }
 
+    /// Whether an automatic group is refusing because every usable member
+    /// failed its last test. Such a group is worth testing again soon.
+    pub fn all_dead(&self, group: &Group) -> bool {
+        group.kind.is_automatic() && matches!(self.choose(group, 0), Err(f) if f.kind == FailureKind::AllDead)
+    }
+
     /// Tests the node `name` leads to.
     pub async fn test(&self, name: &str, url: &str, timeout: Duration) -> io::Result<u16> {
-        let (node, _) = self
-            .resolve(name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("没有名为 {name} 的代理")))?;
-        node.test(url, timeout).await
+        let resolved = self.route(name).map_err(|failure| {
+            let kind = match failure.kind {
+                FailureKind::Missing => io::ErrorKind::NotFound,
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, failure.reason)
+        })?;
+        resolved.node.test(url, timeout).await
     }
 
     /// Tests every member of a group, a limited number at a time, then updates
@@ -430,7 +734,7 @@ impl Registry {
         let results: Vec<(String, io::Result<u16>)> = stream::iter(group.members.iter().cloned())
             .map(|member| async move {
                 // Groups overlap heavily; reuse a result that is only seconds old.
-                let recent = self.resolve(&member).and_then(|(node, _)| node.recent(Duration::from_secs(10)));
+                let recent = self.route(&member).ok().and_then(|r| r.node.recent(Duration::from_secs(10)));
                 let r = match recent {
                     Some(0) => Err(io::Error::new(io::ErrorKind::TimedOut, "刚测过，未通")),
                     Some(delay) => Ok(delay),
@@ -595,7 +899,158 @@ mod tests {
         r.node("a").unwrap().record(0);
         assert_eq!(r.resolve("FB").unwrap().0.name, "b", "fallback skips the dead first member");
         r.node("b").unwrap().record(0);
-        assert_eq!(r.resolve("FB").unwrap().0.name, "a", "with every member dead it falls back to the first");
+        // Changed with fail-closed: every member known dead is a failure of
+        // the group, decided by its policy, not a blind pick of the first.
+        let failure = r.route("FB").err().unwrap();
+        assert_eq!((failure.kind, failure.at.as_str()), (FailureKind::AllDead, "FB"));
+        assert!(r.all_dead(r.group("FB").unwrap()));
+        // One member answering again is enough.
+        r.node("b").unwrap().record(90);
+        assert_eq!(r.resolve("FB").unwrap().0.name, "b");
+        assert!(!r.all_dead(r.group("FB").unwrap()));
+    }
+
+    /// DIRECT and REJECT stand-ins plus proxy nodes a, b, c.
+    fn with_builtins() -> Registry {
+        let mut r = Registry::default();
+        for n in ["DIRECT", "REJECT", "a", "b", "c"] {
+            assert!(r.add_node(Arc::new(Fake(n))));
+        }
+        r
+    }
+
+    fn exit_of(r: &Registry, name: &str) -> String {
+        match r.route(name) {
+            Ok(resolved) => resolved.node.name.clone(),
+            Err(failure) => format!("refused: {}", failure.kind.as_str()),
+        }
+    }
+
+    #[test]
+    fn a_group_with_nothing_usable_refuses_and_says_why() {
+        let mut r = with_builtins();
+        r.add_unavailable("hy2", "hysteria2 协议暂不支持");
+        assert!(!r.add_unavailable("hy2", "again"), "the name is taken");
+        assert!(!r.add_node(Arc::new(Fake("hy2"))), "also for a usable node of the same name");
+        assert!(r.declares("hy2") && !r.contains("hy2"));
+
+        let mut only_unusable = Group::new("ONLY-HY2", GroupKind::Selector, vec![]);
+        only_unusable.unavailable = vec![("hy2".into(), "hysteria2 协议暂不支持".into())];
+        r.add_group(only_unusable);
+        for (name, kind) in [
+            ("S", GroupKind::Selector),
+            ("U", GroupKind::UrlTest),
+            ("F", GroupKind::Fallback),
+            ("L", GroupKind::LoadBalance),
+        ] {
+            r.add_group(Group::new(name, kind, vec![]));
+        }
+        for name in ["S", "U", "F", "L", "ONLY-HY2"] {
+            assert_eq!(exit_of(&r, name), "refused: empty", "{name}");
+            let status = r.group_status(name).unwrap();
+            assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("empty", "REJECT", false), "{name}");
+            assert!(status.reason.is_some());
+        }
+        assert!(r.group_status("ONLY-HY2").unwrap().reason.unwrap().contains("hysteria2 协议暂不支持"));
+
+        // What is not a usable policy at all.
+        assert_eq!(exit_of(&r, "hy2"), "refused: unavailable");
+        assert_eq!(exit_of(&r, "nowhere"), "refused: missing");
+        assert!(r.target_problem("hy2").unwrap().contains("hysteria2"));
+        assert!(r.target_problem("nowhere").unwrap().contains("不存在"));
+        assert_eq!(r.target_problem("a"), None);
+        assert_eq!(r.target_problem("S"), None, "an empty group exists; it is its state that refuses");
+
+        // A group that only holds failing groups is as empty as they are,
+        // and a selector pointing at one fails with it.
+        r.add_group(Group::new("OUTER-AUTO", GroupKind::Fallback, vec!["U".into(), "F".into()]));
+        r.add_group(Group::new("OUTER-SEL", GroupKind::Selector, vec!["U".into(), "a".into()]));
+        assert_eq!(exit_of(&r, "OUTER-AUTO"), "refused: empty");
+        assert_eq!(exit_of(&r, "OUTER-SEL"), "refused: member-failed");
+        let status = r.group_status("OUTER-SEL").unwrap();
+        assert_eq!((status.state, status.now.as_str()), ("member-failed", "U"));
+        // An automatic group passes over a failing member when another works.
+        r.add_group(Group::new("MIXED", GroupKind::Fallback, vec!["U".into(), "b".into()]));
+        assert_eq!(exit_of(&r, "MIXED"), "b");
+    }
+
+    #[test]
+    fn automatic_groups_never_pick_direct_unless_it_is_a_member() {
+        for kind in [GroupKind::UrlTest, GroupKind::Fallback, GroupKind::LoadBalance] {
+            let mut r = with_builtins();
+            r.add_group(Group::new("AUTO", kind, vec!["a".into(), "b".into()]));
+            r.add_group(Group::new("WITH-DIRECT", kind, vec!["a".into(), "DIRECT".into()]));
+            assert!(["a", "b"].contains(&exit_of(&r, "AUTO").as_str()), "{kind:?}: untested members are usable");
+            r.node("a").unwrap().record(0);
+            assert_eq!(exit_of(&r, "AUTO"), "b", "{kind:?}");
+            r.node("b").unwrap().record(0);
+            // All known dead: refused, whatever the kind. Never DIRECT.
+            for _ in 0..4 {
+                assert_eq!(exit_of(&r, "AUTO"), "refused: all-dead", "{kind:?}");
+            }
+            let status = r.group_status("AUTO").unwrap();
+            assert_eq!((status.state, status.exit.as_str()), ("all-dead", "REJECT"), "{kind:?}");
+            // DIRECT written as a member is a member like any other.
+            assert_eq!(exit_of(&r, "WITH-DIRECT"), "DIRECT", "{kind:?}");
+            let status = r.group_status("WITH-DIRECT").unwrap();
+            assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("ok", "DIRECT", false), "{kind:?}");
+            // ... and when it is dead too, the group is all-dead, not direct.
+            r.node("DIRECT").unwrap().record(0);
+            assert_eq!(exit_of(&r, "WITH-DIRECT"), "refused: all-dead", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_failure_policy_decides_between_refusing_and_going_direct() {
+        let mut r = with_builtins();
+        r.add_group(Group::new("EMPTY", GroupKind::Selector, vec![]));
+        r.add_group(Group::new("AUTO", GroupKind::UrlTest, vec!["a".into(), "b".into()]));
+        r.add_group(Group::new("PROXY", GroupKind::Selector, vec!["AUTO".into(), "c".into()]));
+        let (empty, auto, proxy) =
+            (r.group("EMPTY").unwrap().clone(), r.group("AUTO").unwrap().clone(), r.group("PROXY").unwrap().clone());
+        assert_eq!((empty.on_failure(), empty.policy_source()), (OnFailure::Reject, PolicySource::Default));
+
+        empty.set_on_failure(OnFailure::Direct, PolicySource::User);
+        let resolved = r.route("EMPTY").ok().unwrap();
+        assert_eq!((resolved.node.name.as_str(), resolved.chain.clone()), ("DIRECT", vec!["DIRECT".to_string(), "EMPTY".to_string()]));
+        assert_eq!(resolved.fallback.as_ref().unwrap().kind, FailureKind::Empty);
+        let status = r.group_status("EMPTY").unwrap();
+        assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("empty", "DIRECT", true));
+        assert!(status.reason.unwrap().contains("失败策略"));
+
+        // The policy does nothing while the group works.
+        auto.set_on_failure(OnFailure::Direct, PolicySource::Profile);
+        assert_eq!(exit_of(&r, "PROXY"), "a");
+        assert_eq!(r.group_status("AUTO").unwrap().state, "ok");
+        // All dead: the group's own policy applies, and the enclosing
+        // selector reports that it is direct only by that policy.
+        r.node("a").unwrap().record(0);
+        r.node("b").unwrap().record(0);
+        let resolved = r.route("PROXY").ok().unwrap();
+        assert_eq!(resolved.chain, ["DIRECT", "AUTO", "PROXY"]);
+        let status = r.group_status("PROXY").unwrap();
+        assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("member-failed", "DIRECT", true));
+        assert_eq!(r.group_status("AUTO").unwrap().state, "all-dead");
+        // Back to reject: refused again, at once.
+        auto.set_on_failure(OnFailure::Reject, PolicySource::User);
+        assert_eq!(exit_of(&r, "PROXY"), "refused: member-failed");
+        // The outer group may have its own permission.
+        proxy.set_on_failure(OnFailure::Direct, PolicySource::User);
+        assert_eq!(r.route("PROXY").ok().unwrap().chain, ["DIRECT", "PROXY"]);
+
+        assert_eq!(OnFailure::parse(" Direct "), Some(OnFailure::Direct));
+        assert_eq!(OnFailure::parse("reject"), Some(OnFailure::Reject));
+        assert_eq!(OnFailure::parse("pass"), None);
+    }
+
+    #[test]
+    fn groups_that_refer_to_each_other_end_in_a_refusal_not_a_hang() {
+        // The loader removes such circles; this is the backstop behind it.
+        let mut r = with_builtins();
+        r.add_group(Group::new("A", GroupKind::Selector, vec!["B".into()]));
+        r.add_group(Group::new("B", GroupKind::Selector, vec!["A".into()]));
+        assert!(exit_of(&r, "A").starts_with("refused"));
+        assert_eq!(r.group_status("A").unwrap().exit, "REJECT");
     }
 
     struct Fixed(Vec<IpAddr>);

@@ -16,10 +16,10 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::core::{Core, CoreError};
-use crate::dispatcher::Mode;
+use crate::dispatcher::{Mode, RuntimeState};
 use crate::logbus::level_rank;
 use crate::profiles::rfc3339;
-use crate::proxies::{Registry, DEFAULT_TEST_URL, GLOBAL};
+use crate::proxies::{OnFailure, Registry, DEFAULT_TEST_URL, GLOBAL};
 
 type App = Arc<Core>;
 
@@ -71,6 +71,7 @@ pub fn router(core: App) -> Router {
         .route("/ferry/tun", put(set_tun))
         .route("/ferry/autoupdate", put(set_auto_update))
         .route("/ferry/rules", get(get_custom_rules).put(set_custom_rules))
+        .route("/ferry/groups/{name}/failure", put(set_group_failure))
         .route("/ferry/profiles", get(list_profiles).post(import_profile))
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
@@ -193,17 +194,43 @@ async fn patch_configs(State(core): State<App>, Json(body): Json<Value>) -> ApiR
 
 fn proxy_json(registry: &Registry, name: &str) -> Option<Value> {
     if let Some(group) = registry.group(name) {
-        let history = registry
-            .resolve(name)
-            .map(|(node, _)| node.history())
-            .unwrap_or_default();
+        // One lookup answers everything: a second one would move a
+        // load-balancing group on to its next member.
+        let status = registry.group_status(name)?;
+        let history = registry.node(&status.exit).map(|node| node.history()).unwrap_or_default();
+        let unavailable: Vec<Value> =
+            group.unavailable.iter().map(|(name, reason)| json!({ "name": name, "reason": reason })).collect();
         return Some(json!({
             "name": group.name,
             "type": group.kind.as_str(),
             "udp": true,
-            "now": registry.resolve(name).and_then(|(_, chain)| chain.iter().rev().nth(1).cloned()).unwrap_or_else(|| group.now()),
+            "now": status.now,
             "all": group.members,
             "history": history_json(&history),
+            // Ferry extensions. `state` is `ok` or why the group cannot
+            // carry a connection (`empty`, `all-dead`, `member-failed`,
+            // `loop`), `reason` says it for the user, and `exit` is what a
+            // connection sent here gets right now: a node's name, `REJECT`,
+            // or `DIRECT` with `exitByPolicy` when only the failure policy
+            // allows it.
+            "state": status.state,
+            "reason": status.reason,
+            "exit": status.exit,
+            "exitByPolicy": status.by_policy,
+            "onFailure": group.on_failure().as_str(),
+            "onFailureFrom": group.policy_source().as_str(),
+            "unavailable": unavailable,
+        }));
+    }
+    // A node of the profile that could not be built: listed, never used.
+    if let Some(reason) = registry.unavailable(name) {
+        return Some(json!({
+            "name": name,
+            "type": "Unavailable",
+            "udp": false,
+            "history": [],
+            "state": "unavailable",
+            "reason": reason,
         }));
     }
     let node = registry.node(name)?;
@@ -241,7 +268,14 @@ async fn get_proxies(State(core): State<App>) -> Json<Value> {
             all.insert(name, value);
         }
     }
-    Json(json!({ "proxies": all }))
+    // Kept out of `proxies`, where Clash dashboards expect only what can be
+    // used: the profile's nodes and groups that could not be built.
+    let unavailable: serde_json::Map<String, Value> = registry
+        .unavailable_order
+        .iter()
+        .filter_map(|name| registry.unavailable(name).map(|reason| (name.clone(), json!(reason))))
+        .collect();
+    Json(json!({ "proxies": all, "unavailable": unavailable }))
 }
 
 async fn get_proxy(State(core): State<App>, Path(name): Path<String>) -> ApiResult<Json<Value>> {
@@ -286,6 +320,9 @@ async fn proxy_delay(
     Query(q): Query<DelayQuery>,
 ) -> ApiResult<Json<Value>> {
     let rt = core.dispatcher.runtime.load_full();
+    if let Some(reason) = rt.registry.unavailable(&name) {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("{name} 不可用：{reason}")));
+    }
     if !rt.registry.contains(&name) {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("没有名为 {name} 的代理")));
     }
@@ -318,6 +355,8 @@ async fn group_delay(
 
 async fn get_rules(State(core): State<App>) -> Json<Value> {
     let rt = core.dispatcher.runtime.load();
+    // Thousands of rules share a handful of policies; look each up once.
+    let mut problems: HashMap<&str, Option<String>> = HashMap::new();
     let rules: Vec<Value> = rt
         .rules
         .rules()
@@ -328,10 +367,31 @@ async fn get_rules(State(core): State<App>) -> Json<Value> {
             if i < rt.custom_rules {
                 rule["custom"] = json!(true);
             }
+            // Ferry extension: the rule is in force but its policy does not
+            // exist or could not be built, so what it matches is refused.
+            let problem = problems.entry(&*r.target).or_insert_with(|| rt.registry.target_problem(&r.target));
+            if let Some(problem) = problem {
+                rule["refuses"] = json!(problem);
+            }
             rule
         })
         .collect();
     Json(json!({ "rules": rules }))
+}
+
+#[derive(Deserialize)]
+struct FailureBody {
+    policy: String,
+}
+
+async fn set_group_failure(
+    State(core): State<App>,
+    Path(group): Path<String>,
+    Json(body): Json<FailureBody>,
+) -> ApiResult<StatusCode> {
+    let policy = OnFailure::parse(&body.policy).ok_or_else(|| bad_request("policy 只能是 reject 或 direct"))?;
+    core.set_group_failure(&group, policy).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_custom_rules(State(core): State<App>) -> Json<Value> {
@@ -521,7 +581,27 @@ async fn logs(State(core): State<App>, Query(q): Query<LogQuery>, ws: MaybeWs) -
 async fn status(State(core): State<App>) -> Json<Value> {
     let rt = core.dispatcher.runtime.load();
     let settings = core.settings();
+    // What is actually running, as opposed to what the settings ask for:
+    // `ok` (a profile), `none` (no profile selected: everything passes
+    // through directly) or `blocked` (nothing valid could be loaded: every
+    // connection is refused, and the system proxy and TUN are held back).
+    let (state, reason) = match &rt.state {
+        RuntimeState::Profile => ("ok", None),
+        RuntimeState::NoProfile => ("none", None),
+        RuntimeState::Blocked(why) => ("blocked", Some(why.clone())),
+    };
+    let (held_sysproxy, held_tun) = core.held();
+    let config = json!({
+        "state": state,
+        "reason": reason,
+        // The last load that failed, when none has succeeded since. Unless
+        // `state` is `blocked`, the configuration from before it is running.
+        "error": core.load_error(),
+        "held": { "sysProxy": held_sysproxy, "tun": held_tun },
+        "refused": core.dispatcher.refused(),
+    });
     Json(json!({
+        "config": config,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime": core.started.elapsed().as_secs(),
         "privileged": core.privileged,
@@ -621,5 +701,89 @@ mod tests {
         assert_eq!(percent_decode("%4"), "%4");
         assert_eq!(percent_decode("%a\u{e9}"), "%a\u{e9}", "must not split a multi-byte character");
         assert_eq!(percent_decode("%E4%B8%AD"), "\u{4e2d}");
+    }
+
+    #[tokio::test]
+    async fn the_api_says_what_is_failing_and_where_traffic_really_goes() {
+        use crate::core::testing::{seed, start, TempDir};
+
+        let dir = TempDir::new("api");
+        let core = start(&dir, json!({})).await;
+        let yaml = "proxies:\n  - {name: odd, type: made-up-protocol, server: s, port: 1}\n\
+                    proxy-groups:\n  - {name: PROXY, type: select, proxies: [AUTO, odd, DIRECT]}\n\
+                    \x20 - {name: AUTO, type: url-test, proxies: [odd]}\n  - {name: OPEN, type: select, proxies: [DIRECT]}\n\
+                    rules:\n  - DOMAIN,x.test,odd\n  - DOMAIN,d.test,OPEN\n  - MATCH,PROXY\n";
+        core.import_profile(None, None, Some(yaml.into())).await.unwrap();
+
+        let Json(body) = get_proxies(State(core.clone())).await;
+        let auto = &body["proxies"]["AUTO"];
+        assert_eq!((auto["state"].as_str(), auto["exit"].as_str()), (Some("empty"), Some("REJECT")), "{auto}");
+        assert_eq!(auto["exitByPolicy"], json!(false));
+        assert_eq!((auto["onFailure"].as_str(), auto["onFailureFrom"].as_str()), (Some("reject"), Some("default")));
+        assert!(auto["reason"].as_str().unwrap().contains("没有可用成员"), "{auto}");
+        assert_eq!(auto["all"], json!([]));
+        assert_eq!(auto["unavailable"][0]["name"], json!("odd"));
+        assert!(auto["unavailable"][0]["reason"].as_str().unwrap().contains("made-up-protocol"));
+        // A group whose selected member is failing does not look healthy.
+        let proxy = &body["proxies"]["PROXY"];
+        assert_eq!((proxy["state"].as_str(), proxy["now"].as_str(), proxy["exit"].as_str()), (Some("member-failed"), Some("AUTO"), Some("REJECT")));
+        assert_eq!(proxy["all"], json!(["AUTO", "DIRECT"]));
+        // A healthy one: nothing to explain, and DIRECT is what the profile wrote.
+        let open = &body["proxies"]["OPEN"];
+        assert_eq!((open["state"].as_str(), open["exit"].as_str(), open["reason"].is_null()), (Some("ok"), Some("DIRECT"), true));
+        assert_eq!(open["exitByPolicy"], json!(false));
+        // The unusable node is listed with its reason, apart from the usable ones.
+        assert!(body["proxies"].get("odd").is_none());
+        assert!(body["unavailable"]["odd"].as_str().unwrap().contains("made-up-protocol"));
+        let Json(odd) = get_proxy(State(core.clone()), Path("odd".to_string())).await.ok().unwrap();
+        assert_eq!((odd["type"].as_str(), odd["state"].as_str()), (Some("Unavailable"), Some("unavailable")));
+
+        // The failure policy over the API.
+        let set = |group: &str, policy: &str| {
+            set_group_failure(State(core.clone()), Path(group.to_string()), Json(FailureBody { policy: policy.to_string() }))
+        };
+        assert_eq!(set("AUTO", "direct").await.ok(), Some(StatusCode::NO_CONTENT));
+        assert_eq!(set("AUTO", "sideways").await.err().unwrap().0, StatusCode::BAD_REQUEST);
+        assert_eq!(set("NOPE", "direct").await.err().unwrap().0, StatusCode::NOT_FOUND);
+        let Json(body) = get_proxies(State(core.clone())).await;
+        let auto = &body["proxies"]["AUTO"];
+        assert_eq!((auto["state"].as_str(), auto["exit"].as_str()), (Some("empty"), Some("DIRECT")), "still failing, and says so");
+        assert_eq!(auto["exitByPolicy"], json!(true));
+        assert_eq!((auto["onFailure"].as_str(), auto["onFailureFrom"].as_str()), (Some("direct"), Some("user")));
+        let proxy = &body["proxies"]["PROXY"];
+        assert_eq!((proxy["state"].as_str(), proxy["exit"].as_str()), (Some("member-failed"), Some("DIRECT")));
+        assert_eq!(proxy["exitByPolicy"], json!(true));
+        assert_eq!(set("AUTO", "reject").await.ok(), Some(StatusCode::NO_CONTENT));
+
+        // Rules that are in force but refuse are marked.
+        let Json(rules) = get_rules(State(core.clone())).await;
+        assert!(rules["rules"][0]["refuses"].as_str().unwrap().contains("odd"));
+        assert!(rules["rules"][1].get("refuses").is_none() && rules["rules"][2].get("refuses").is_none());
+
+        let Json(body) = status(State(core.clone())).await;
+        assert_eq!(body["config"]["state"], json!("ok"));
+        assert!(body["config"]["reason"].is_null() && body["config"]["error"].is_null());
+        assert_eq!(body["config"]["held"], json!({ "sysProxy": false, "tun": false }));
+        core.shutdown().await;
+
+        // No profile, and a first load that failed.
+        let dir = TempDir::new("api-none");
+        let core = start(&dir, json!({})).await;
+        let Json(body) = status(State(core.clone())).await;
+        assert_eq!(body["config"]["state"], json!("none"));
+        core.shutdown().await;
+
+        let dir = TempDir::new("api-blocked");
+        let id = seed(&dir, "not a profile {{{");
+        let core = start(&dir, json!({ "activeProfile": id, "sysProxy": true })).await;
+        let Json(body) = status(State(core.clone())).await;
+        assert_eq!(body["config"]["state"], json!("blocked"));
+        assert!(body["config"]["reason"].as_str().unwrap().contains("启动时订阅没能载入"));
+        assert_eq!(body["config"]["error"]["profile"], json!(id));
+        assert_eq!(body["config"]["held"]["sysProxy"], json!(true));
+        assert_eq!(body["sysProxy"], json!(false), "what is running, not what was asked for");
+        let Json(body) = get_proxies(State(core.clone())).await;
+        assert_eq!(body["proxies"], json!({}), "a blocked core has no outbound at all");
+        core.shutdown().await;
     }
 }

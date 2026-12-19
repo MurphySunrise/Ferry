@@ -263,19 +263,28 @@ pub(crate) mod tests {
 
     #[test]
     fn every_prefix_is_incomplete_or_already_right() {
-        let bytes = hello("media.example.org");
-        let mut found_at = None;
-        for n in 0..=bytes.len() {
-            match sniff(&bytes[..n]) {
-                Sniff::Incomplete => assert!(found_at.is_none(), "went back to incomplete at {n}"),
-                Sniff::Host(h) => {
-                    assert_eq!(h, "media.example.org");
-                    found_at.get_or_insert(n);
+        // rustls shuffles the order of its extensions, so in some hellos the
+        // server name is the last one and is only known at the very end.
+        // Every hello must be read right; most must give the name early.
+        let mut early = 0;
+        for _ in 0..20 {
+            let bytes = hello("media.example.org");
+            let mut found_at = None;
+            for n in 0..=bytes.len() {
+                match sniff(&bytes[..n]) {
+                    Sniff::Incomplete => assert!(found_at.is_none(), "went back to incomplete at {n}"),
+                    Sniff::Host(h) => {
+                        assert_eq!(h, "media.example.org");
+                        found_at.get_or_insert(n);
+                    }
+                    Sniff::Nothing => panic!("gave up at {n} of {}", bytes.len()),
                 }
-                Sniff::Nothing => panic!("gave up at {n} of {}", bytes.len()),
+            }
+            if found_at.unwrap() < bytes.len() {
+                early += 1;
             }
         }
-        assert!(found_at.unwrap() < bytes.len(), "the name is known before the hello ends");
+        assert!(early > 0, "the name is known before the hello ends");
     }
 
     #[test]

@@ -107,6 +107,7 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
   color: #775f2f;
   font-size: 12.5px;
 }
+.banner.bad { background: var(--bad-weak); border-bottom-color: #e3cfcd; color: #8a4a46; }
 .page-head { display: flex; align-items: center; gap: 12px; flex: none; height: 52px; padding: 0 24px; }
 .page-head h1 { flex: none; font-size: 15px; font-weight: 600; }
 .actions { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: auto; font-size: 12.5px; }
@@ -193,11 +194,15 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 
 .badge { padding: 1px 7px; border-radius: 4px; background: #eceef1; color: var(--text-2); font-size: 11px; font-weight: 400; white-space: nowrap; }
 .badge.on { background: var(--ok-weak); color: #44705a; }
+.badge.bad { background: var(--bad-weak); color: #8f4f4b; }
+.badge.warn { background: var(--warn-weak); color: #7d6432; }
 
 .empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 48px 24px; text-align: center; }
 .empty-title { font-size: 14px; font-weight: 600; }
 .empty-detail { color: var(--text-2); }
 .note-bar { padding: 8px 12px; border-radius: 6px; background: var(--accent-weak); color: var(--accent-text); font-size: 12.5px; }
+.note-bar.warn { background: var(--warn-weak); color: #775f2f; }
+.note-bar.bad { background: var(--bad-weak); color: #8a4a46; }
 
 #toasts {
   position: fixed;
@@ -284,6 +289,23 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 .node-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 2px; font-size: 11.5px; }
 .node-type { min-width: 0; overflow: hidden; color: var(--text-3); text-overflow: ellipsis; white-space: nowrap; }
 .node-addr { margin-top: 2px; overflow: hidden; font-size: 11px; color: var(--text-3); text-overflow: ellipsis; white-space: nowrap; }
+/* A group that cannot carry a connection: the reason stays visible when folded. */
+.group.failing { border-color: #e3cfcd; }
+.group.degraded { border-color: #e6dcc4; }
+.group-now .exit.bad { color: var(--bad); }
+.group-now .exit.warn { color: var(--warn); }
+.group-alert { margin: 0 12px 8px 30px; padding: 6px 10px; border-radius: 6px; background: var(--bad-weak); color: #8a4a46; font-size: 12px; }
+.group-alert.warn { background: var(--warn-weak); color: #775f2f; }
+.group-policy { display: flex; align-items: center; gap: 10px; padding: 0 14px 8px 30px; font-size: 12px; color: var(--text-2); }
+.seg.small button { height: 20px; padding: 0 10px; font-size: 12px; }
+.node.failing .node-type { color: var(--bad); }
+.node.unavailable { border-style: dashed; background: transparent; color: var(--text-2); }
+.node.unavailable.selected { border-color: var(--bad); background: var(--bad-weak); }
+.unavail-list { display: grid; padding: 0 12px 10px 30px; }
+.unavail-row { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line-soft); font-size: 12px; }
+.unavail-row:last-child { border-bottom: 0; }
+.unavail-name, .unavail-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.unavail-reason { color: var(--text-2); }
 .delay { flex: none; }
 .delay.ok { color: var(--ok); }
 .delay.mid { color: var(--warn); }
@@ -321,6 +343,7 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 .custom-rules .foot { display: flex; align-items: flex-start; gap: 8px; }
 .custom-rules .note { flex: 1; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; }
 .custom-rules .note.bad { color: var(--bad); }
+.rule-table .tbody .c-proxy.refuses { color: var(--bad); }
 .rule-table .tbody .c-payload { font-family: var(--mono); font-size: 12px; -webkit-user-select: text; user-select: text; }
 .vspacer { position: relative; }
 .vwindow { position: absolute; top: 0; right: 0; left: 0; }

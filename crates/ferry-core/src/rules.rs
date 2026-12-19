@@ -430,6 +430,19 @@ impl<'a> MatchInput<'a> {
     }
 }
 
+/// What [`RuleEngine::build`] has to say about the lines it was given.
+#[derive(Default, Debug)]
+pub struct BuildReport {
+    /// Lines that could not be turned into a rule (unknown type, bad
+    /// payload), each with the reason. Nothing matches them, so the rules
+    /// after them decide.
+    pub skipped: Vec<String>,
+    /// Rules that are in force but name a policy that cannot be used, as
+    /// (line, policy). What they match is refused; it must not fall through
+    /// to a later rule that the user did not mean for it.
+    pub refusing: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub struct RuleEngine {
     rules: Vec<Rule>,
@@ -451,17 +464,21 @@ pub struct RuleEngine {
 }
 
 impl RuleEngine {
-    /// Builds the engine from profile rule lines. `known_target` tells whether a
-    /// policy name exists; rules pointing nowhere are dropped. Returns the
-    /// engine and a description of every rule that was skipped.
+    /// Builds the engine from profile rule lines. `usable_target` tells whether
+    /// a policy name can be routed through. A rule whose policy cannot is kept
+    /// all the same and reported as refusing: the router will find nothing
+    /// behind the name and refuse the connection, which is what must happen
+    /// to traffic the user meant for a proxy that is not there. Only a line
+    /// that cannot be understood at all is left out.
     pub fn build<'a>(
         lines: impl IntoIterator<Item = &'a String>,
         sets: &HashMap<String, Arc<RuleSet>>,
         geoip: Option<&Arc<GeoIp>>,
-        known_target: impl Fn(&str) -> bool,
-    ) -> (RuleEngine, Vec<String>) {
+        usable_target: impl Fn(&str) -> bool,
+    ) -> (RuleEngine, BuildReport) {
         let mut engine = RuleEngine { first_resolve: NONE, ..Default::default() };
         let mut skipped = Vec::new();
+        let mut refusing = Vec::new();
         let mut pending_cidrs: Vec<(IpNet, u32)> = Vec::new();
         let mut keyword_first: HashMap<String, u32> = HashMap::new();
         // Tens of thousands of rules use a handful of distinct type and
@@ -493,8 +510,8 @@ impl RuleEngine {
                     continue;
                 }
             };
-            if !known_target(target) {
-                skipped.push(format!("{line}（策略 {target} 不存在）"));
+            if target.is_empty() {
+                skipped.push(format!("{line}（没有写策略）"));
                 continue;
             }
             let matcher = match parse_matcher(&kind, payload, sets, geoip) {
@@ -504,6 +521,13 @@ impl RuleEngine {
                     continue;
                 }
             };
+            if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6") && parse_net(payload).is_none() {
+                skipped.push(format!("{line}（网段格式无效）"));
+                continue;
+            }
+            if !usable_target(target) {
+                refusing.push((line.to_string(), target.to_string()));
+            }
             let no_resolve = flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve"));
             let idx = engine.rules.len() as u32;
 
@@ -520,17 +544,14 @@ impl RuleEngine {
                 "DOMAIN-KEYWORD" => {
                     keyword_first.entry(payload.to_ascii_lowercase()).or_insert(idx);
                 }
-                "IP-CIDR" | "IP-CIDR6" => match parse_net(payload) {
-                    Some(net) => {
+                "IP-CIDR" | "IP-CIDR6" => {
+                    // Checked above, before the rule was counted.
+                    if let Some(net) = parse_net(payload) {
                         needs_ip = true;
                         engine.cidr_all.insert(net, idx);
                         pending_cidrs.push((net, idx));
                     }
-                    None => {
-                        skipped.push(format!("{line}（网段格式无效）"));
-                        continue;
-                    }
-                },
+                }
                 _ => engine.slow.push(idx),
             }
             if needs_ip && !no_resolve && engine.first_resolve == NONE {
@@ -564,7 +585,7 @@ impl RuleEngine {
                 }
             }
         }
-        (engine, skipped)
+        (engine, BuildReport { skipped, refusing })
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -649,8 +670,8 @@ mod tests {
 
     fn engine(lines: &[&str]) -> RuleEngine {
         let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let (e, skipped) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
-        assert!(skipped.is_empty(), "{skipped:?}");
+        let (e, report) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
+        assert!(report.skipped.is_empty() && report.refusing.is_empty(), "{report:?}");
         e
     }
 
@@ -709,13 +730,13 @@ mod tests {
         assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "FINAL");
 
         assert!(!engine(&["DOMAIN,a.test,X", "MATCH,Y"]).uses_process());
-        let (_, skipped) = RuleEngine::build(
+        let (_, report) = RuleEngine::build(
             &["PROCESS-NAME,,X".to_string(), "PROCESS-NAME-REGEX,(,X".to_string()],
             &HashMap::new(),
             None,
             |_| true,
         );
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert_eq!(report.skipped.len(), 2, "{report:?}");
     }
 
     /// Reference implementation: plain first-match scan.
@@ -833,11 +854,16 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let (e, skipped) = RuleEngine::build(&lines, &sets, None, |t| t != "NOPE");
-        assert_eq!(skipped.len(), 4, "{skipped:?}");
+        let (e, report) = RuleEngine::build(&lines, &sets, None, |t| t != "NOPE");
+        // Three lines cannot be understood and match nothing.
+        assert_eq!(report.skipped.len(), 3, "{report:?}");
+        // The rule to a policy that is not there stays in force, so that
+        // what it matches is refused instead of falling through to MATCH.
+        assert_eq!(report.refusing, [("DOMAIN,x.test,NOPE".to_string(), "NOPE".to_string())]);
         let target = |d: Option<&str>, ip: Option<&str>, port| {
             e.rule(e.find(&input(d, ip, port)).unwrap()).target.to_string()
         };
+        assert_eq!(target(Some("x.test"), None, 80), "NOPE");
         assert_eq!(target(Some("x.ads.test"), None, 80), "REJECT");
         assert_eq!(target(Some("ads.test"), None, 80), "REJECT");
         assert_eq!(target(Some("sub.test"), None, 80), "PROXY");
@@ -893,8 +919,8 @@ mod tests {
             });
         }
         lines.push("MATCH,END".into());
-        let (e, skipped) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
-        assert!(skipped.is_empty());
+        let (e, report) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
+        assert!(report.skipped.is_empty());
         for n in 0..2000u32 {
             let domain = format!("h{}.s{}.test", n % 17, n % 900);
             let kw = format!("a.kw{}x.org", n % 120);
