@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,8 @@ use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxT
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl,
-    TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket,
+    HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpProtocol, Ipv4Packet,
+    Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
@@ -30,6 +30,10 @@ use crate::packet::{self, tests::udp_packet};
 use crate::stack::{self, FlowObserver, StackConfig};
 
 const APP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 10);
+/// The device's own IPv6 address in these tests.
+const OWN6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+const APP6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x10);
+const REMOTE6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
 
 const PORT_ECHO: u16 = 7;
@@ -197,6 +201,17 @@ fn harness_observed(
     linger: Duration,
     observer: Option<Arc<dyn FlowObserver>>,
 ) -> Harness {
+    harness_v6(dns_hijack, udp_idle, linger, observer, true, DnsConfig::default())
+}
+
+fn harness_v6(
+    dns_hijack: bool,
+    udp_idle: Duration,
+    linger: Duration,
+    observer: Option<Arc<dyn FlowObserver>>,
+    ipv6: bool,
+    dns: DnsConfig,
+) -> Harness {
     let (out_tx, out) = mpsc::unbounded_channel();
     let dev = Arc::new(MemDevice { inbound: Mutex::new(VecDeque::new()), ready: Notify::new(), outbound: out_tx });
     let (tcp, tcp_sessions) = mpsc::unbounded_channel();
@@ -204,11 +219,12 @@ fn harness_observed(
     let (ended, udp_ended) = mpsc::unbounded_channel();
     let (late, late_read) = mpsc::unbounded_channel();
     let handler = Arc::new(TestHandler { tcp, udp, udp_ended: ended, late_read: late });
-    let dns = Dns::new(DnsConfig::default()).unwrap();
+    let dns = Dns::new(dns).unwrap();
     let cancel = CancellationToken::new();
     let cfg = StackConfig {
         address: Ipv4Addr::new(198, 18, 0, 1),
         prefix: 16,
+        address6: ipv6.then_some((OWN6, 64)),
         mtu: 1500,
         dns_hijack,
         udp_idle,
@@ -298,21 +314,34 @@ struct Client {
 
 impl Client {
     fn new() -> Self {
+        Self::with_addr6(APP6)
+    }
+
+    /// A client whose IPv6 address is `addr6` (its IPv4 address is `APP`).
+    fn with_addr6(addr6: Ipv6Addr) -> Self {
         let mut dev = ClientDev::default();
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = 0x5eed;
         let mut iface = Interface::new(config, &mut dev, SmolInstant::from_micros(0));
-        iface.update_ip_addrs(|a| a.push(IpCidr::new(IpAddress::Ipv4(APP), 24)).unwrap());
+        iface.update_ip_addrs(|a| {
+            a.push(IpCidr::new(IpAddress::Ipv4(APP), 24)).unwrap();
+            a.push(IpCidr::new(IpAddress::Ipv6(addr6), 64)).unwrap();
+        });
         iface.routes_mut().add_default_ipv4_route(Ipv4Addr::new(192, 168, 1, 1)).unwrap();
+        // Any address of the client's own network will do as a gateway: the
+        // medium is IP, so it is never looked up.
+        let gateway = Ipv6Addr::from(u128::from(addr6) ^ 0xff);
+        iface.routes_mut().add_default_ipv6_route(gateway).unwrap();
         Self { dev, iface, sockets: SocketSet::new(Vec::new()), epoch: Instant::now() }
     }
 
-    fn connect(&mut self, local_port: u16, remote: SocketAddrV4) -> SocketHandle {
+    fn connect(&mut self, local_port: u16, remote: impl Into<SocketAddr>) -> SocketHandle {
+        let remote = remote.into();
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
             tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
         );
-        socket.connect(self.iface.context(), (IpAddress::Ipv4(*remote.ip()), remote.port()), local_port).unwrap();
+        socket.connect(self.iface.context(), (IpAddress::from(remote.ip()), remote.port()), local_port).unwrap();
         self.sockets.add(socket)
     }
 
@@ -978,4 +1007,699 @@ async fn flows_from_foreign_sources_are_reported() {
     tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
     assert_eq!(*seen.0.lock().unwrap(), vec![(APP, REMOTE)]);
     h.cancel.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// IPv6
+// ---------------------------------------------------------------------------
+
+fn remote6(port: u16) -> SocketAddrV6 {
+    SocketAddrV6::new(REMOTE6, port, 0, 0)
+}
+
+fn app6(port: u16) -> SocketAddrV6 {
+    SocketAddrV6::new(APP6, port, 0, 0)
+}
+
+/// An IPv6 packet carrying `payload` as protocol `next_header`.
+fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, next_header: IpProtocol, hop_limit: u8, payload: &[u8]) -> Vec<u8> {
+    let ip = Ipv6Repr { src_addr: src, dst_addr: dst, next_header, payload_len: payload.len(), hop_limit };
+    let mut buf = vec![0u8; ip.buffer_len() + payload.len()];
+    ip.emit(&mut Ipv6Packet::new_unchecked(&mut buf[..]));
+    buf[ip.buffer_len()..].copy_from_slice(payload);
+    buf
+}
+
+fn tcp_packet6(src: SocketAddrV6, dst: SocketAddrV6, control: TcpControl, seq: i32, ack: Option<i32>) -> Vec<u8> {
+    let caps = ChecksumCapabilities::default();
+    let tcp = TcpRepr {
+        src_port: src.port(),
+        dst_port: dst.port(),
+        control,
+        seq_number: TcpSeqNumber(seq),
+        ack_number: ack.map(TcpSeqNumber),
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: if control == TcpControl::Syn { Some(1440) } else { None },
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+    let mut segment = vec![0u8; tcp.buffer_len()];
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(&mut segment[..]),
+        &IpAddress::Ipv6(*src.ip()),
+        &IpAddress::Ipv6(*dst.ip()),
+        &caps,
+    );
+    ipv6_packet(*src.ip(), *dst.ip(), IpProtocol::Tcp, 64, &segment)
+}
+
+fn icmp6_packet(src: Ipv6Addr, dst: Ipv6Addr, hop_limit: u8, icmp: &Icmpv6Repr) -> Vec<u8> {
+    let mut body = vec![0u8; icmp.buffer_len()];
+    icmp.emit(&src, &dst, &mut Icmpv6Packet::new_unchecked(&mut body[..]), &ChecksumCapabilities::default());
+    ipv6_packet(src, dst, IpProtocol::Icmpv6, hop_limit, &body)
+}
+
+/// An ICMPv6 message of type `kind` with `body` after the checksum, its
+/// checksum filled in. For the neighbour discovery messages smoltcp only
+/// builds on an Ethernet medium.
+fn icmp6_raw(src: Ipv6Addr, dst: Ipv6Addr, hop_limit: u8, kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut msg = vec![kind, 0, 0, 0];
+    msg.extend_from_slice(body);
+    let mut acc: u32 = 0;
+    let mut add = |bytes: &[u8]| {
+        for pair in bytes.chunks(2) {
+            acc += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        }
+    };
+    add(&src.octets());
+    add(&dst.octets());
+    add(&(msg.len() as u32).to_be_bytes());
+    add(&[0, 0, 0, 58]);
+    add(&msg);
+    while acc >> 16 != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    msg[2..4].copy_from_slice(&(!(acc as u16)).to_be_bytes());
+    ipv6_packet(src, dst, IpProtocol::Icmpv6, hop_limit, &msg)
+}
+
+/// Checks the UDP checksum of an unfragmented IPv6 datagram and returns
+/// (src, dst, payload).
+fn check_udp6(packet: &[u8]) -> (SocketAddrV6, SocketAddrV6, Vec<u8>) {
+    let ip = Ipv6Packet::new_checked(packet).unwrap();
+    assert_eq!(ip.next_header(), IpProtocol::Udp);
+    assert_eq!(ip.payload_len() as usize + 40, packet.len());
+    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+    assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+    (
+        SocketAddrV6::new(ip.src_addr(), udp.src_port(), 0, 0),
+        SocketAddrV6::new(ip.dst_addr(), udp.dst_port(), 0, 0),
+        udp.payload().to_vec(),
+    )
+}
+
+/// The TCP segment in an IPv6 packet from the stack, its checksum checked.
+fn tcp6_of(packet: &[u8]) -> (Ipv6Addr, Ipv6Addr, TcpPacket<&[u8]>) {
+    let ip = Ipv6Packet::new_checked(packet).unwrap();
+    assert_eq!(ip.next_header(), IpProtocol::Tcp);
+    let (src, dst) = (ip.src_addr(), ip.dst_addr());
+    let tcp = TcpPacket::new_checked(&packet[40..]).unwrap();
+    assert!(tcp.verify_checksum(&src.into(), &dst.into()));
+    (src, dst, tcp)
+}
+
+#[tokio::test]
+async fn ipv6_syn_is_answered_and_stray_segments_are_reset() {
+    let mut h = harness();
+    let src = app6(51000);
+    let dst = remote6(PORT_ECHO);
+
+    h.dev.inject(tcp_packet6(src, dst, TcpControl::Syn, 1000, None));
+    let reply = h.next_out().await;
+    let (from, to, tcp) = tcp6_of(&reply);
+    // The answer claims to come from the remote host the application dialled.
+    assert_eq!((from, to), (REMOTE6, APP6));
+    assert_eq!((tcp.src_port(), tcp.dst_port()), (PORT_ECHO, 51000));
+    assert!(tcp.syn() && tcp.ack() && !tcp.rst());
+    assert_eq!(tcp.ack_number(), TcpSeqNumber(1001));
+    // The MSS leaves room for the larger IPv6 header.
+    let server_seq = tcp.seq_number().0;
+
+    assert!(h.tcp_sessions.try_recv().is_err());
+    h.dev.inject(tcp_packet6(src, dst, TcpControl::None, 1001, Some(server_seq.wrapping_add(1))));
+    let session = tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
+    assert_eq!(session.network, Network::Tcp);
+    assert_eq!(session.inbound, InboundKind::Tun);
+    assert_eq!(session.source, SocketAddr::V6(src));
+    assert_eq!(session.target, Target::ip(REMOTE6.into(), PORT_ECHO));
+
+    // A segment for a connection that does not exist gets a reset.
+    h.dev.inject(tcp_packet6(app6(52000), dst, TcpControl::None, 5, Some(77)));
+    let reply = loop {
+        let p = h.next_out().await;
+        if tcp6_of(&p).2.dst_port() == 52000 {
+            break p;
+        }
+    };
+    assert!(tcp6_of(&reply).2.rst());
+}
+
+#[tokio::test]
+async fn ipv6_tcp_echo_small_and_large_then_close() {
+    let mut h = harness();
+    let mut c = Client::new();
+    let s = c.connect(40000, remote6(PORT_ECHO));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+
+    let session = c.session(&mut h).await;
+    assert_eq!(session.source, SocketAddr::V6(app6(40000)));
+    assert_eq!(session.target.host, Host::Ip(REMOTE6.into()));
+    assert_eq!(session.target.port, PORT_ECHO);
+
+    assert_eq!(c.exchange(&mut h, s, b"hello", 5).await, b"hello");
+    let big = pattern(400_000);
+    let echoed = c.exchange(&mut h, s, &big, big.len()).await;
+    assert!(echoed == big, "echoed data differs");
+
+    c.socket(s).close();
+    c.until(&mut h, "both sides closed", |c| {
+        matches!(c.socket(s).state(), tcp::State::TimeWait | tcp::State::Closed)
+    })
+    .await;
+
+    // The flow is forgotten: the same address pair can connect again.
+    c.sockets.remove(s);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let s2 = c.connect(40000, remote6(PORT_ECHO));
+    c.until(&mut h, "second handshake", |c| c.socket(s2).may_send()).await;
+    assert_eq!(c.exchange(&mut h, s2, b"again", 5).await, b"again");
+}
+
+#[tokio::test]
+async fn ipv6_handler_writes_first_and_half_close_works() {
+    let mut h = harness();
+    let mut c = Client::new();
+    // The handler sends everything, then FIN.
+    let s = c.connect(40002, remote6(PORT_SOURCE));
+    let mut got = Vec::new();
+    c.until(&mut h, "all data and FIN", |c| {
+        let s = c.socket(s);
+        while s.can_recv() {
+            s.recv(|chunk| {
+                got.extend_from_slice(chunk);
+                (chunk.len(), ())
+            })
+            .unwrap();
+        }
+        s.state() == tcp::State::CloseWait
+    })
+    .await;
+    assert_eq!(got.len(), SOURCE_BYTES);
+    assert!(got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+
+    // The application half-closes and still gets the reply.
+    let s = c.connect(40001, remote6(PORT_REPLY_AT_EOF));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+    c.socket(s).send_slice(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    c.socket(s).close();
+    let mut got = Vec::new();
+    c.until(&mut h, "reply and FIN", |c| {
+        let s = c.socket(s);
+        while s.can_recv() {
+            s.recv(|chunk| {
+                got.extend_from_slice(chunk);
+                (chunk.len(), ())
+            })
+            .unwrap();
+        }
+        !s.may_recv()
+    })
+    .await;
+    assert_eq!(got, b"got 18 bytes");
+}
+
+#[tokio::test]
+async fn ipv6_tcp_from_the_device_address() {
+    // What the split routes deliver: the kernel picks the device's own IPv6
+    // address as the source.
+    let mut h = harness();
+    let mut c = Client::with_addr6(OWN6);
+    let s = c.connect(40010, remote6(PORT_ECHO));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+    assert_eq!(c.session(&mut h).await.source, SocketAddr::V6(SocketAddrV6::new(OWN6, 40010, 0, 0)));
+    assert_eq!(c.exchange(&mut h, s, b"own", 3).await, b"own");
+    // And to an address in the device's own network (a fake IPv6 address).
+    let fake = SocketAddrV6::new(Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0x55), 443, 0, 0);
+    let s = c.connect(40011, fake);
+    c.until(&mut h, "handshake to a fake address", |c| c.socket(s).may_send()).await;
+    let session = c.session(&mut h).await;
+    assert_eq!(session.target, Target::from(SocketAddr::V6(fake)));
+    assert_eq!(c.exchange(&mut h, s, b"fake", 4).await, b"fake");
+}
+
+#[tokio::test]
+async fn ipv6_dropped_stream_and_stop_reset_connections() {
+    let mut h = harness();
+    let mut c = Client::new();
+    let s = c.connect(40003, remote6(PORT_DROP));
+    c.until(&mut h, "FIN from the stack", |c| c.socket(s).state() == tcp::State::CloseWait).await;
+    c.socket(s).send_slice(&pattern(5000)).unwrap();
+    c.socket(s).close();
+    c.until(&mut h, "closed", |c| c.socket(s).state() == tcp::State::Closed).await;
+
+    let s = c.connect(40004, remote6(PORT_ECHO));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+    h.cancel.cancel();
+    c.until(&mut h, "reset", |c| c.socket(s).state() == tcp::State::Closed).await;
+    assert!(h.task.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn ipv6_slow_reader_gets_everything_and_is_reset_after_the_linger() {
+    let mut h = harness_full(true, Duration::from_secs(60), Duration::from_millis(300));
+    let mut c = Client::new();
+    let s = c.connect(44000, remote6(PORT_WRITE_AND_LEAVE));
+    c.until(&mut h, "receive buffer full", |c| c.socket(s).recv_queue() >= 60_000).await;
+    let paused = Instant::now();
+    while paused.elapsed() < Duration::from_millis(1200) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.step(&mut h).await;
+    }
+    let mut got = 0;
+    c.until(&mut h, "the rest and the FIN", |c| {
+        let s = c.socket(s);
+        while s.can_recv() {
+            s.recv(|chunk| {
+                got += chunk.len();
+                (chunk.len(), ())
+            })
+            .unwrap();
+        }
+        !s.may_recv()
+    })
+    .await;
+    assert_eq!(got, LEAVE_BYTES);
+    assert_eq!(c.socket(s).state(), tcp::State::CloseWait, "ended by FIN, not by a reset");
+    c.until(&mut h, "reset after the linger", |c| c.socket(s).state() == tcp::State::Closed).await;
+}
+
+#[tokio::test]
+async fn ipv6_udp_round_trip() {
+    let mut h = harness();
+    let src = app6(5000);
+    let dst1 = remote6(9999);
+    let dst2 = SocketAddrV6::new("2001:4860:4860::8844".parse().unwrap(), 1234, 0, 0);
+
+    h.dev.inject(packet::tests::udp_packet6(src, dst1, b"ping"));
+    assert_eq!(check_udp6(&h.next_out().await), (dst1, src, b"ping".to_vec()));
+    let session = h.udp_sessions.recv().await.unwrap();
+    assert_eq!(session.network, Network::Udp);
+    assert_eq!(session.inbound, InboundKind::Tun);
+    assert_eq!(session.source, SocketAddr::V6(src));
+    assert_eq!(session.target, Target::from(SocketAddr::V6(dst1)));
+
+    // Another destination from the same socket: same association.
+    h.dev.inject(packet::tests::udp_packet6(src, dst2, b"pong"));
+    assert_eq!(check_udp6(&h.next_out().await), (dst2, src, b"pong".to_vec()));
+    assert!(h.udp_sessions.try_recv().is_err());
+
+    // Another source socket: a new association.
+    let src2 = app6(5001);
+    h.dev.inject(packet::tests::udp_packet6(src2, dst1, b"x"));
+    assert_eq!(check_udp6(&h.next_out().await), (dst1, src2, b"x".to_vec()));
+    assert_eq!(h.udp_sessions.recv().await.unwrap().source, SocketAddr::V6(src2));
+
+    // A reply "from" a domain cannot be shown to the application: dropped.
+    h.dev.inject(packet::tests::udp_packet6(src, dst1, b"domain"));
+    h.expect_silence().await;
+
+    // A reply too large for one packet comes back as IPv6 fragments.
+    let big = pattern(3000);
+    h.dev.inject(packet::tests::udp_packet6(src, dst1, b"big"));
+    let mut datagram = Vec::new();
+    loop {
+        let p = h.next_out().await;
+        assert!(p.len() <= 1500);
+        let ip = Ipv6Packet::new_checked(&p[..]).unwrap();
+        assert_eq!(ip.next_header(), IpProtocol::Ipv6Frag);
+        let frag = &ip.payload()[..8];
+        assert_eq!(u16::from_be_bytes([frag[2], frag[3]]) as usize & !7, datagram.len());
+        datagram.extend_from_slice(&ip.payload()[8..]);
+        if frag[3] & 1 == 0 {
+            break;
+        }
+    }
+    let udp = UdpPacket::new_checked(&datagram[..]).unwrap();
+    assert!(udp.verify_checksum(&(*dst1.ip()).into(), &(*src.ip()).into()));
+    assert_eq!(udp.payload(), &big[..]);
+}
+
+#[tokio::test]
+async fn ipv6_udp_association_ends_when_idle() {
+    let mut h = harness_with(true, Duration::from_millis(200));
+    let src = app6(5000);
+    let dst = remote6(9999);
+    h.dev.inject(packet::tests::udp_packet6(src, dst, b"one"));
+    h.next_out().await;
+    h.udp_sessions.recv().await.unwrap();
+    let started = Instant::now();
+    let kind = tokio::time::timeout(Duration::from_secs(3), h.udp_ended.recv()).await.unwrap().unwrap();
+    assert_eq!(kind, io::ErrorKind::TimedOut);
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    h.dev.inject(packet::tests::udp_packet6(src, dst, b"two"));
+    assert_eq!(check_udp6(&h.next_out().await).2, b"two");
+    h.udp_sessions.recv().await.unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_dns_is_hijacked_on_port_53() {
+    use ferry_dns::message::{build_query, parse_response, Question, CLASS_IN, TYPE_AAAA};
+    let dns = DnsConfig {
+        ipv6_policy: Some(ferry_dns::Ipv6Policy::Proxy),
+        fake_ip_range6: Some("fdfe:dcba:9876::/64".into()),
+        ..DnsConfig::default()
+    };
+    let mut h = harness_v6(true, Duration::from_secs(60), Duration::from_secs(30), None, true, dns);
+    let src = app6(6000);
+    let server = SocketAddrV6::new("2001:4860:4860::8888".parse().unwrap(), 53, 0, 0);
+    let query = build_query(0x6666, &Question { name: "www.example.com".into(), qtype: TYPE_AAAA, qclass: CLASS_IN })
+        .unwrap();
+    h.dev.inject(packet::tests::udp_packet6(src, server, &query));
+    let (from, to, payload) = check_udp6(&h.next_out().await);
+    assert_eq!((from, to), (server, src));
+    let answer = parse_response(&payload).unwrap();
+    assert_eq!(answer.id, 0x6666);
+    assert_eq!(answer.addrs.len(), 1);
+    assert!(answer.addrs[0].is_ipv6() && h.dns.is_fake_ip(answer.addrs[0]));
+    assert_eq!(h.dns.fake_to_domain(answer.addrs[0]).as_deref(), Some("www.example.com"));
+    assert!(h.udp_sessions.try_recv().is_err());
+
+    // A over IPv6 transport, too.
+    h.dev.inject(packet::tests::udp_packet6(src, server, &dns_query("www.example.org")));
+    let answer = parse_response(&check_udp6(&h.next_out().await).2).unwrap();
+    assert!(answer.addrs[0].is_ipv4() && h.dns.is_fake_ip(answer.addrs[0]));
+}
+
+#[tokio::test]
+async fn ipv4_and_ipv6_at_once() {
+    let mut h = harness();
+    let mut c = Client::new();
+    // Ten connections of each family, interleaved, with the same local ports.
+    let mut handles = Vec::new();
+    for i in 0..10u16 {
+        handles.push(c.connect(43000 + i, remote(PORT_ECHO)));
+        handles.push(c.connect(43000 + i, remote6(PORT_ECHO)));
+    }
+    let data = pattern(30_000);
+    let mut sent = vec![0usize; handles.len()];
+    let mut got: Vec<Vec<u8>> = vec![Vec::new(); handles.len()];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut udp_round = 0u16;
+    while got.iter().any(|g| g.len() < data.len()) {
+        for (i, handle) in handles.iter().enumerate() {
+            let s = c.socket(*handle);
+            if sent[i] < data.len() && s.can_send() {
+                sent[i] += s.send_slice(&data[sent[i]..]).unwrap();
+            }
+            while s.can_recv() {
+                s.recv(|chunk| {
+                    got[i].extend_from_slice(chunk);
+                    (chunk.len(), ())
+                })
+                .unwrap();
+            }
+        }
+        // UDP of both families from the same port number alongside.
+        if udp_round < 5 {
+            h.dev.inject(udp_packet(SocketAddrV4::new(APP, 7000), SocketAddrV4::new(REMOTE, 53000), b"v4"));
+            h.dev.inject(packet::tests::udp_packet6(app6(7000), remote6(53000), b"v6"));
+            udp_round += 1;
+        }
+        c.step(&mut h).await;
+        assert!(Instant::now() < deadline, "stalled");
+    }
+    assert!(got.iter().all(|g| *g == data));
+
+    let mut sources = Vec::new();
+    while let Ok(s) = h.tcp_sessions.try_recv() {
+        sources.push(s.source);
+    }
+    assert_eq!(sources.len(), 20);
+    assert_eq!(sources.iter().filter(|s| s.is_ipv6()).count(), 10);
+    // Two UDP associations: one per family, although the port is the same.
+    let mut udp = Vec::new();
+    while let Ok(s) = h.udp_sessions.try_recv() {
+        udp.push(s.source);
+    }
+    udp.sort();
+    assert_eq!(udp, vec![SocketAddr::V4(SocketAddrV4::new(APP, 7000)), SocketAddr::V6(app6(7000))]);
+}
+
+#[tokio::test]
+async fn ipv6_half_open_flood_does_not_lock_other_connections_out() {
+    let mut h = harness();
+    // One program fills the whole table (shared by both families) with
+    // IPv6 connections it never completes.
+    for i in 0..4096u32 {
+        let src = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x77), 10000 + i as u16, 0, 0);
+        h.dev.inject(tcp_packet6(src, remote6(PORT_DROP), TcpControl::Syn, 1, None));
+    }
+    // An IPv6 connection and an IPv4 one are still accepted.
+    let src = app6(51000);
+    let dst = remote6(PORT_ECHO);
+    h.dev.inject(tcp_packet6(src, dst, TcpControl::Syn, 1000, None));
+    let reply = loop {
+        let p = h.next_out().await;
+        if p[0] >> 4 == 6 && tcp6_of(&p).1 == APP6 {
+            break p;
+        }
+    };
+    let (_, _, tcp) = tcp6_of(&reply);
+    assert!(tcp.syn() && tcp.ack() && !tcp.rst(), "the connection must be accepted, not reset");
+    h.dev.inject(tcp_packet6(src, dst, TcpControl::None, 1001, Some(tcp.seq_number().0.wrapping_add(1))));
+    let session = tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
+    assert_eq!(session.source, SocketAddr::V6(src));
+
+    let src4 = SocketAddrV4::new(APP, 51001);
+    h.dev.inject(tcp_packet(src4, remote(PORT_ECHO), TcpControl::Syn, 1000, None));
+    let reply = loop {
+        let p = h.next_out().await;
+        if p[0] >> 4 == 4 && Ipv4Packet::new_checked(&p[..]).unwrap().dst_addr() == APP {
+            break p;
+        }
+    };
+    let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(tcp.syn() && tcp.ack() && !tcp.rst());
+}
+
+#[tokio::test]
+async fn ipv6_udp_flood_does_not_lock_other_sockets_out() {
+    let mut h = harness();
+    let dst = remote6(9999);
+    for i in 0..4096u32 {
+        let src = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x77), 10000 + i as u16, 0, 0);
+        h.dev.inject(packet::tests::udp_packet6(src, dst, b"flood"));
+    }
+    let src = app6(5000);
+    h.dev.inject(packet::tests::udp_packet6(src, dst, b"hello"));
+    loop {
+        let (_, to, payload) = check_udp6(&h.next_out().await);
+        if to == src {
+            assert_eq!(payload, b"hello");
+            break;
+        }
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(3), h.udp_ended.recv()).await.unwrap().unwrap();
+    assert_eq!(ended, io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn ipv6_ping_is_answered_and_neighbour_discovery_is_not() {
+    let mut h = harness();
+    let caps = ChecksumCapabilities::default();
+    for dst in [REMOTE6, OWN6] {
+        let echo = Icmpv6Repr::EchoRequest { ident: 42, seq_no: 7, data: b"abcdefgh" };
+        h.dev.inject(icmp6_packet(APP6, dst, 64, &echo));
+        let reply = h.next_out().await;
+        let ip = Ipv6Packet::new_checked(&reply[..]).unwrap();
+        assert_eq!((ip.src_addr(), ip.dst_addr()), (dst, APP6));
+        let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+        assert_eq!(
+            Icmpv6Repr::parse(&ip.src_addr(), &ip.dst_addr(), &icmp, &caps).unwrap(),
+            Icmpv6Repr::EchoReply { ident: 42, seq_no: 7, data: b"abcdefgh" }
+        );
+    }
+
+    // What the kernel sends on an interface that gets an IPv6 address:
+    // duplicate address detection for that very address (from ::), a
+    // neighbour solicitation, a router solicitation, an MLD report. None of
+    // it is answered; an answer to the first would make the kernel give up
+    // its address.
+    let solicited = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xff00, 1);
+    let mut ns = vec![0u8; 4];
+    ns.extend_from_slice(&OWN6.octets());
+    h.dev.inject(icmp6_raw(Ipv6Addr::UNSPECIFIED, solicited, 255, 135, &ns));
+    let fe80 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x99);
+    h.dev.inject(icmp6_raw(fe80, solicited, 255, 135, &ns));
+    h.dev.inject(icmp6_raw(fe80, OWN6, 255, 135, &ns));
+    h.dev.inject(icmp6_raw(fe80, Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2), 255, 133, &[0; 4]));
+    let mld = [143u8, 0, 0, 0, 0, 0, 0, 0];
+    h.dev.inject(ipv6_packet(fe80, Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x16), IpProtocol::Icmpv6, 1, &mld));
+    // An echo request to a multicast group is not answered either.
+    let echo = Icmpv6Repr::EchoRequest { ident: 1, seq_no: 1, data: b"" };
+    h.dev.inject(icmp6_packet(APP6, Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 64, &echo));
+    h.expect_silence().await;
+}
+
+#[tokio::test]
+async fn ipv6_is_dropped_when_off() {
+    let mut h = harness_v6(true, Duration::from_secs(60), Duration::from_secs(30), None, false, DnsConfig::default());
+    h.dev.inject(packet::tests::udp_packet6(app6(5000), remote6(9999), b"v6"));
+    h.dev.inject(tcp_packet6(app6(51000), remote6(PORT_ECHO), TcpControl::Syn, 1, None));
+    let echo = Icmpv6Repr::EchoRequest { ident: 1, seq_no: 1, data: b"" };
+    h.dev.inject(icmp6_packet(APP6, REMOTE6, 64, &echo));
+    h.expect_silence().await;
+    assert!(h.udp_sessions.try_recv().is_err());
+    assert!(h.tcp_sessions.try_recv().is_err());
+    // IPv4 as usual.
+    let src = SocketAddrV4::new(APP, 5000);
+    let dst = SocketAddrV4::new(REMOTE, 9999);
+    h.dev.inject(udp_packet(src, dst, b"v4"));
+    assert_eq!(check_udp(&h.next_out().await), (dst, src, b"v4".to_vec()));
+}
+
+#[tokio::test]
+async fn ipv6_flows_are_never_reported_to_the_observer() {
+    let seen = Arc::new(SeenFlows::default());
+    let mut h = harness_observed(true, Duration::from_secs(60), Duration::from_secs(30), Some(seen.clone()));
+    h.dev.inject(packet::tests::udp_packet6(app6(5000), remote6(9999), b"one"));
+    assert_eq!(check_udp6(&h.next_out().await).2, b"one");
+    let src = app6(51000);
+    h.dev.inject(tcp_packet6(src, remote6(PORT_ECHO), TcpControl::Syn, 1000, None));
+    let server_seq = tcp6_of(&h.next_out().await).2.seq_number().0;
+    h.dev.inject(tcp_packet6(src, remote6(PORT_ECHO), TcpControl::None, 1001, Some(server_seq.wrapping_add(1))));
+    tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
+    assert!(seen.0.lock().unwrap().is_empty());
+}
+
+/// A small deterministic generator, so a failure can be replayed.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+#[tokio::test]
+async fn malformed_ipv6_packets_do_not_panic() {
+    let mut h = harness();
+    let src = app6(7000);
+    let dst = remote6(9999);
+
+    // Hand-made oddities first.
+    let udp = packet::tests::udp_packet6(src, dst, b"payload");
+    let mut fragment = udp.clone();
+    fragment[6] = 44; // a Fragment header in front
+    let mut hop_by_hop = udp.clone();
+    hop_by_hop[6] = 0;
+    let mut short_payload_len = udp.clone();
+    short_payload_len[4..6].copy_from_slice(&3u16.to_be_bytes()); // shorter than a UDP header
+    let mut long_payload_len = udp.clone();
+    long_payload_len[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+    let mut from_unspecified = udp.clone();
+    from_unspecified[8..24].fill(0);
+    let mut from_multicast = udp.clone();
+    from_multicast[8] = 0xff;
+    let to_link_local =
+        packet::tests::udp_packet6(src, SocketAddrV6::new("fe80::1".parse().unwrap(), 9999, 0, 0), b"ll");
+    let to_multicast =
+        packet::tests::udp_packet6(src, SocketAddrV6::new("ff02::fb".parse().unwrap(), 5353, 0, 0), b"mdns");
+    let to_port_zero = packet::tests::udp_packet6(src, remote6(0), b"zero");
+    let syn_to_multicast = tcp_packet6(src, SocketAddrV6::new("ff05::1".parse().unwrap(), 80, 0, 0), TcpControl::Syn, 1, None);
+    let mut short_tcp = tcp_packet6(src, remote6(80), TcpControl::Syn, 1, None);
+    short_tcp.truncate(40 + 12);
+    short_tcp[4..6].copy_from_slice(&12u16.to_be_bytes());
+    let empty_icmp = ipv6_packet(APP6, REMOTE6, IpProtocol::Icmpv6, 64, &[]);
+    let gre = ipv6_packet(APP6, REMOTE6, IpProtocol::Unknown(47), 64, b"gre");
+    for p in [
+        vec![0x60],
+        vec![0x60; 39],
+        vec![0x60; 40],
+        vec![0x6f; 200],
+        fragment,
+        hop_by_hop,
+        short_payload_len,
+        long_payload_len,
+        from_unspecified,
+        from_multicast,
+        to_link_local,
+        to_multicast,
+        to_port_zero,
+        syn_to_multicast,
+        short_tcp,
+        empty_icmp,
+        gre,
+    ] {
+        h.dev.inject(p);
+    }
+    h.expect_silence().await;
+    assert!(h.udp_sessions.try_recv().is_err());
+    assert!(h.tcp_sessions.try_recv().is_err());
+
+    // Then random damage to valid packets of every kind the stack handles.
+    let echo = Icmpv6Repr::EchoRequest { ident: 9, seq_no: 9, data: b"fuzz" };
+    let seeds = [
+        packet::tests::udp_packet6(src, dst, b"fuzz me please"),
+        tcp_packet6(src, remote6(PORT_ECHO), TcpControl::Syn, 1, None),
+        tcp_packet6(src, remote6(PORT_ECHO), TcpControl::None, 2, Some(3)),
+        icmp6_packet(APP6, REMOTE6, 64, &echo),
+        packet::tests::udp_packet6(src, SocketAddrV6::new(REMOTE6, 53, 0, 0), &dns_query("fuzz.example")),
+    ];
+    let mut rng = Lcg(0x6006_1e55);
+    for round in 0..5000 {
+        let mut p = seeds[round % seeds.len()].clone();
+        match rng.below(4) {
+            0 => p.truncate(rng.below(p.len() + 1)),
+            1 => {
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(p.len());
+                    p[at] = rng.next() as u8;
+                }
+            }
+            2 => {
+                // Damage the header fields the parsers look at.
+                let at = [4, 5, 6, 40, 41, 44, 45, 53][rng.below(8)];
+                if at < p.len() {
+                    p[at] = rng.next() as u8;
+                }
+            }
+            _ => p.extend((0..rng.below(64)).map(|_| rng.next() as u8)),
+        }
+        // Keep it an IPv6 packet for the most part.
+        if !p.is_empty() && rng.below(10) != 0 {
+            p[0] = 0x60 | (p[0] & 0x0f);
+        }
+        h.dev.inject(p);
+        if round % 256 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    // Let it all be processed; replies (resets, echoes) may come out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while h.out.try_recv().is_ok() {}
+    assert!(!h.task.is_finished(), "the stack must survive");
+
+    // Still working, for both families.
+    h.dev.inject(packet::tests::udp_packet6(app6(7100), dst, b"alive6"));
+    loop {
+        let p = h.next_out().await;
+        if p[0] >> 4 == 6 && Ipv6Packet::new_checked(&p[..]).unwrap().next_header() == IpProtocol::Udp {
+            let (_, to, payload) = check_udp6(&p);
+            if to == app6(7100) {
+                assert_eq!(payload, b"alive6");
+                break;
+            }
+        }
+    }
+    let src4 = SocketAddrV4::new(APP, 7100);
+    h.dev.inject(udp_packet(src4, SocketAddrV4::new(REMOTE, 9999), b"alive4"));
+    loop {
+        let p = h.next_out().await;
+        if p[0] >> 4 == 4 {
+            let (_, to, payload) = check_udp(&p);
+            if to == src4 {
+                assert_eq!(payload, b"alive4");
+                break;
+            }
+        }
+    }
 }

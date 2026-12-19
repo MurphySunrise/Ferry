@@ -1,10 +1,16 @@
-//! Everything Ferry changes on the host for TUN mode: the device's address,
+//! Everything Ferry changes on the host for TUN mode: the device's addresses,
 //! the routes, and the system DNS setting. All of it goes through
 //! [`CommandRunner`] so it can be tested without touching the machine, and all
 //! of it is written to a state file first so a crash can be undone later.
+//!
+//! IPv6 (when captured) adds the device's IPv6 address and the two halves of
+//! the IPv6 space as routes; the routes are recorded and undone like the
+//! IPv4 ones. The system DNS setting stays a single IPv4 address: the
+//! system resolver asks AAAA questions over it as well, so an IPv6 DNS
+//! address would add nothing but a second address to restore.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +30,10 @@ const KILLALL: &str = "/usr/bin/killall";
 /// The two halves of the IPv4 space. Together they outrank the default route
 /// without replacing it, so deleting them restores the original routing.
 const SPLIT_ROUTES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+/// The same for IPv6, added only when IPv6 is captured. The physical
+/// interface's own IPv6 networks and link-local scopes have routes of their
+/// own, more specific than these, and stay where they are.
+const SPLIT_ROUTES6: [&str; 2] = ["::/1", "8000::/1"];
 
 /// Runs a system command and returns its standard output.
 pub trait CommandRunner: Send + Sync + 'static {
@@ -130,6 +140,33 @@ pub(crate) fn parse_cidr(s: &str) -> io::Result<(Ipv4Addr, u8)> {
     Ok((Ipv4Addr::from(u32::from(addr) & u32::from(netmask(prefix))), prefix))
 }
 
+/// `fdfe:dcba:9876::1/64` -> (fdfe:dcba:9876::, 64). The host part is
+/// ignored. The network must be ordinary unicast space that is not
+/// link-local, and leave room for the device (`::1`) and DNS (`::2`)
+/// addresses: prefix lengths /16 to /124, as for the DNS layer's IPv6 pool.
+pub(crate) fn parse_cidr6(s: &str) -> io::Result<(Ipv6Addr, u8)> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TUN IPv6 address {s}: {why}"));
+    let (addr, prefix) = s.trim().split_once('/').ok_or_else(|| bad("expected address/prefix"))?;
+    let addr: Ipv6Addr = addr.parse().map_err(|_| bad("not an IPv6 address"))?;
+    let prefix: u8 = prefix.parse().map_err(|_| bad("not a prefix length"))?;
+    if !(16..=124).contains(&prefix) {
+        return Err(bad("the prefix must be between /16 and /124"));
+    }
+    let network = Ipv6Addr::from(u128::from(addr) & (u128::MAX << (128 - prefix as u32)));
+    let top = network.segments()[0];
+    // ::/8 holds the unspecified, loopback and IPv4-carrying forms;
+    // ff00::/8 is multicast; fe80::/10 is link-local.
+    if top >> 8 == 0 || top >> 8 == 0xff || top & 0xffc0 == 0xfe80 {
+        return Err(bad("the range must be ordinary unicast space, such as fdfe:dcba:9876::/64"));
+    }
+    Ok((network, prefix))
+}
+
+/// The first host of an IPv6 network: the device's own address.
+pub(crate) fn first_host6(network: Ipv6Addr) -> Ipv6Addr {
+    Ipv6Addr::from(u128::from(network) + 1)
+}
+
 pub(crate) fn netmask(prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix as u32).unwrap_or(0))
 }
@@ -153,6 +190,56 @@ pub(crate) fn parse_default_interface(netstat: &str) -> Option<String> {
         fallback.get_or_insert_with(|| netif.to_string());
     }
     fallback
+}
+
+/// The interface of the primary (not interface-scoped) default route in
+/// `netstat -rn -f inet6` output. Unlike [`parse_default_interface`] a
+/// scoped default does not count: those belong to tunnels and secondary
+/// interfaces that ordinary traffic does not use.
+pub(crate) fn parse_primary_default6(netstat: &str) -> Option<String> {
+    netstat.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        match cols.as_slice() {
+            ["default", _gateway, flags, netif, ..] if !flags.contains('I') => Some(netif.to_string()),
+            _ => None,
+        }
+    })
+}
+
+/// Every IPv6 network route in `netstat -rn -f inet6` output, as (network,
+/// prefix length, interface). Host routes and link-local scopes are left out.
+pub(crate) fn parse_routes6(netstat: &str) -> Vec<(Ipv6Addr, u8, String)> {
+    netstat
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let [destination, _gateway, _flags, netif, ..] = cols.as_slice() else { return None };
+            let (network, prefix) = destination.split_once('/')?;
+            if network.contains('%') {
+                return None;
+            }
+            Some((network.parse().ok()?, prefix.parse().ok()?, netif.to_string()))
+        })
+        .collect()
+}
+
+/// The IPv6 addresses `ifconfig <device> inet6` lists, with the words that
+/// follow each (`tentative`, `duplicated`, ...). Link-local ones are left out.
+pub(crate) fn parse_inet6_addresses(ifconfig: &str) -> Vec<(Ipv6Addr, Vec<String>)> {
+    ifconfig
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("inet6") {
+                return None;
+            }
+            let address = words.next()?;
+            if address.contains('%') {
+                return None;
+            }
+            Some((address.parse().ok()?, words.map(str::to_string).collect()))
+        })
+        .collect()
 }
 
 /// The network service that owns `device` in
@@ -215,6 +302,57 @@ pub(crate) fn configure_device(
         tracing::debug!("route for {net} not added: {e}");
     }
     Ok(())
+}
+
+/// The device's IPv6 side, when IPv6 is captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ipv6Device {
+    /// The device's own address (the network's first host).
+    pub address: Ipv6Addr,
+    pub network: Ipv6Addr,
+    pub prefix: u8,
+}
+
+/// Gives the device its IPv6 address and makes the device's IPv6 network
+/// reachable through it. Like the IPv4 address, both vanish with the device.
+///
+/// Duplicate address detection is switched off on the device first: there
+/// is nobody on a utun to collide with, and without it the address is usable
+/// at once instead of after a second of being tentative. If that switch is
+/// refused, detection runs and the stack leaves its probe unanswered, which
+/// makes the address usable a moment later all the same.
+pub(crate) fn configure_device6(runner: &dyn CommandRunner, device: &str, v6: &Ipv6Device) -> io::Result<()> {
+    if let Err(e) = runner.run(IFCONFIG, &[device, "inet6", "-dad"]) {
+        tracing::debug!("duplicate address detection not switched off on {device}: {e}");
+    }
+    let address = v6.address.to_string();
+    let prefix = v6.prefix.to_string();
+    runner.run(IFCONFIG, &[device, "inet6", &address, "prefixlen", &prefix, "alias"])?;
+    let net = format!("{}/{}", v6.network, v6.prefix);
+    if let Err(e) = runner.run(ROUTE, &["-n", "add", "-inet6", "-net", &net, "-interface", device]) {
+        // Usually there already, put in by the kernel with the address.
+        tracing::debug!("route for {net} not added: {e}");
+    }
+    Ok(())
+}
+
+/// `8000::/1` -> (8000::, 1).
+fn parse_route6(route: &str) -> Option<(Ipv6Addr, u8)> {
+    let (network, prefix) = route.split_once('/')?;
+    Some((network.parse().ok()?, prefix.parse().ok()?))
+}
+
+fn is_ipv6_route(route: &str) -> bool {
+    route.contains(':')
+}
+
+/// Adds or deletes one of the split routes through `device`.
+fn split_route(runner: &dyn CommandRunner, action: &str, route: &str, device: &str) -> io::Result<String> {
+    if is_ipv6_route(route) {
+        runner.run(ROUTE, &["-n", action, "-inet6", "-net", route, "-interface", device])
+    } else {
+        runner.run(ROUTE, &["-n", action, "-net", route, "-interface", device])
+    }
 }
 
 fn set_dns(runner: &dyn CommandRunner, service: &str, servers: &[String]) -> io::Result<()> {
@@ -288,7 +426,7 @@ fn restore_all_dns(runner: &dyn CommandRunner, state: &mut TunState) -> io::Resu
 /// program's traffic.
 fn delete_routes(runner: &dyn CommandRunner, state: &mut TunState) {
     for route in state.routes.drain(..) {
-        let _ = runner.run(ROUTE, &["-n", "delete", "-net", &route, "-interface", &state.device]);
+        let _ = split_route(runner, "delete", &route, &state.device);
     }
 }
 
@@ -461,6 +599,8 @@ pub(crate) struct System {
     state_path: PathBuf,
     /// Where the system DNS setting is pointed while the TUN is up.
     dns_address: Ipv4Addr,
+    /// Set when IPv6 is captured.
+    ipv6: Option<Ipv6Device>,
     inner: Mutex<Inner>,
 }
 
@@ -477,12 +617,21 @@ impl System {
             runner,
             state_path: state_dir.join(STATE_FILE),
             dns_address,
+            ipv6: None,
             inner: Mutex::new(Inner {
                 state: TunState { device: device.to_string(), ..TunState::default() },
                 interface: String::new(),
                 installed: false,
             }),
         }
+    }
+
+    /// Captures IPv6 as well: [`install`](Self::install) then adds the IPv6
+    /// split routes, and [`reapply_ipv6`](Self::reapply_ipv6) keeps the
+    /// device's IPv6 address and those routes in place.
+    pub fn with_ipv6(mut self, ipv6: Option<Ipv6Device>) -> Self {
+        self.ipv6 = ipv6;
+        self
     }
 
     /// The network service that owns `interface`, if there is one.
@@ -550,11 +699,12 @@ impl System {
         write_state(&self.state_path, &inner.state)?;
         inner.installed = true;
 
+        let routes6: &[&str] = if self.ipv6.is_some() { &SPLIT_ROUTES6 } else { &[] };
         let result: io::Result<()> = (|| {
-            for route in SPLIT_ROUTES {
+            for &route in SPLIT_ROUTES.iter().chain(routes6) {
                 // If another program already owns this route the add fails,
                 // and the route is not recorded, so rollback leaves it alone.
-                self.runner.run(ROUTE, &["-n", "add", "-net", route, "-interface", &inner.state.device])?;
+                split_route(&*self.runner, "add", route, &inner.state.device)?;
                 inner.state.routes.push(route.to_string());
             }
             write_state(&self.state_path, &inner.state)?;
@@ -616,6 +766,56 @@ impl System {
         Ok(true)
     }
 
+    /// Checks that the device still has its IPv6 address and that the IPv6
+    /// split routes recorded by [`install`](Self::install) are still in the
+    /// routing table, and puts back whatever has gone. Called by the monitor
+    /// after network changes and on its timer. Does nothing unless IPv6 is
+    /// captured; the routes are only looked at once installed. Returns what
+    /// was put back.
+    pub fn reapply_ipv6(&self) -> io::Result<Vec<String>> {
+        let Some(v6) = self.ipv6 else { return Ok(Vec::new()) };
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let device = inner.state.device.clone();
+        let mut repaired = Vec::new();
+
+        let listed = self.runner.run(IFCONFIG, &[&device, "inet6"])?;
+        match parse_inet6_addresses(&listed).into_iter().find(|(address, _)| *address == v6.address) {
+            Some((_, words)) => {
+                if words.iter().any(|w| w == "duplicated" || w == "detached") {
+                    tracing::warn!(device = %device, address = %v6.address, "the TUN IPv6 address is marked {}", words.join(" "));
+                }
+            }
+            None => {
+                configure_device6(&*self.runner, &device, &v6)?;
+                repaired.push(format!("address {}", v6.address));
+            }
+        }
+
+        if !inner.installed {
+            return Ok(repaired);
+        }
+        let wanted: Vec<String> = inner.state.routes.iter().filter(|r| is_ipv6_route(r)).cloned().collect();
+        if wanted.is_empty() {
+            return Ok(repaired);
+        }
+        let table = parse_routes6(&self.runner.run(NETSTAT, &["-rn", "-f", "inet6"])?);
+        for route in wanted {
+            let Some((network, prefix)) = parse_route6(&route) else { continue };
+            if table.iter().any(|(n, p, netif)| (*n, *p) == (network, prefix) && *netif == device) {
+                continue;
+            }
+            // Gone: put it back. A route that somebody else holds now makes
+            // the add fail; ours stays on record either way, and deleting it
+            // at rollback names our device, so theirs is never touched.
+            match split_route(&*self.runner, "add", &route, &device) {
+                Ok(_) => repaired.push(format!("route {route}")),
+                Err(e) => tracing::warn!("could not put the IPv6 route {route} back on {device}: {e}"),
+            }
+        }
+        Ok(repaired)
+    }
+
     /// Undoes the routes and the DNS takeover. Safe to call more than once;
     /// after a failure, calling it again retries what is left.
     pub fn rollback(&self) -> io::Result<()> {
@@ -642,6 +842,13 @@ impl System {
 pub(crate) fn default_interface_name(runner: &dyn CommandRunner) -> io::Result<String> {
     let table = runner.run(NETSTAT, &["-rn", "-f", "inet"])?;
     parse_default_interface(&table).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NoDefaultRoute))
+}
+
+/// Name of the interface carrying the primary IPv6 default route, via
+/// `runner`; `None` when the machine has no IPv6 default route.
+pub(crate) fn default_interface_name6(runner: &dyn CommandRunner) -> io::Result<Option<String>> {
+    let table = runner.run(NETSTAT, &["-rn", "-f", "inet6"])?;
+    Ok(parse_primary_default6(&table))
 }
 
 pub(crate) fn interface_index(name: &str) -> Option<u32> {
@@ -1156,6 +1363,249 @@ pub(crate) mod tests {
         assert_eq!(runner.dns_of("USB 10/100/1000 LAN").unwrap(), vec!["192.168.7.1"]);
         assert!(!dir.join(STATE_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // IPv6
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn v6_device() -> Ipv6Device {
+        let network: Ipv6Addr = "fdfe:dcba:9876::".parse().unwrap();
+        Ipv6Device { address: first_host6(network), network, prefix: 64 }
+    }
+
+    fn system6(runner: &Arc<FakeRunner>, dir: &Path) -> System {
+        system(runner, dir).with_ipv6(Some(v6_device()))
+    }
+
+    /// `netstat -rn -f inet6` while our routes are in place, in the layout
+    /// this machine's netstat uses.
+    pub(crate) const NETSTAT6_OURS: &str = "Routing tables\n\nInternet6:\n\
+        Destination                             Gateway                                 Flags               Netif Expire\n\
+        default                                 fe80::1%en0                             UGcg                  en0       \n\
+        default                                 fe80::%utun0                            UGcIg               utun0       \n\
+        ::/1                                    utun7                                   USc                 utun7       \n\
+        ::1                                     ::1                                     UHL                   lo0       \n\
+        8000::/1                                utun7                                   USc                 utun7       \n\
+        fdfe:dcba:9876::/64                     fdfe:dcba:9876::1                       Uc                  utun7       \n\
+        fe80::%lo0/64                           fe80::1%lo0                             UcI                   lo0       \n\
+        ff00::/8                                ::1                                     UmCI                  lo0       \n";
+
+    pub(crate) const IFCONFIG6_OURS: &str = "utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n\
+        \tinet6 fe80::1c2b:3cff:fe4d:5e6f%utun7 prefixlen 64 scopeid 0x1a \n\
+        \tinet6 fdfe:dcba:9876::1 prefixlen 64 \n\
+        \tnd6 options=201<PERFORMNUD,DAD>\n";
+
+    #[test]
+    fn ipv6_parsers() {
+        let (network, prefix) = parse_cidr6("fdfe:dcba:9876::1/64").unwrap();
+        assert_eq!((network, prefix), ("fdfe:dcba:9876::".parse().unwrap(), 64));
+        assert_eq!(first_host6(network), "fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(parse_cidr6(" 2001:db8:ff::/48 ").unwrap().1, 48);
+        for bad in ["fdfe::1", "fdfe::/8", "fdfe::/125", "::1/64", "ff02::/16", "fe80::/64", "198.18.0.1/16", "x/64"] {
+            assert!(parse_cidr6(bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(parse_primary_default6(NETSTAT6_OURS).as_deref(), Some("en0"));
+        // Only scoped defaults (as on this machine without IPv6): none.
+        let scoped_only = "default  fe80::%utun0  UGcIg  utun0\ndefault  fe80::%utun1  UGcIg  utun1\n";
+        assert_eq!(parse_primary_default6(scoped_only), None);
+        assert_eq!(parse_primary_default6(""), None);
+
+        let routes = parse_routes6(NETSTAT6_OURS);
+        let ours: Vec<_> = routes.iter().filter(|(_, _, netif)| netif == "utun7").map(|(n, p, _)| (n.to_string(), *p)).collect();
+        assert_eq!(ours, vec![("::".into(), 1), ("8000::".into(), 1), ("fdfe:dcba:9876::".into(), 64)]);
+        // Scoped link-local networks are not taken for global ones.
+        assert!(!routes.iter().any(|(n, _, _)| n.is_unicast_link_local()));
+
+        let addresses = parse_inet6_addresses(IFCONFIG6_OURS);
+        assert_eq!(addresses, vec![("fdfe:dcba:9876::1".parse().unwrap(), vec!["prefixlen".to_string(), "64".to_string()])]);
+        assert!(parse_inet6_addresses("utun7: flags=8051<UP> mtu 1500\n").is_empty());
+    }
+
+    #[test]
+    fn ipv6_device_configuration_commands() {
+        let runner = FakeRunner::default();
+        configure_device6(&runner, "utun7", &v6_device()).unwrap();
+        assert_eq!(
+            runner.take_log(),
+            vec![
+                "ifconfig utun7 inet6 -dad",
+                "ifconfig utun7 inet6 fdfe:dcba:9876::1 prefixlen 64 alias",
+                "route -n add -inet6 -net fdfe:dcba:9876::/64 -interface utun7",
+            ]
+        );
+        // Neither the DAD switch nor the network route is essential.
+        runner.fail("ifconfig utun7 inet6 -dad", "ifconfig: unknown option");
+        runner.fail("route -n add -inet6", "route: writing to routing socket: File exists");
+        configure_device6(&runner, "utun7", &v6_device()).unwrap();
+        // The address is.
+        runner.fail("ifconfig utun7 inet6 fdfe", "ifconfig: ioctl (SIOCAIFADDR_IN6): permission denied");
+        assert!(configure_device6(&runner, "utun7", &v6_device()).is_err());
+    }
+
+    #[test]
+    fn install_and_rollback_with_ipv6() {
+        let dir = temp_dir("install6");
+        let runner = runner_with_wifi();
+        let sys = system6(&runner, &dir);
+        sys.install("en0").unwrap();
+        assert_eq!(
+            runner.take_log(),
+            vec![
+                "networksetup -listnetworkserviceorder",
+                "networksetup -getdnsservers Wi-Fi",
+                "route -n add -net 0.0.0.0/1 -interface utun7",
+                "route -n add -net 128.0.0.0/1 -interface utun7",
+                "route -n add -inet6 -net ::/1 -interface utun7",
+                "route -n add -inet6 -net 8000::/1 -interface utun7",
+                // DNS stays one IPv4 address: AAAA questions travel over it too.
+                "networksetup -setdnsservers Wi-Fi 198.18.0.2",
+                "dscacheutil -flushcache",
+                "killall -HUP mDNSResponder",
+            ]
+        );
+        let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.routes, vec!["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+
+        sys.rollback().unwrap();
+        assert_eq!(
+            runner.take_log(),
+            vec![
+                "route -n delete -net 0.0.0.0/1 -interface utun7",
+                "route -n delete -net 128.0.0.0/1 -interface utun7",
+                "route -n delete -inet6 -net ::/1 -interface utun7",
+                "route -n delete -inet6 -net 8000::/1 -interface utun7",
+                "networksetup -getdnsservers Wi-Fi",
+                "networksetup -setdnsservers Wi-Fi Empty",
+                "dscacheutil -flushcache",
+                "killall -HUP mDNSResponder",
+            ]
+        );
+        assert!(!dir.join(STATE_FILE).exists());
+        sys.rollback().unwrap();
+        assert!(runner.take_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_ipv6_disabled_no_ipv6_command_is_run() {
+        let dir = temp_dir("no-ipv6");
+        let runner = runner_with_wifi();
+        let sys = system(&runner, &dir).with_ipv6(None);
+        sys.install("en0").unwrap();
+        assert!(sys.reapply_ipv6().unwrap().is_empty());
+        sys.interface_changed("en7").unwrap();
+        sys.rollback().unwrap();
+        recover_with(&*runner, &dir).unwrap();
+        let log = runner.take_log();
+        assert!(!log.is_empty());
+        for line in &log {
+            assert!(!line.contains("inet6") && !line.contains("::"), "IPv6 command while IPv6 is off: {line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_ipv6_route_undoes_the_whole_install() {
+        let dir = temp_dir("failed6");
+        let runner = runner_with_wifi();
+        // Another program holds 8000::/1 already.
+        runner.fail("route -n add -inet6 -net 8000::/1", "route: writing to routing socket: File exists");
+        let sys = system6(&runner, &dir);
+        assert!(sys.install("en0").is_err());
+        let log = runner.take_log();
+        for undone in ["0.0.0.0/1", "128.0.0.0/1"] {
+            assert!(log.contains(&format!("route -n delete -net {undone} -interface utun7")), "{undone}");
+        }
+        assert!(log.contains(&"route -n delete -inet6 -net ::/1 -interface utun7".to_string()));
+        // Theirs is left alone, and DNS was never touched.
+        assert!(!log.iter().any(|l| l.contains("delete -inet6 -net 8000::/1")));
+        assert!(!log.iter().any(|l| l.contains("-setdnsservers")));
+        assert!(!dir.join(STATE_FILE).exists());
+        sys.rollback().unwrap();
+        assert!(runner.take_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_after_a_crash_with_ipv6_restores_only_dns() {
+        let dir = temp_dir("recover6");
+        let runner = runner_with_wifi();
+        system6(&runner, &dir).install("en0").unwrap();
+        runner.take_log();
+        // The device, its IPv6 address and every route through it died with
+        // the process; "utun7" may be somebody else's by now.
+        recover_with(&*runner, &dir).unwrap();
+        let log = runner.take_log();
+        assert!(log.contains(&"networksetup -setdnsservers Wi-Fi Empty".to_string()));
+        assert!(!log.iter().any(|l| l.starts_with("route") || l.starts_with("ifconfig")), "{log:?}");
+        assert!(!dir.join(STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reapply_ipv6_puts_back_what_has_gone() {
+        let dir = temp_dir("reapply6");
+        let runner = runner_with_wifi();
+        let sys = system6(&runner, &dir);
+        // Before install (auto_route off): only the address is looked at.
+        runner.reply("ifconfig utun7 inet6", IFCONFIG6_OURS);
+        assert!(sys.reapply_ipv6().unwrap().is_empty());
+        assert_eq!(runner.take_log(), vec!["ifconfig utun7 inet6"]);
+
+        sys.install("en0").unwrap();
+        runner.take_log();
+        // All in place: nothing is changed.
+        runner.reply("netstat -rn -f inet6", NETSTAT6_OURS);
+        assert!(sys.reapply_ipv6().unwrap().is_empty());
+        assert_eq!(runner.take_log(), vec!["ifconfig utun7 inet6", "netstat -rn -f inet6"]);
+
+        // A route has gone, and another program's route for the same network
+        // on its own device does not count as ours.
+        let without = NETSTAT6_OURS.replace(
+            "8000::/1                                utun7                                   USc                 utun7",
+            "8000::/1                                utun9                                   USc                 utun9",
+        );
+        runner.reply("netstat -rn -f inet6", &without);
+        assert_eq!(sys.reapply_ipv6().unwrap(), vec!["route 8000::/1"]);
+        assert_eq!(
+            runner.take_log(),
+            vec!["ifconfig utun7 inet6", "netstat -rn -f inet6", "route -n add -inet6 -net 8000::/1 -interface utun7"]
+        );
+
+        // The address has gone: device configured again.
+        runner.reply("ifconfig utun7 inet6", "utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n");
+        runner.reply("netstat -rn -f inet6", NETSTAT6_OURS);
+        assert_eq!(sys.reapply_ipv6().unwrap(), vec!["address fdfe:dcba:9876::1"]);
+        let log = runner.take_log();
+        assert!(log.contains(&"ifconfig utun7 inet6 fdfe:dcba:9876::1 prefixlen 64 alias".to_string()));
+
+        // A route that cannot be put back stays on record and is still
+        // deleted (by our device's name) at rollback.
+        runner.reply("ifconfig utun7 inet6", IFCONFIG6_OURS);
+        runner.reply("netstat -rn -f inet6", &without);
+        runner.fail("route -n add -inet6 -net 8000::/1", "route: writing to routing socket: File exists");
+        assert!(sys.reapply_ipv6().unwrap().is_empty());
+        runner.take_log();
+        sys.rollback().unwrap();
+        assert!(runner.take_log().contains(&"route -n delete -inet6 -net 8000::/1 -interface utun7".to_string()));
+
+        // After rollback the routes are not looked at any more.
+        assert!(sys.reapply_ipv6().unwrap().is_empty());
+        assert_eq!(runner.take_log(), vec!["ifconfig utun7 inet6"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_default_route_lookup() {
+        let runner = runner_with_wifi();
+        runner.reply("netstat -rn -f inet6", NETSTAT6_OURS);
+        assert_eq!(default_interface_name6(&*runner).unwrap().as_deref(), Some("en0"));
+        runner.reply("netstat -rn -f inet6", "Routing tables\n\nInternet6:\n");
+        assert_eq!(default_interface_name6(&*runner).unwrap(), None);
+        // The IPv4 lookup is not confused by the IPv6 table and vice versa.
+        assert_eq!(default_interface_name(&*runner).unwrap(), "en0");
     }
 
     #[test]

@@ -5,10 +5,21 @@
 //! source address is handed to the [`InboundHandler`] as a stream or an
 //! association; those talk to this task through bounded channels, so a slow
 //! handler pushes back on its own connection only.
+//!
+//! IPv4 is always handled. IPv6 is handled when [`StackConfig::address6`] is
+//! set, in the same way and in the same tables (one connection limit, one
+//! association limit for both families); otherwise IPv6 packets are dropped.
+//! Of ICMPv6 only echo requests to unicast addresses are answered (like IPv4
+//! echo requests, to any such address, and without checking the checksum of
+//! what this machine's own kernel sent): neighbour discovery has no
+//! place on a point-to-point utun (smoltcp ignores it on an IP medium
+//! anyway), and router solicitations, MLD reports and the kernel's duplicate
+//! address detection probes are dropped unanswered, which is what lets the
+//! kernel's own address on the device become usable.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,7 +41,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use crate::device::PacketDevice;
-use crate::packet::{self, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
+use crate::packet::{self, ICMPV6_ECHO_REQUEST, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 
 /// Bytes the local application may have in flight towards us.
 const TCP_RX_BUFFER: usize = 64 * 1024;
@@ -57,6 +68,9 @@ pub(crate) struct StackConfig {
     /// The device's own address.
     pub address: Ipv4Addr,
     pub prefix: u8,
+    /// The device's own IPv6 address and the prefix length of its network.
+    /// `None` turns IPv6 off: IPv6 packets are dropped.
+    pub address6: Option<(Ipv6Addr, u8)>,
     pub mtu: usize,
     pub dns_hijack: bool,
     pub udp_idle: Duration,
@@ -64,7 +78,8 @@ pub(crate) struct StackConfig {
     /// all been taken by the application, may stay half-open before it is
     /// reset.
     pub linger: Duration,
-    /// Told about flows whose source is not the device's own address.
+    /// Told about IPv4 flows whose source is not the device's own address.
+    /// IPv6 flows are never reported: strict mode steers IPv4 only.
     pub observer: Option<Arc<dyn FlowObserver>>,
 }
 
@@ -152,6 +167,7 @@ impl<'a, D: PacketDevice> Device for Phy<'a, D> {
         caps.checksum.ipv4 = Checksum::Tx;
         caps.checksum.tcp = Checksum::Tx;
         caps.checksum.icmpv4 = Checksum::Tx;
+        caps.checksum.icmpv6 = Checksum::Tx;
         caps
     }
 }
@@ -223,10 +239,10 @@ impl Drop for TunTcpStream {
 // ---------------------------------------------------------------------------
 
 struct TunUdp<D: PacketDevice> {
-    rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddrV4)>>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
     dev: Arc<D>,
     /// The local application's socket.
-    peer: SocketAddrV4,
+    peer: SocketAddr,
     mtu: usize,
     idle: Duration,
     /// The stack's epoch.
@@ -257,7 +273,7 @@ impl<D: PacketDevice> UdpAssociation for TunUdp<D> {
             match tokio::time::timeout(self.idle - idle_for, rx.recv()).await {
                 Ok(Some((data, dst))) => {
                     self.touch();
-                    return Ok((data, Target::from(SocketAddr::V4(dst))));
+                    return Ok((data, Target::from(dst)));
                 }
                 Ok(None) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "TUN stopped")),
                 // Replies may have kept the association alive meanwhile; look again.
@@ -267,8 +283,10 @@ impl<D: PacketDevice> UdpAssociation for TunUdp<D> {
     }
 
     async fn send(&self, data: &[u8], from: &Target) -> io::Result<()> {
-        // The application can only be shown an IPv4 source address.
-        let Some(SocketAddr::V4(from)) = from.socket_addr() else {
+        // The application can only be shown a source address of its own
+        // family; anything else (a domain, an IPv4 address for an IPv6
+        // socket) is dropped like a packet that could not be routed.
+        let Some(from) = from.socket_addr().and_then(|from| reply_source(from, self.peer)) else {
             return Ok(());
         };
         self.touch();
@@ -276,11 +294,23 @@ impl<D: PacketDevice> UdpAssociation for TunUdp<D> {
     }
 }
 
+/// `from` as the application at `peer` can be shown it, if it can: of the
+/// same family, an IPv4-mapped IPv6 address counting as IPv4.
+fn reply_source(from: SocketAddr, peer: SocketAddr) -> Option<SocketAddr> {
+    match (from, peer) {
+        (SocketAddr::V4(_), SocketAddr::V4(_)) | (SocketAddr::V6(_), SocketAddr::V6(_)) => Some(from),
+        (SocketAddr::V6(v6), SocketAddr::V4(_)) => {
+            v6.ip().to_ipv4_mapped().map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, v6.port())))
+        }
+        (SocketAddr::V4(_), SocketAddr::V6(_)) => None,
+    }
+}
+
 fn send_udp<D: PacketDevice>(
     dev: &D,
     mtu: usize,
-    from: SocketAddrV4,
-    to: SocketAddrV4,
+    from: SocketAddr,
+    to: SocketAddr,
     payload: &[u8],
     ident: &AtomicU16,
 ) -> io::Result<()> {
@@ -294,13 +324,13 @@ fn send_udp<D: PacketDevice>(
     };
     let mut result = Ok(());
     let id = ident.fetch_add(1, Ordering::Relaxed);
-    let fits = packet::write_udp(scratch, mtu, from, to, payload, id, |p| {
+    let fits = packet::write_udp_any(scratch, mtu, from, to, payload, id, |p| {
         if let Err(e) = dev.send(p) {
             result = Err(e);
         }
     });
     if !fits {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "datagram too large, or addresses of two families"));
     }
     result
 }
@@ -309,8 +339,8 @@ fn send_udp<D: PacketDevice>(
 // The stack
 // ---------------------------------------------------------------------------
 
-/// (application address, destination address)
-type Flow = (SocketAddrV4, SocketAddrV4);
+/// (application address, destination address), always of one family.
+type Flow = (SocketAddr, SocketAddr);
 
 struct Io {
     /// Stack to handler. `None` once end-of-stream was delivered or the
@@ -353,7 +383,7 @@ struct Stack<D: PacketDevice> {
     conns: Vec<Conn>,
     /// Every live connection by address pair.
     flows: HashMap<Flow, SocketHandle>,
-    udp: HashMap<SocketAddrV4, UdpEntry>,
+    udp: HashMap<SocketAddr, UdpEntry>,
     wake: Arc<Notify>,
     txbuf: Vec<u8>,
     scratch: BytesMut,
@@ -362,7 +392,7 @@ struct Stack<D: PacketDevice> {
 }
 
 struct UdpEntry {
-    tx: mpsc::Sender<(Bytes, SocketAddrV4)>,
+    tx: mpsc::Sender<(Bytes, SocketAddr)>,
     /// See [`TunUdp::last_active`].
     last_active: Arc<AtomicU64>,
 }
@@ -441,8 +471,16 @@ impl<D: PacketDevice> Stack<D> {
         iface.set_any_ip(true);
         iface.update_ip_addrs(|addrs| {
             let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(cfg.address), cfg.prefix));
+            if let Some((address6, prefix6)) = cfg.address6 {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(address6), prefix6));
+            }
         });
+        // Replies go back to whatever address the application used; with
+        // these, smoltcp finds a way to every one of them.
         let _ = iface.routes_mut().add_default_ipv4_route(cfg.address);
+        if let Some((address6, _)) = cfg.address6 {
+            let _ = iface.routes_mut().add_default_ipv6_route(address6);
+        }
         Self {
             device,
             cfg,
@@ -467,8 +505,17 @@ impl<D: PacketDevice> Stack<D> {
 
     /// Handles one IP packet from the host.
     fn ingress(&mut self, packet: &[u8]) {
+        match packet.first().map(|b| b >> 4) {
+            Some(4) => self.ingress4(packet),
+            Some(6) if self.cfg.address6.is_some() => self.ingress6(packet),
+            // IPv6 while it is off, and anything else, is noise.
+            _ => {}
+        }
+    }
+
+    fn ingress4(&mut self, packet: &[u8]) {
         let Some(ip) = packet::parse_ipv4(packet) else {
-            return; // IPv6 is not routed here, and anything else is noise
+            return;
         };
         if ip.fragment {
             tracing::trace!(src = %ip.src, dst = %ip.dst, "dropping IP fragment");
@@ -477,7 +524,7 @@ impl<D: PacketDevice> Stack<D> {
         match ip.protocol {
             PROTO_UDP => {
                 self.observe(ip.src, ip.dst);
-                self.udp_in(ip.src, ip.dst, ip.payload)
+                self.udp_in(ip.src.into(), ip.dst.into(), ip.payload)
             }
             PROTO_TCP => {
                 let Some((src_port, dst_port, syn)) = packet::parse_tcp(ip.payload) else {
@@ -485,11 +532,54 @@ impl<D: PacketDevice> Stack<D> {
                 };
                 if syn {
                     self.observe(ip.src, ip.dst);
-                    self.ensure_listener((SocketAddrV4::new(ip.src, src_port), SocketAddrV4::new(ip.dst, dst_port)));
+                    self.ensure_listener((
+                        SocketAddr::new(ip.src.into(), src_port),
+                        SocketAddr::new(ip.dst.into(), dst_port),
+                    ));
                 }
                 self.feed(packet);
             }
             PROTO_ICMP => self.feed(packet),
+            _ => {}
+        }
+    }
+
+    fn ingress6(&mut self, packet: &[u8]) {
+        let Some(ip) = packet::parse_ipv6(packet) else {
+            return;
+        };
+        if ip.fragment {
+            tracing::trace!(src = %ip.src, dst = %ip.dst, "dropping IPv6 fragment");
+            return;
+        }
+        // smoltcp drops these too; UDP never reaches smoltcp.
+        if ip.src.is_unspecified() || ip.src.is_multicast() {
+            return;
+        }
+        match ip.next_header {
+            PROTO_UDP => self.udp_in(ip.src.into(), ip.dst.into(), ip.payload),
+            PROTO_TCP => {
+                let Some((src_port, dst_port, syn)) = packet::parse_tcp(ip.payload) else {
+                    return;
+                };
+                if syn {
+                    if !packet::is_flow_destination(ip.dst.into()) {
+                        return;
+                    }
+                    self.ensure_listener((
+                        SocketAddr::new(ip.src.into(), src_port),
+                        SocketAddr::new(ip.dst.into(), dst_port),
+                    ));
+                }
+                self.feed(packet);
+            }
+            // Only echo requests, and only to addresses a flow could go to:
+            // see the module documentation.
+            PROTO_ICMPV6
+                if ip.payload.first() == Some(&ICMPV6_ECHO_REQUEST) && packet::is_flow_destination(ip.dst.into()) =>
+            {
+                self.feed(packet)
+            }
             _ => {}
         }
     }
@@ -544,7 +634,7 @@ impl<D: PacketDevice> Stack<D> {
         // answered anything (data or probe) for three minutes.
         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(60)));
         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(180)));
-        let endpoint = IpListenEndpoint { addr: Some(IpAddress::Ipv4(*flow.1.ip())), port: flow.1.port() };
+        let endpoint = IpListenEndpoint { addr: Some(IpAddress::from(flow.1.ip())), port: flow.1.port() };
         if socket.listen(endpoint).is_err() {
             return; // port 0
         }
@@ -626,14 +716,8 @@ impl<D: PacketDevice> Stack<D> {
                     let (Some(remote), Some(local)) = (socket.remote_endpoint(), socket.local_endpoint()) else {
                         return false;
                     };
-                    // Irrefutable today (smoltcp is built with IPv4 only), but
-                    // stay correct if IPv6 is ever switched on.
-                    #[allow(irrefutable_let_patterns)]
-                    let (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) = (remote.addr, local.addr) else {
-                        return false;
-                    };
-                    let src = SocketAddrV4::new(src, remote.port);
-                    let dst = SocketAddrV4::new(dst, local.port);
+                    let src = SocketAddr::from(remote);
+                    let dst = SocketAddr::from(local);
                     self.flows.remove(&conn.flow);
                     conn.flow = (src, dst);
                     self.flows.insert(conn.flow, conn.handle);
@@ -646,8 +730,7 @@ impl<D: PacketDevice> Stack<D> {
                         tx: PollSender::new(app_tx),
                         wake: self.wake.clone(),
                     };
-                    let session =
-                        Session::new(Network::Tcp, InboundKind::Tun, SocketAddr::V4(src), SocketAddr::V4(dst).into());
+                    let session = Session::new(Network::Tcp, InboundKind::Tun, src, dst.into());
                     let handler = self.handler.clone();
                     tokio::spawn(async move { handler.handle_tcp(Box::new(stream), session).await });
                     conn.phase = Phase::Active(Io {
@@ -786,15 +869,15 @@ impl<D: PacketDevice> Stack<D> {
         }
     }
 
-    fn udp_in(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, segment: &[u8]) {
+    fn udp_in(&mut self, src_ip: IpAddr, dst_ip: IpAddr, segment: &[u8]) {
         let Some((src_port, dst_port, payload)) = packet::parse_udp(segment) else {
             return;
         };
-        if dst_ip.is_multicast() || dst_ip.is_broadcast() || dst_ip.is_unspecified() || dst_port == 0 {
+        if !packet::is_flow_destination(dst_ip) || dst_port == 0 {
             return;
         }
-        let src = SocketAddrV4::new(src_ip, src_port);
-        let dst = SocketAddrV4::new(dst_ip, dst_port);
+        let src = SocketAddr::new(src_ip, src_port);
+        let dst = SocketAddr::new(dst_ip, dst_port);
 
         if self.cfg.dns_hijack && dst_port == 53 {
             let dns = self.dns.clone();
@@ -827,7 +910,7 @@ impl<D: PacketDevice> Stack<D> {
         self.start_association(src, dst, data);
     }
 
-    fn start_association(&mut self, src: SocketAddrV4, dst: SocketAddrV4, first: Bytes) {
+    fn start_association(&mut self, src: SocketAddr, dst: SocketAddr, first: Bytes) {
         if self.udp.len() >= MAX_UDP_ASSOCS {
             self.udp.retain(|_, entry| !entry.tx.is_closed());
             if self.udp.len() >= MAX_UDP_ASSOCS {
@@ -855,7 +938,7 @@ impl<D: PacketDevice> Stack<D> {
             last_active,
             ident: self.ident.clone(),
         };
-        let session = Session::new(Network::Udp, InboundKind::Tun, SocketAddr::V4(src), SocketAddr::V4(dst).into());
+        let session = Session::new(Network::Udp, InboundKind::Tun, src, dst.into());
         let handler = self.handler.clone();
         tokio::spawn(async move { handler.handle_udp(Box::new(assoc), session).await });
     }

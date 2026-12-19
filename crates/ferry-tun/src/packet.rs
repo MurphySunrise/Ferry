@@ -1,13 +1,20 @@
-//! Just enough IPv4/UDP/TCP header handling for the paths that do not go
+//! Just enough IPv4/IPv6/UDP/TCP header handling for the paths that do not go
 //! through smoltcp: classifying incoming packets and writing UDP replies.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
+pub const PROTO_ICMPV6: u8 = 58;
+/// IPv6 Fragment extension header.
+const PROTO_IPV6_FRAGMENT: u8 = 44;
+/// ICMPv6 Echo Request.
+pub const ICMPV6_ECHO_REQUEST: u8 = 128;
 
 const IPV4_HEADER: usize = 20;
+const IPV6_HEADER: usize = 40;
+const IPV6_FRAGMENT_HEADER: usize = 8;
 const UDP_HEADER: usize = 8;
 const FLAG_MORE_FRAGMENTS: u16 = 0x2000;
 
@@ -38,6 +45,43 @@ pub fn parse_ipv4(packet: &[u8]) -> Option<Ipv4View<'_>> {
         dst: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
         fragment: frag & FLAG_MORE_FRAGMENTS != 0 || frag & 0x1fff != 0,
         payload: &packet[header_len..total_len],
+    })
+}
+
+/// The fields of an IPv6 header Ferry looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6View<'a> {
+    /// The fixed header's Next Header field. Extension headers are not
+    /// walked: the kernel puts none on the TCP and UDP it routes into a
+    /// utun, apart from the Fragment header of an oversized datagram, and a
+    /// packet that carries one is not passed on (see `fragment`).
+    pub next_header: u8,
+    pub src: Ipv6Addr,
+    pub dst: Ipv6Addr,
+    /// True when the first extension header is a Fragment header.
+    pub fragment: bool,
+    pub payload: &'a [u8],
+}
+
+pub fn parse_ipv6(packet: &[u8]) -> Option<Ipv6View<'_>> {
+    if packet.len() < IPV6_HEADER || packet[0] >> 4 != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    // Zero would announce a jumbogram (hop-by-hop option); never on a utun.
+    if payload_len == 0 || IPV6_HEADER + payload_len > packet.len() {
+        return None;
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    Some(Ipv6View {
+        next_header: packet[6],
+        src: Ipv6Addr::from(src),
+        dst: Ipv6Addr::from(dst),
+        fragment: packet[6] == PROTO_IPV6_FRAGMENT,
+        payload: &packet[IPV6_HEADER..IPV6_HEADER + payload_len],
     })
 }
 
@@ -175,6 +219,117 @@ pub fn write_udp(
     true
 }
 
+fn write_ipv6_header(buf: &mut [u8], src: &Ipv6Addr, dst: &Ipv6Addr, next_header: u8, payload_len: usize) {
+    buf[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+    buf[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    buf[6] = next_header;
+    buf[7] = 64;
+    buf[8..24].copy_from_slice(&src.octets());
+    buf[24..40].copy_from_slice(&dst.octets());
+}
+
+/// Writes a UDP datagram from `src` to `dst` as one IPv6 packet, or, when it
+/// does not fit in `mtu`, as fragments with a Fragment header (IPv6 routers
+/// never fragment, so the sender does; the kernel reassembles). Each finished
+/// packet is passed to `emit`. `scratch` must hold at least `mtu` bytes.
+/// Returns false if the payload cannot be sent at all.
+pub fn write_udp6(
+    scratch: &mut [u8],
+    mtu: usize,
+    src: SocketAddrV6,
+    dst: SocketAddrV6,
+    payload: &[u8],
+    ident: u32,
+    mut emit: impl FnMut(&[u8]),
+) -> bool {
+    let udp_len = UDP_HEADER + payload.len();
+    // No jumbograms: the UDP length field and the IPv6 payload length are 16 bits.
+    if udp_len > u16::MAX as usize - IPV6_FRAGMENT_HEADER || mtu < IPV6_HEADER + IPV6_FRAGMENT_HEADER + UDP_HEADER + 8 {
+        return false;
+    }
+    let mut udp_header = [0u8; UDP_HEADER];
+    udp_header[0..2].copy_from_slice(&src.port().to_be_bytes());
+    udp_header[2..4].copy_from_slice(&dst.port().to_be_bytes());
+    udp_header[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    // Pseudo-header: addresses, upper-layer length (32 bits), next header.
+    let mut acc = sum(0, &src.ip().octets());
+    acc = sum(acc, &dst.ip().octets());
+    acc += udp_len as u32 + PROTO_UDP as u32;
+    acc = sum(acc, &udp_header);
+    acc = sum(acc, payload);
+    // A zero checksum is not allowed over IPv6; the all-ones form is its equal.
+    let checksum = match fold(acc) {
+        0 => 0xffff,
+        c => c,
+    };
+    udp_header[6..8].copy_from_slice(&checksum.to_be_bytes());
+
+    if IPV6_HEADER + udp_len <= mtu {
+        let total = IPV6_HEADER + udp_len;
+        write_ipv6_header(scratch, src.ip(), dst.ip(), PROTO_UDP, udp_len);
+        scratch[IPV6_HEADER..IPV6_HEADER + UDP_HEADER].copy_from_slice(&udp_header);
+        scratch[IPV6_HEADER + UDP_HEADER..total].copy_from_slice(payload);
+        emit(&scratch[..total]);
+        return true;
+    }
+
+    // Fragment. Every fragment but the last carries a multiple of 8 bytes.
+    let head = IPV6_HEADER + IPV6_FRAGMENT_HEADER;
+    let per_fragment = (mtu - head) & !7;
+    let mut offset = 0usize;
+    while offset < udp_len {
+        let len = per_fragment.min(udp_len - offset);
+        let more = offset + len < udp_len;
+        write_ipv6_header(scratch, src.ip(), dst.ip(), PROTO_IPV6_FRAGMENT, IPV6_FRAGMENT_HEADER + len);
+        let frag = &mut scratch[IPV6_HEADER..head];
+        frag[0] = PROTO_UDP;
+        frag[1] = 0;
+        frag[2..4].copy_from_slice(&((offset as u16) | more as u16).to_be_bytes());
+        frag[4..8].copy_from_slice(&ident.to_be_bytes());
+        let body = &mut scratch[head..head + len];
+        if offset == 0 {
+            body[..UDP_HEADER].copy_from_slice(&udp_header);
+            body[UDP_HEADER..].copy_from_slice(&payload[..len - UDP_HEADER]);
+        } else {
+            let start = offset - UDP_HEADER;
+            body.copy_from_slice(&payload[start..start + len]);
+        }
+        emit(&scratch[..head + len]);
+        offset += len;
+    }
+    true
+}
+
+/// [`write_udp`] or [`write_udp6`], by the family of the two addresses.
+/// Returns false when they are of different families.
+pub fn write_udp_any(
+    scratch: &mut [u8],
+    mtu: usize,
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    ident: u16,
+    emit: impl FnMut(&[u8]),
+) -> bool {
+    match (src, dst) {
+        (SocketAddr::V4(src), SocketAddr::V4(dst)) => write_udp(scratch, mtu, src, dst, payload, ident, emit),
+        (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
+            write_udp6(scratch, mtu, src, dst, payload, u32::from(ident), emit)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an address can be the destination of a captured flow: unicast,
+/// and not link-local (an IPv6 link-local address means nothing without its
+/// interface, so it cannot be dialled from elsewhere).
+pub fn is_flow_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !(ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified()),
+        IpAddr::V6(ip) => !(ip.is_multicast() || ip.is_unspecified() || ip.is_unicast_link_local()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -255,6 +410,124 @@ pub(crate) mod tests {
         // Oversized payload.
         let mut scratch = [0u8; 1500];
         assert!(!write_udp(&mut scratch, 1500, v4([1; 4], 1), v4([2; 4], 2), &vec![0u8; 70000], 0, |_| {}));
+    }
+
+    fn v6(s: &str, port: u16) -> SocketAddrV6 {
+        SocketAddrV6::new(s.parse().unwrap(), port, 0, 0)
+    }
+
+    /// Builds one unfragmented IPv6 UDP packet (shared with the stack tests).
+    pub(crate) fn udp_packet6(src: SocketAddrV6, dst: SocketAddrV6, payload: &[u8]) -> Vec<u8> {
+        let mut scratch = vec![0u8; 65535];
+        let mut out = Vec::new();
+        assert!(write_udp6(&mut scratch, 65535, src, dst, payload, 1, |p| out = p.to_vec()));
+        out
+    }
+
+    #[test]
+    fn udp6_packet_is_valid_per_smoltcp() {
+        use smoltcp::wire::Ipv6Packet;
+        let src = v6("2001:4860:4860::8888", 53);
+        let dst = v6("fdfe:dcba:9876::1", 50000);
+        for payload in [&b""[..], b"x", b"hello world", &[0xabu8; 1001]] {
+            let packet = udp_packet6(src, dst, payload);
+            let ip = Ipv6Packet::new_checked(&packet[..]).unwrap();
+            assert_eq!(ip.version(), 6);
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (*src.ip(), *dst.ip()));
+            assert_eq!(ip.payload_len() as usize + 40, packet.len());
+            assert_eq!(ip.hop_limit(), 64);
+            let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+            assert!(udp.verify_checksum(&(*src.ip()).into(), &(*dst.ip()).into()));
+            assert_ne!(udp.checksum(), 0, "a zero UDP checksum is invalid over IPv6");
+            assert_eq!((udp.src_port(), udp.dst_port()), (53, 50000));
+            assert_eq!(udp.payload(), payload);
+
+            let view = parse_ipv6(&packet).unwrap();
+            assert_eq!((view.next_header, view.src, view.dst, view.fragment), (PROTO_UDP, *src.ip(), *dst.ip(), false));
+            assert_eq!(parse_udp(view.payload).unwrap(), (53, 50000, payload));
+            // Not IPv4.
+            assert!(parse_ipv4(&packet).is_none());
+        }
+        // Families must match.
+        let mut scratch = [0u8; 1500];
+        assert!(!write_udp_any(
+            &mut scratch,
+            1500,
+            SocketAddr::V4(v4([1, 1, 1, 1], 1)),
+            SocketAddr::V6(dst),
+            b"x",
+            0,
+            |_| panic!("nothing may be written")
+        ));
+    }
+
+    #[test]
+    fn large_datagram6_is_fragmented_and_reassembles() {
+        use smoltcp::wire::Ipv6Packet;
+        let src = v6("2606:4700::1111", 443);
+        let dst = v6("fdfe:dcba:9876::1", 40000);
+        let payload: Vec<u8> = (0..4000u32).map(|i| (i * 7) as u8).collect();
+        let mut scratch = [0u8; 1500];
+        let mut fragments: Vec<Vec<u8>> = Vec::new();
+        assert!(write_udp6(&mut scratch, 1500, src, dst, &payload, 0xdead_beef, |p| fragments.push(p.to_vec())));
+        assert_eq!(fragments.len(), 3);
+
+        let mut datagram = Vec::new();
+        for (i, f) in fragments.iter().enumerate() {
+            assert!(f.len() <= 1500);
+            let ip = Ipv6Packet::new_checked(&f[..]).unwrap();
+            assert_eq!(ip.next_header(), smoltcp::wire::IpProtocol::Ipv6Frag);
+            assert_eq!(ip.payload_len() as usize + 40, f.len());
+            let view = parse_ipv6(f).unwrap();
+            assert!(view.fragment);
+            let header = &ip.payload()[..8];
+            assert_eq!(header[0], PROTO_UDP);
+            let field = u16::from_be_bytes([header[2], header[3]]);
+            assert_eq!((field & !7) as usize, datagram.len(), "offset of fragment {i}");
+            assert_eq!(field & 1 == 1, i + 1 < fragments.len(), "more-fragments flag of fragment {i}");
+            assert_eq!(u32::from_be_bytes([header[4], header[5], header[6], header[7]]), 0xdead_beef);
+            if i + 1 < fragments.len() {
+                assert_eq!((ip.payload().len() - 8) % 8, 0);
+            }
+            datagram.extend_from_slice(&ip.payload()[8..]);
+        }
+        let udp = UdpPacket::new_checked(&datagram[..]).unwrap();
+        assert!(udp.verify_checksum(&(*src.ip()).into(), &(*dst.ip()).into()));
+        assert_eq!(udp.payload(), &payload[..]);
+
+        // Too large for any datagram.
+        assert!(!write_udp6(&mut scratch, 1500, src, dst, &vec![0u8; 65530], 0, |_| {}));
+    }
+
+    #[test]
+    fn rejects_malformed_ipv6_packets() {
+        let good = udp_packet6(v6("fdfe:dcba:9876::1", 1), v6("2001:db8::1", 2), b"abc");
+        assert!(parse_ipv6(&good).is_some());
+        assert!(parse_ipv6(&good[..39]).is_none());
+        // Payload length larger than the buffer.
+        let mut long = good.clone();
+        long[4..6].copy_from_slice(&1000u16.to_be_bytes());
+        assert!(parse_ipv6(&long).is_none());
+        // Jumbogram announcement.
+        let mut jumbo = good.clone();
+        jumbo[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(parse_ipv6(&jumbo).is_none());
+        // Wrong version.
+        let mut v5 = good.clone();
+        v5[0] = 0x50;
+        assert!(parse_ipv6(&v5).is_none());
+        // Trailing bytes past the payload length are ignored.
+        let mut padded = good.clone();
+        padded.extend_from_slice(&[0xee; 9]);
+        assert_eq!(parse_ipv6(&padded).unwrap().payload.len(), 11);
+    }
+
+    #[test]
+    fn flow_destinations() {
+        let ok = |s: &str| is_flow_destination(s.parse().unwrap());
+        assert!(ok("93.184.216.34") && ok("2001:db8::1") && ok("fdfe:dcba:9876::5"));
+        assert!(!ok("224.0.0.251") && !ok("255.255.255.255") && !ok("0.0.0.0"));
+        assert!(!ok("ff02::fb") && !ok("::") && !ok("fe80::1"));
     }
 
     #[test]

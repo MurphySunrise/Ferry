@@ -10,6 +10,9 @@
 //! in a state file before it is made and undone by [`TunHandle::shutdown`], by
 //! dropping the handle, or after a crash by [`recover`].
 //!
+//! IPv6 is captured only when asked for ([`TunOptions::ipv6`]); see
+//! [`Ipv6Mode`] for what happens to IPv6 traffic either way.
+//!
 //! The one exception is strict mode ([`TunOptions::strict`]), pf rules that
 //! steer selected traffic into the tunnel when it would go round it: only
 //! [`TunHandle::shutdown`] and [`strict_clear`] remove those. What is
@@ -23,7 +26,7 @@ mod strict;
 mod sys;
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +41,48 @@ pub use strict::{
     strict_active, strict_clear, strict_loaded, SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus,
 };
 pub use sys::{CommandRunner, SystemRunner};
+
+/// The IPv6 range the device takes when IPv6 is captured and neither
+/// [`TunOptions::address6`] nor the DNS layer names one.
+pub const DEFAULT_ADDRESS6: &str = "fdfe:dcba:9876::/64";
+
+/// Whether TUN mode takes over IPv6 traffic.
+///
+/// How this goes with the DNS layer's IPv6 policy (`ferry_dns::Ipv6Policy`):
+///
+/// | DNS policy | TUN       | What happens to IPv6 |
+/// |------------|-----------|----------------------|
+/// | `proxy`    | `Capture` | Names get fake IPv6 addresses (with an IPv6 fake range) or empty AAAA answers; every IPv6 connection enters the tunnel and is handled by rules like IPv4. |
+/// | `direct`   | `Capture` | AAAA answers are real; every IPv6 connection still enters the tunnel, and the core decides per connection (usually DIRECT). |
+/// | `disabled` | `Disabled`| AAAA answers are empty, so applications that resolve through the system stay on IPv4. |
+///
+/// With `Disabled` nothing is added for IPv6: no address, no route. IPv6
+/// traffic that happens anyway (an address literal, an address cached from
+/// before TUN mode, an application with its own resolver such as DNS over
+/// HTTPS) leaves through the physical interface directly, past Ferry and
+/// its rules. Only the DNS layer's empty AAAA answers keep ordinary
+/// applications off IPv6. To make sure no IPv6 traffic goes direct, use
+/// `Capture` and let the core refuse what it should not carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ipv6Mode {
+    /// Leave IPv6 alone (the default, and the behaviour of earlier versions).
+    #[default]
+    Disabled,
+    /// Give the device an IPv6 address and, with
+    /// [`auto_route`](TunOptions::auto_route), route `::/1` and `8000::/1`
+    /// through it, so that IPv6 TCP and UDP reach the handler as IPv4 does.
+    /// The routes are recorded and undone like the IPv4 ones; the address
+    /// goes with the device. The system DNS setting stays the single IPv4
+    /// address: the system resolver asks AAAA questions over it too, and
+    /// queries to port 53 of any IPv6 address are answered as well.
+    ///
+    /// Ferry's own IPv6 sockets are kept out of the tunnel by the same pin
+    /// as IPv4 ones (`IPV6_BOUND_IF`, through `ferry_common::net`), to the
+    /// interface of the IPv4 default route. If that interface has no IPv6
+    /// route, Ferry's own IPv6 connections fail instead of looping; [`start`]
+    /// logs a warning then.
+    Capture,
+}
 
 #[derive(Clone, Debug)]
 pub struct TunOptions {
@@ -82,6 +127,15 @@ pub struct TunOptions {
     /// What strict mode steers from the start. Ignored unless `strict` is
     /// true. Empty by default.
     pub strict_scope: StrictScope,
+    /// Whether IPv6 is captured. [`Ipv6Mode::Disabled`] by default. Strict
+    /// mode stays IPv4 only either way.
+    pub ipv6: Ipv6Mode,
+    /// IPv6 network of the device when IPv6 is captured, e.g.
+    /// `fdfe:dcba:9876::/64`; the device takes its first host (`::1`).
+    /// Use the DNS layer's IPv6 fake range. When `None`, that range
+    /// (`Dns::fake_range6`) is used, and failing that [`DEFAULT_ADDRESS6`].
+    /// Ignored unless `ipv6` is `Capture`.
+    pub address6: Option<String>,
 }
 
 impl Default for TunOptions {
@@ -94,7 +148,59 @@ impl Default for TunOptions {
             state_dir: std::env::temp_dir().join("ferry"),
             strict: false,
             strict_scope: StrictScope::default(),
+            ipv6: Ipv6Mode::Disabled,
+            address6: None,
         }
+    }
+}
+
+/// The device's IPv6 network for `opts`, or `None` when IPv6 is not
+/// captured. Also returns warnings to log: a range that differs from the
+/// DNS layer's IPv6 fake range, or one outside unique-local space.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn ipv6_device(opts: &TunOptions, dns_range: Option<(Ipv6Addr, u8)>) -> io::Result<(Option<sys::Ipv6Device>, Vec<String>)> {
+    if opts.ipv6 == Ipv6Mode::Disabled {
+        return Ok((None, Vec::new()));
+    }
+    let mut warnings = Vec::new();
+    let (network, prefix) = match (opts.address6.as_deref().map(str::trim).filter(|a| !a.is_empty()), dns_range) {
+        (Some(text), dns) => {
+            let range = sys::parse_cidr6(text)?;
+            if let Some((n, p)) = dns.filter(|dns| *dns != range) {
+                warnings.push(format!(
+                    "TUN IPv6 range {}/{} differs from the DNS IPv6 fake range {n}/{p}; fake IPv6 addresses reach the TUN only through the split routes",
+                    range.0, range.1
+                ));
+            }
+            range
+        }
+        (None, Some(range)) => range,
+        (None, None) => sys::parse_cidr6(DEFAULT_ADDRESS6)?,
+    };
+    if network.segments()[0] & 0xfe00 != 0xfc00 {
+        warnings.push(format!(
+            "TUN IPv6 range {network}/{prefix} is not unique-local space (fc00::/7); real hosts in it become unreachable"
+        ));
+    }
+    Ok((Some(sys::Ipv6Device { address: sys::first_host6(network), network, prefix }), warnings))
+}
+
+/// What to tell the user about Ferry's own IPv6 connections, given the
+/// interface outgoing sockets are pinned to (that of the IPv4 default
+/// route) and the one carrying the IPv6 default route. The pin is one
+/// interface for both families, so Ferry's own IPv6 sockets can only leave
+/// through `pinned`. Where that has no IPv6 route they fail; they never
+/// loop into the tunnel.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn ipv6_pin_warning(pinned: &str, default6: Option<&str>) -> Option<String> {
+    match default6 {
+        None => Some(format!(
+            "no IPv6 default route: IPv6 is captured, but Ferry's own IPv6 connections (direct IPv6, IPv6 proxy servers) cannot leave {pinned} and will fail"
+        )),
+        Some(interface) if interface != pinned => Some(format!(
+            "IPv6 leaves this machine through {interface}, but Ferry's outgoing sockets are pinned to {pinned} (the IPv4 default route); Ferry's own IPv6 connections may fail"
+        )),
+        Some(_) => None,
     }
 }
 
@@ -112,12 +218,20 @@ pub struct TunHandle {
     /// Set if strict mode was asked for on this tunnel.
     strict: Option<Arc<strict::Strict>>,
     running: Arc<AtomicBool>,
+    /// The device's IPv6 address, when IPv6 is captured.
+    address6: Option<Ipv6Addr>,
 }
 
 impl TunHandle {
     /// The device name, e.g. `utun7`.
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// The device's own IPv6 address when IPv6 is captured
+    /// ([`Ipv6Mode::Capture`]), `None` otherwise.
+    pub fn ipv6_address(&self) -> Option<Ipv6Addr> {
+        self.address6
     }
 
     /// False once the stack has stopped, whether it was told to or failed.
@@ -308,6 +422,13 @@ pub async fn start(
     if opts.mtu < 576 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "TUN MTU must be at least 576"));
     }
+    let (ipv6, warnings) = ipv6_device(&opts, dns.fake_range6())?;
+    if ipv6.is_some() && opts.mtu < 1280 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "TUN MTU must be at least 1280 when IPv6 is captured"));
+    }
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
 
     // If this fails the record stays on disk; `System::install` takes it
     // over, so what was there before Ferry is still restored at shutdown.
@@ -325,14 +446,29 @@ pub async fn start(
     net::set_outbound_interface(Some(index));
 
     let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
+    if ipv6.is_some() {
+        let r = runner.clone();
+        let default6 = tokio::task::spawn_blocking(move || sys::default_interface_name6(&*r)).await;
+        let default6 = match default6 {
+            Ok(Ok(default6)) => default6,
+            _ => None,
+        };
+        if let Some(warning) = ipv6_pin_warning(&interface, default6.as_deref()) {
+            tracing::warn!("{warning}");
+        }
+    }
     let setup = async {
         let device = Arc::new(device::Utun::create()?);
         let name = device.name().to_string();
-        let system = Arc::new(sys::System::new(runner.clone(), &opts.state_dir, &name, dns_address));
+        let system =
+            Arc::new(sys::System::new(runner.clone(), &opts.state_dir, &name, dns_address).with_ipv6(ipv6));
         let (r, n, s, i) = (runner.clone(), name.clone(), system.clone(), interface.clone());
         let (mtu, auto_route) = (opts.mtu, opts.auto_route);
         tokio::task::spawn_blocking(move || {
             sys::configure_device(&*r, &n, address, network, prefix, mtu)?;
+            if let Some(v6) = &ipv6 {
+                sys::configure_device6(&*r, &n, v6)?;
+            }
             if auto_route {
                 s.install(&i)?;
             } else {
@@ -381,7 +517,8 @@ pub async fn start(
         None
     };
     tracing::info!(
-        device = %name, %address, via = %interface, auto_route = opts.auto_route, strict = opts.strict,
+        device = %name, %address, address6 = ?ipv6.map(|v6| v6.address), via = %interface,
+        auto_route = opts.auto_route, strict = opts.strict,
         "TUN started"
     );
 
@@ -389,6 +526,7 @@ pub async fn start(
     let cfg = stack::StackConfig {
         address,
         prefix,
+        address6: ipv6.map(|v6| (v6.address, v6.prefix)),
         mtu: opts.mtu as usize,
         dns_hijack: opts.dns_hijack,
         udp_idle: Duration::from_secs(60),
@@ -406,7 +544,15 @@ pub async fn start(
         running.clone(),
     ));
 
-    Ok(TunHandle { name, cancel, tasks: vec![stack_task], system: Some(system), strict, running })
+    Ok(TunHandle {
+        name,
+        cancel,
+        tasks: vec![stack_task],
+        system: Some(system),
+        strict,
+        running,
+        address6: ipv6.map(|v6| v6.address),
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -419,7 +565,9 @@ pub async fn start(
 }
 
 /// Watches for the default route moving to another interface and re-pins
-/// outgoing sockets (and the DNS takeover) when it does. Strict mode's rules
+/// outgoing sockets (and the DNS takeover) when it does. When IPv6 is
+/// captured it also puts back the device's IPv6 address and the IPv6 split
+/// routes if they have gone. Strict mode's rules
 /// name the physical interfaces, their addresses and the networks the
 /// machine is connected to, so they are brought up to date at the same time,
 /// and pf is asked whether it still holds them and acts on them: on every
@@ -532,6 +680,9 @@ mod monitor {
                 Check::Failing { why, news: false } => tracing::debug!("strict mode is still not in effect: {why}"),
             }
         }
+        // The routes point at the tunnel, not at the physical interface, so
+        // this is done even while offline.
+        reapply_ipv6(system);
         // Offline: keep the old pin; the next event brings us back here.
         let Ok(name) = sys::default_interface_name(runner) else { return };
         let Some(index) = sys::interface_index(&name) else { return };
@@ -541,6 +692,17 @@ mod monitor {
         }
         if let Err(e) = system.interface_changed(&name) {
             tracing::warn!("could not move the DNS takeover to {name}: {e}");
+        }
+    }
+
+    /// See [`System::reapply_ipv6`].
+    pub(super) fn reapply_ipv6(system: &System) {
+        match system.reapply_ipv6() {
+            Ok(repaired) if !repaired.is_empty() => {
+                tracing::warn!("TUN IPv6 setup had gone and was put back: {}", repaired.join(", "))
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("could not check the TUN IPv6 setup: {e}"),
         }
     }
 
@@ -713,6 +875,80 @@ mod host_tests {
         assert!(cancel.is_cancelled());
         assert!(!running.load(Ordering::Relaxed));
         assert!(state_left);
+    }
+
+    #[test]
+    fn ipv6_is_off_by_default() {
+        let opts = TunOptions::default();
+        assert_eq!((opts.ipv6, opts.address6.as_deref()), (Ipv6Mode::Disabled, None));
+        let fake6 = Some(("fdfe:dcba:9876::".parse().unwrap(), 64));
+        assert_eq!(ipv6_device(&opts, fake6).unwrap(), (None, vec![]));
+        // An address alone does not switch it on.
+        let opts = TunOptions { address6: Some("fd00::/64".into()), ..TunOptions::default() };
+        assert_eq!(ipv6_device(&opts, None).unwrap(), (None, vec![]));
+    }
+
+    #[test]
+    fn ipv6_device_range() {
+        let capture = |address6: Option<&str>| TunOptions {
+            ipv6: Ipv6Mode::Capture,
+            address6: address6.map(str::to_string),
+            ..TunOptions::default()
+        };
+        let range = |s: &str| -> (Ipv6Addr, u8) {
+            let (n, p) = s.split_once('/').unwrap();
+            (n.parse().unwrap(), p.parse().unwrap())
+        };
+        // The DNS layer's IPv6 fake range, when nothing else is said.
+        let (v6, warnings) = ipv6_device(&capture(None), Some(range("fd12:3456::/48"))).unwrap();
+        let v6 = v6.unwrap();
+        assert_eq!((v6.address, v6.network, v6.prefix), ("fd12:3456::1".parse().unwrap(), range("fd12:3456::/48").0, 48));
+        assert!(warnings.is_empty());
+        // Failing that, the default.
+        let (v6, _) = ipv6_device(&capture(None), None).unwrap();
+        assert_eq!(v6.unwrap(), sys::tests::v6_device());
+        // An explicit range wins; one that differs from the DNS range, or
+        // lies outside unique-local space, is warned about.
+        let (v6, warnings) = ipv6_device(&capture(Some("fdfe:dcba:9876::7/64")), Some(range("fdfe:dcba:9876::/64"))).unwrap();
+        assert_eq!((v6.unwrap(), warnings.len()), (sys::tests::v6_device(), 0));
+        let (_, warnings) = ipv6_device(&capture(Some("fd00:1::/64")), Some(range("fdfe:dcba:9876::/64"))).unwrap();
+        assert!(warnings.len() == 1 && warnings[0].contains("differs"), "{warnings:?}");
+        let (_, warnings) = ipv6_device(&capture(Some("2001:db8::/64")), None).unwrap();
+        assert!(warnings.len() == 1 && warnings[0].contains("unique-local"), "{warnings:?}");
+        // A range that cannot be used stops the start.
+        for bad in ["fe80::/64", "fdfe::1", "::/64", "198.18.0.1/16"] {
+            assert_eq!(ipv6_device(&capture(Some(bad)), None).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ipv6_pin_warnings() {
+        assert_eq!(ipv6_pin_warning("en0", Some("en0")), None);
+        assert!(ipv6_pin_warning("en0", None).unwrap().contains("no IPv6 default route"));
+        assert!(ipv6_pin_warning("en0", Some("en7")).unwrap().contains("through en7"));
+    }
+
+    #[test]
+    fn the_monitor_puts_ipv6_back_even_while_offline() {
+        let dir = sys::tests::temp_dir("monitor6");
+        let runner = sys::tests::runner_with_wifi();
+        let system = sys::System::new(runner.clone(), &dir, "utun7", Ipv4Addr::new(198, 18, 0, 2))
+            .with_ipv6(Some(sys::tests::v6_device()));
+        system.install("en0").unwrap();
+        // Offline (no IPv4 default route), so nothing is re-pinned; and
+        // ::/1 has gone from the routing table.
+        runner.reply("netstat -rn -f inet", "Routing tables\n\nInternet:\n");
+        runner.reply("netstat -rn -f inet6", &sys::tests::NETSTAT6_OURS.replace("\n::/1 ", "\n::/2 "));
+        runner.reply("ifconfig utun7 inet6", sys::tests::IFCONFIG6_OURS);
+        runner.take_log();
+        let pinned = net::outbound_interface();
+        monitor::refresh(&*runner, &system, None);
+        let log = runner.take_log();
+        assert!(log.contains(&"route -n add -inet6 -net ::/1 -interface utun7".to_string()), "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("8000::/1")), "{log:?}");
+        assert_eq!(net::outbound_interface(), pinned);
+        system.rollback().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
