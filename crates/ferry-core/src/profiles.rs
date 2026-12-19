@@ -24,8 +24,101 @@ pub fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_default()
 }
 
+/// Traffic quota as reported by the subscription server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    /// Unix time the plan runs out; absent when the server does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<i64>,
+}
+
+/// What a subscription server says about itself in response headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubscriptionInfo {
+    pub usage: Option<Usage>,
+    /// How often the server asks to be polled, in hours.
+    pub update_interval_hours: Option<u64>,
+    /// File name offered by the server, usually the plan's name.
+    pub filename: Option<String>,
+}
+
+pub struct Downloaded {
+    pub body: Vec<u8>,
+    pub info: SubscriptionInfo,
+}
+
+/// `upload=1; download=2; total=3; expire=1700000000`
+pub fn parse_userinfo(header: &str) -> Option<Usage> {
+    let mut usage = Usage::default();
+    let mut seen = false;
+    for part in header.split(';') {
+        let Some((key, value)) = part.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => usage.upload = value.parse().ok()?,
+            "download" => usage.download = value.parse().ok()?,
+            "total" => usage.total = value.parse().ok()?,
+            // Servers send `expire=` or `expire=0` for plans without an end date.
+            "expire" => usage.expire = value.parse::<i64>().ok().filter(|t| *t > 0),
+            _ => continue,
+        }
+        seen = true;
+    }
+    seen.then_some(usage)
+}
+
+/// The file name from a Content-Disposition header: `filename*=UTF-8''...`
+/// (percent-encoded) wins over plain `filename="..."`.
+pub fn parse_filename(header: &str) -> Option<String> {
+    let mut plain = None;
+    for part in header.split(';').map(str::trim) {
+        if let Some(encoded) = part.strip_prefix("filename*=") {
+            let value = encoded.rsplit("''").next().unwrap_or(encoded);
+            let decoded = percent_decode(value.trim_matches('"'));
+            if !decoded.is_empty() {
+                return Some(strip_extension(&decoded));
+            }
+        } else if let Some(value) = part.strip_prefix("filename=") {
+            plain = Some(strip_extension(value.trim_matches('"')));
+        }
+    }
+    plain.filter(|n| !n.is_empty())
+}
+
+fn strip_extension(name: &str) -> String {
+    let name = name.trim();
+    for ext in [".yaml", ".yml", ".txt"] {
+        if name.len() > ext.len() && name.to_ascii_lowercase().ends_with(ext) {
+            return name[..name.len() - ext.len()].to_string();
+        }
+    }
+    name.to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi << 4 | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Downloads `url`, directly or through the local mixed port.
-pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Result<Vec<u8>> {
+pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Result<Downloaded> {
     let mut builder = reqwest::Client::builder().user_agent(USER_AGENT).timeout(timeout).no_proxy();
     if let Some(port) = via_port {
         builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?);
@@ -34,14 +127,20 @@ pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Re
     if !response.status().is_success() {
         bail!("服务器返回 {}", response.status());
     }
-    Ok(response.bytes().await?.to_vec())
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let info = SubscriptionInfo {
+        usage: header("subscription-userinfo").as_deref().and_then(parse_userinfo),
+        update_interval_hours: header("profile-update-interval").and_then(|v| v.trim().parse().ok()).filter(|h| *h > 0),
+        filename: header("content-disposition").as_deref().and_then(parse_filename),
+    };
+    Ok(Downloaded { body: response.bytes().await?.to_vec(), info })
 }
 
 /// Tries a direct download first and falls back to going through the proxy,
 /// which helps when the server is only reachable that way.
-pub async fn download_any(url: &str, proxy_port: Option<u16>, timeout: Duration) -> Result<Vec<u8>> {
+pub async fn download_any_with_info(url: &str, proxy_port: Option<u16>, timeout: Duration) -> Result<Downloaded> {
     match download(url, None, timeout).await {
-        Ok(body) => Ok(body),
+        Ok(d) => Ok(d),
         Err(direct) => match proxy_port {
             Some(port) => download(url, Some(port), timeout)
                 .await
@@ -49,6 +148,10 @@ pub async fn download_any(url: &str, proxy_port: Option<u16>, timeout: Duration)
             None => Err(direct),
         },
     }
+}
+
+pub async fn download_any(url: &str, proxy_port: Option<u16>, timeout: Duration) -> Result<Vec<u8>> {
+    download_any_with_info(url, proxy_port, timeout).await.map(|d| d.body)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +162,18 @@ pub struct ProfileMeta {
     pub url: Option<String>,
     pub updated_at: String,
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// Hours between automatic updates, when the server asked for a rhythm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_interval_hours: Option<u64>,
+}
+
+impl ProfileMeta {
+    /// When this profile was last downloaded or imported.
+    pub fn updated(&self) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(&self.updated_at, &Rfc3339).ok()
+    }
 }
 
 pub struct ProfileStore {
@@ -98,15 +213,30 @@ impl ProfileStore {
     }
 
     /// Validates `content` as a Clash profile and stores it as a new profile.
-    pub fn add(&self, name: Option<String>, url: Option<String>, content: &str) -> Result<ProfileMeta> {
+    pub fn add(
+        &self,
+        name: Option<String>,
+        url: Option<String>,
+        content: &str,
+        info: &SubscriptionInfo,
+    ) -> Result<ProfileMeta> {
         let parsed = validate(content)?;
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let name = name
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
+            .or_else(|| info.filename.clone())
             .or_else(|| url.as_deref().and_then(host_of))
             .unwrap_or_else(|| "未命名订阅".to_string());
-        let meta = ProfileMeta { id, name, url, updated_at: now_rfc3339(), node_count: parsed.proxies.len() };
+        let meta = ProfileMeta {
+            id,
+            name,
+            url,
+            updated_at: now_rfc3339(),
+            node_count: parsed.proxies.len(),
+            usage: info.usage.clone(),
+            update_interval_hours: info.update_interval_hours,
+        };
         fsutil::write_private(&self.path(&meta.id), content.as_bytes())?;
         let mut index = self.index.lock();
         index.push(meta.clone());
@@ -115,13 +245,20 @@ impl ProfileStore {
     }
 
     /// Replaces the content of an existing profile.
-    pub fn replace(&self, id: &str, content: &str) -> Result<ProfileMeta> {
+    pub fn replace(&self, id: &str, content: &str, info: &SubscriptionInfo) -> Result<ProfileMeta> {
         let parsed = validate(content)?;
         let mut index = self.index.lock();
         let meta = index.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
         fsutil::write_private(&self.path(id), content.as_bytes())?;
         meta.updated_at = now_rfc3339();
         meta.node_count = parsed.proxies.len();
+        // A server that stops sending the headers keeps the last known values.
+        if info.usage.is_some() {
+            meta.usage = info.usage.clone();
+        }
+        if info.update_interval_hours.is_some() {
+            meta.update_interval_hours = info.update_interval_hours;
+        }
         let meta = meta.clone();
         self.save_index(&index)?;
         Ok(meta)
@@ -161,22 +298,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_subscription_headers() {
+        let u = parse_userinfo("upload=1234; download=2234; total=1024000; expire=2218532293").unwrap();
+        assert_eq!((u.upload, u.download, u.total, u.expire), (1234, 2234, 1024000, Some(2218532293)));
+        assert_eq!(parse_userinfo("upload=0;download=5;total=10;expire=").unwrap().expire, None);
+        assert_eq!(parse_userinfo("upload=0; download=5; total=10; expire=0").unwrap().expire, None);
+        assert_eq!(parse_userinfo("nothing useful"), None);
+        assert_eq!(parse_userinfo("upload=abc; total=1"), None);
+
+        assert_eq!(parse_filename("attachment; filename=\"My Plan.yaml\"").as_deref(), Some("My Plan"));
+        assert_eq!(
+            parse_filename("attachment; filename=x.yaml; filename*=UTF-8''%E6%9C%BA%E5%9C%BA%20Pro.yaml").as_deref(),
+            Some("机场 Pro")
+        );
+        assert_eq!(parse_filename("inline"), None);
+    }
+
+    #[test]
     fn stores_updates_and_removes_profiles() {
         let dir = std::env::temp_dir().join(format!("ferry-profiles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = ProfileStore::open(&dir).unwrap();
-        assert!(store.add(None, None, "hello").is_err());
-        assert!(store.add(None, None, "mixed-port: 7890\n").is_err());
+        let none = SubscriptionInfo::default();
+        assert!(store.add(None, None, "hello", &none).is_err());
+        assert!(store.add(None, None, "mixed-port: 7890\n", &none).is_err());
 
         let yaml = "proxies:\n  - {name: a, type: ss, server: s, port: 1, cipher: aes-128-gcm, password: p}\nrules:\n  - MATCH,DIRECT\n";
-        let meta = store.add(None, Some("https://user:pw@sub.example.com:8443/api?token=x".into()), yaml).unwrap();
+        let meta = store.add(None, Some("https://user:pw@sub.example.com:8443/api?token=x".into()), yaml, &none).unwrap();
         assert_eq!(meta.name, "sub.example.com");
+        assert!(meta.usage.is_none() && meta.updated().is_some());
         assert_eq!(meta.node_count, 1);
         assert_eq!(store.read(&meta.id).unwrap(), yaml);
 
         let two = yaml.replace("rules:", "  - {name: b, type: trojan, server: s, port: 2, password: p}\nrules:");
-        assert_eq!(store.replace(&meta.id, &two).unwrap().node_count, 2);
-        assert!(store.replace("missing", &two).is_err());
+        let info = SubscriptionInfo {
+            usage: parse_userinfo("upload=10; download=20; total=100; expire=1900000000"),
+            update_interval_hours: Some(12),
+            filename: Some("ignored on update".into()),
+        };
+        let updated = store.replace(&meta.id, &two, &info).unwrap();
+        assert_eq!((updated.node_count, updated.update_interval_hours), (2, Some(12)));
+        assert_eq!(updated.usage.as_ref().unwrap().total, 100);
+        assert_eq!(updated.name, "sub.example.com", "an update keeps the name the user sees");
+        // Headers missing next time: the known quota is kept.
+        assert_eq!(store.replace(&meta.id, &two, &none).unwrap().usage.unwrap().expire, Some(1_900_000_000));
+        assert!(store.replace("missing", &two, &none).is_err());
+
+        let named = store.add(None, Some("https://x.test/s".into()), yaml, &info).unwrap();
+        assert_eq!(named.name, "ignored on update", "a new profile takes the server's file name");
+        store.remove(&named.id).unwrap();
 
         // Survives a restart.
         let reopened = ProfileStore::open(&dir).unwrap();

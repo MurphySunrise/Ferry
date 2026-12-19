@@ -42,10 +42,11 @@ rustls-pki-types = "1.16.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
-time = { version = "0.3.55", features = ["formatting", "parsing", "serde"] }
+time = { version = "0.3.55", features = ["formatting", "macros", "parsing", "serde"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "fs", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
 uuid = { version = "1.29.3", features = ["v4"] }
 webpki-roots = "1.0.12"
+aho-corasick = "1.1.5"

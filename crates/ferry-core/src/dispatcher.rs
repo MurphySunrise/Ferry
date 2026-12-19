@@ -21,7 +21,11 @@ use crate::proxies::{Node, Registry, GLOBAL};
 use crate::rules::{MatchInput, RuleEngine};
 use crate::stats::Stats;
 
-const RELAY_BUF: usize = 16 * 1024;
+/// Relay buffers start small, so the many connections that sit idle or only
+/// exchange keep-alives cost little, and grow while a transfer keeps filling
+/// them, so bulk transfers still move in large chunks.
+const RELAY_BUF_MIN: usize = 4 * 1024;
+const RELAY_BUF_MAX: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long the surviving direction may stay silent after the other one ended.
@@ -173,7 +177,7 @@ impl Dispatcher {
             Some(index) => {
                 let rule = rt.rules.rule(index);
                 let (node, chains) = rt.registry.resolve(&rule.target)?;
-                Some(Route { node, chains, rule: rule.kind.clone(), payload: rule.payload.clone() })
+                Some(Route { node, chains, rule: rule.kind.to_string(), payload: rule.payload.clone() })
             }
             None => fixed("DIRECT", "Match"),
         }
@@ -397,7 +401,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; RELAY_BUF].into_boxed_slice();
+    let mut buf = vec![0u8; RELAY_BUF_MIN];
     loop {
         let n = if peer_done.load(Ordering::Acquire) {
             match tokio::time::timeout(HALF_CLOSE_IDLE, reader.read(&mut buf)).await {
@@ -416,6 +420,9 @@ where
         writer.write_all(&buf[..n]).await?;
         writer.flush().await?;
         count(n);
+        if n == buf.len() && buf.len() < RELAY_BUF_MAX {
+            buf.resize(buf.len() * 4, 0);
+        }
     }
 }
 

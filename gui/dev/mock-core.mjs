@@ -104,8 +104,8 @@ const rules = [];
 }
 
 let profiles = [
-  { id: 'p1', name: '主力订阅', url: 'https://sub.example.com/api/v1/client/subscribe?token=mock', updatedAt: new Date(Date.now() - 3 * 3600e3).toISOString(), nodeCount: nodeNames.length, active: true },
-  { id: 'p2', name: '备用线路', url: 'https://backup.example.net/link/mock', updatedAt: new Date(Date.now() - 6 * 86400e3).toISOString(), nodeCount: 18, active: false },
+  { id: 'p1', name: '主力订阅', url: 'https://sub.example.com/api/v1/client/subscribe?token=mock', updatedAt: new Date(Date.now() - 3 * 3600e3).toISOString(), nodeCount: nodeNames.length, active: true, updateIntervalHours: 12, usage: { upload: 3.2 * 2 ** 30, download: 61.5 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 41 * 86400 } },
+  { id: 'p2', name: '备用线路', url: 'https://backup.example.net/link/mock', updatedAt: new Date(Date.now() - 6 * 86400e3).toISOString(), nodeCount: 18, active: false, usage: { upload: 1.1 * 2 ** 30, download: 46.8 * 2 ** 30, total: 50 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 5 * 86400 } },
   { id: 'p3', name: '自建节点', url: null, updatedAt: new Date(Date.now() - 40 * 86400e3).toISOString(), nodeCount: 2, active: false },
 ];
 
@@ -285,6 +285,7 @@ function status() {
     tun: runtime.tun,
     mixedPort: configs['mixed-port'],
     profile: profiles.find((p) => p.active)?.id ?? null,
+    autoUpdate: runtime.autoUpdate ?? true,
     groups: groupOrder,
   };
 }
@@ -379,6 +380,10 @@ async function handle(req, res) {
     if (sub === 'GET /status') return send(res, 200, status());
     if (sub === 'PUT /sysproxy') {
       runtime.sysProxy = !!(await readJson(req)).enable;
+      return send(res, 204);
+    }
+    if (sub === 'PUT /autoupdate') {
+      runtime.autoUpdate = !!(await readJson(req)).enable;
       return send(res, 204);
     }
     if (sub === 'PUT /tun') {

@@ -223,7 +223,7 @@ pub fn load(profile: &Profile, ctx: &LoadContext<'_>) -> Loaded {
         warnings.push(format!("有 {total} 条规则没有生效："));
         warnings.extend(summarize(skipped, 8));
     }
-    let uses_geoip = rules.rules().iter().any(|r| r.kind == "GEOIP" && !r.payload.eq_ignore_ascii_case("LAN"));
+    let uses_geoip = rules.rules().iter().any(|r| &*r.kind == "GEOIP" && !r.payload.eq_ignore_ascii_case("LAN"));
 
     Loaded {
         runtime: Runtime { registry, rules },

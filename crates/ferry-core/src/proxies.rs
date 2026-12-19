@@ -336,6 +336,25 @@ impl Registry {
         None
     }
 
+    /// The groups that traffic entering at `roots` can currently reach. A
+    /// selector leads only to its chosen member; an automatic group may pick
+    /// any member, so all of them count.
+    pub fn groups_in_use<'a>(&self, roots: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<String> = roots.into_iter().map(str::to_string).collect();
+        while let Some(name) = stack.pop() {
+            let Some(group) = self.groups.get(&name) else { continue };
+            if !seen.insert(name) {
+                continue;
+            }
+            match group.kind {
+                GroupKind::Selector => stack.push(group.now()),
+                _ => stack.extend(group.members.iter().cloned()),
+            }
+        }
+        seen
+    }
+
     /// Latest delay of whatever `name` currently leads to.
     fn delay_of(&self, name: &str) -> Option<u16> {
         self.resolve(name).and_then(|(node, _)| node.last_delay())
@@ -672,6 +691,23 @@ mod tests {
         assert!(!r.add_proxy_node(Arc::new(Fake("named")), "other.example.com", &d));
         assert_eq!(r.node("literal").unwrap().server(), None);
         assert_eq!(r.node("named").unwrap().server(), Some("node.example.com"));
+    }
+
+    #[test]
+    fn finds_the_groups_traffic_can_reach() {
+        let mut r = registry(); // PROXY (selector: AUTO) -> AUTO (url-test), FB (fallback)
+        r.add_group(Group::new("NESTED", GroupKind::Fallback, vec!["FB".into(), "a".into()]));
+        r.add_group(Group::new("UNUSED", GroupKind::UrlTest, vec!["a".into()]));
+        let names = |roots: &[&str]| {
+            let mut v: Vec<String> = r.groups_in_use(roots.iter().copied()).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&["PROXY", "a", "missing"]), ["AUTO", "PROXY"]);
+        r.group("PROXY").unwrap().select("FB");
+        assert_eq!(names(&["PROXY"]), ["FB", "PROXY"]);
+        assert_eq!(names(&["NESTED"]), ["FB", "NESTED"], "automatic groups reach all their members");
+        assert!(names(&[]).is_empty());
     }
 
     #[test]

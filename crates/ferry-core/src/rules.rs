@@ -3,15 +3,18 @@
 //! Clash semantics are "first matching rule wins", which the reference cores
 //! implement as a linear scan. Profiles routinely carry tens of thousands of
 //! DOMAIN / DOMAIN-SUFFIX / IP-CIDR rules, so here those three kinds are put in
-//! hash indexes that return the *lowest rule number* that matches. Everything
-//! else (keyword, regex, GeoIP, ports, rule sets, MATCH) stays in an ordered
-//! "slow" list that is scanned only up to the best indexed hit. The result is
-//! identical to a linear scan.
+//! hash indexes that return the *lowest rule number* that matches, and all
+//! DOMAIN-KEYWORD rules are compiled into one Aho-Corasick automaton that
+//! finds every keyword in a single pass over the name. Everything else
+//! (regex, GeoIP, ports, rule sets, MATCH) stays in an ordered "slow" list
+//! that is scanned only up to the best indexed hit. The result is identical
+//! to a linear scan.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use aho_corasick::AhoCorasick;
 use arc_swap::ArcSwap;
 use ferry_common::Network;
 use ipnet::IpNet;
@@ -364,9 +367,11 @@ fn parse_matcher(
 
 #[derive(Debug)]
 pub struct Rule {
-    pub kind: String,
+    /// One of a dozen type names, shared by every rule of that type.
+    pub kind: Arc<str>,
     pub payload: String,
-    pub target: String,
+    /// A policy name, shared by every rule that points at it.
+    pub target: Arc<str>,
     matcher: Matcher,
     no_resolve: bool,
 }
@@ -392,6 +397,9 @@ pub struct RuleEngine {
     cidr_all: CidrIndex,
     /// IP-CIDR rules at or after `first_resolve`.
     cidr_late: CidrIndex,
+    /// Every DOMAIN-KEYWORD pattern, and for each the lowest rule using it.
+    keywords: Option<AhoCorasick>,
+    keyword_rules: Vec<u32>,
     slow: Vec<u32>,
     /// Number of the first rule that needs the destination IP and does not say
     /// `no-resolve`; `NONE` when there is none.
@@ -411,6 +419,20 @@ impl RuleEngine {
         let mut engine = RuleEngine { first_resolve: NONE, ..Default::default() };
         let mut skipped = Vec::new();
         let mut pending_cidrs: Vec<(IpNet, u32)> = Vec::new();
+        let mut keyword_first: HashMap<String, u32> = HashMap::new();
+        // Tens of thousands of rules use a handful of distinct type and
+        // policy names; keep one copy of each.
+        let mut shared: HashMap<String, Arc<str>> = HashMap::new();
+        let mut share = |s: &str| -> Arc<str> {
+            match shared.get(s) {
+                Some(a) => a.clone(),
+                None => {
+                    let a: Arc<str> = Arc::from(s);
+                    shared.insert(s.to_string(), a.clone());
+                    a
+                }
+            }
+        };
 
         for line in lines {
             let parts: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -450,6 +472,9 @@ impl RuleEngine {
                     let key = payload.trim_start_matches('.').to_ascii_lowercase();
                     engine.domain_suffix.entry(key).or_insert(idx);
                 }
+                "DOMAIN-KEYWORD" => {
+                    keyword_first.entry(payload.to_ascii_lowercase()).or_insert(idx);
+                }
                 "IP-CIDR" | "IP-CIDR6" => match parse_net(payload) {
                     Some(net) => {
                         needs_ip = true;
@@ -467,9 +492,9 @@ impl RuleEngine {
                 engine.first_resolve = idx;
             }
             engine.rules.push(Rule {
-                kind: if kind == "FINAL" { "MATCH".into() } else { kind },
+                kind: share(if kind == "FINAL" { "MATCH" } else { &kind }),
                 payload: payload.to_string(),
-                target: target.to_string(),
+                target: share(target),
                 matcher,
                 no_resolve,
             });
@@ -478,6 +503,20 @@ impl RuleEngine {
         for (net, idx) in pending_cidrs {
             if idx >= engine.first_resolve {
                 engine.cidr_late.insert(net, idx);
+            }
+        }
+        if !keyword_first.is_empty() {
+            let (patterns, rules): (Vec<String>, Vec<u32>) = keyword_first.into_iter().unzip();
+            match AhoCorasick::new(&patterns) {
+                Ok(automaton) => {
+                    engine.keywords = Some(automaton);
+                    engine.keyword_rules = rules;
+                }
+                // Cannot realistically fail; if it does, fall back to scanning.
+                Err(_) => {
+                    engine.slow.extend(rules);
+                    engine.slow.sort_unstable();
+                }
             }
         }
         (engine, skipped)
@@ -517,6 +556,11 @@ impl RuleEngine {
                         Some(pos) => rest = &rest[pos + 1..],
                         None => break,
                     }
+                }
+            }
+            if let Some(automaton) = &self.keywords {
+                for hit in automaton.find_overlapping_iter(domain) {
+                    best = best.min(self.keyword_rules[hit.pattern().as_usize()]);
                 }
             }
         }
@@ -570,7 +614,7 @@ mod tests {
 
     /// Reference implementation: plain first-match scan.
     fn linear(e: &RuleEngine, i: &MatchInput<'_>) -> Option<usize> {
-        e.rules.iter().position(|r| match r.kind.as_str() {
+        e.rules.iter().position(|r| match &*r.kind {
             "DOMAIN" => i.domain == Some(r.payload.as_str()),
             "DOMAIN-SUFFIX" => i.domain.is_some_and(|d| {
                 d == r.payload || d.ends_with(&format!(".{}", r.payload))
@@ -609,9 +653,31 @@ mod tests {
         for (domain, ip, port, want) in cases {
             let i = input(domain, ip, port);
             let got = e.find(&i).unwrap();
-            assert_eq!(e.rule(got).target, want, "{domain:?} {ip:?} {port}");
+            assert_eq!(&*e.rule(got).target, want, "{domain:?} {ip:?} {port}");
             assert_eq!(Some(got), linear(&e, &i), "differs from linear scan: {domain:?} {ip:?}");
         }
+    }
+
+    #[test]
+    fn keyword_automaton_matches_like_substring_search() {
+        let e = engine(&[
+            "DOMAIN-KEYWORD,google,A",
+            "DOMAIN-KEYWORD,oogle,B",
+            "DOMAIN-KEYWORD,GooGle,C",
+            "DOMAIN-SUFFIX,example.com,D",
+            "DOMAIN-KEYWORD,ample,E",
+            "DOMAIN-KEYWORD,le.c,F",
+            "MATCH,Z",
+        ]);
+        for domain in ["www.google.com", "oogle.net", "example.com", "sample.org", "apple.cn", "none.test", "x.ample.example.com"] {
+            let i = input(Some(domain), None, 443);
+            assert_eq!(e.find(&i), linear(&e, &i), "{domain}");
+        }
+        let target = |d| e.rule(e.find(&input(Some(d), None, 443)).unwrap()).target.to_string();
+        assert_eq!(target("www.google.com"), "A");
+        assert_eq!(target("oogle.net"), "B", "a longer keyword must not hide a shorter overlapping one");
+        assert_eq!(target("sample.org"), "E");
+        assert_eq!(target("apple.cn"), "F", "keywords may span a dot");
     }
 
     #[test]
@@ -624,20 +690,20 @@ mod tests {
         ]);
         // Matched by a domain rule placed before the first resolving rule: no DNS.
         let hit = e.find(&input(Some("a.direct.test"), None, 443));
-        assert_eq!(e.rule(hit.unwrap()).target, "DOMAIN");
+        assert_eq!(&*e.rule(hit.unwrap()).target, "DOMAIN");
         assert!(!e.wants_ip(hit));
 
         // Falls through to MATCH, but a resolving IP rule sits before it.
         let hit = e.find(&input(Some("other.test"), None, 443));
-        assert_eq!(e.rule(hit.unwrap()).target, "FINAL");
+        assert_eq!(&*e.rule(hit.unwrap()).target, "FINAL");
         assert!(e.wants_ip(hit));
 
         // After resolving, the no-resolve rule that came first must stay blind.
         let mut i = input(Some("other.test"), Some("1.1.1.1"), 443);
         i.ip_lazy = true;
-        assert_eq!(e.rule(e.find(&i).unwrap()).target, "LATE");
+        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "LATE");
         // A connection made straight to the IP sees every IP rule.
-        assert_eq!(e.rule(e.find(&input(None, Some("1.1.1.1"), 443)).unwrap()).target, "EARLY");
+        assert_eq!(&*e.rule(e.find(&input(None, Some("1.1.1.1"), 443)).unwrap()).target, "EARLY");
     }
 
     #[test]
@@ -664,7 +730,7 @@ mod tests {
         let (e, skipped) = RuleEngine::build(&lines, &sets, None, |t| t != "NOPE");
         assert_eq!(skipped.len(), 4, "{skipped:?}");
         let target = |d: Option<&str>, ip: Option<&str>, port| {
-            e.rule(e.find(&input(d, ip, port)).unwrap()).target.clone()
+            e.rule(e.find(&input(d, ip, port)).unwrap()).target.to_string()
         };
         assert_eq!(target(Some("x.ads.test"), None, 80), "REJECT");
         assert_eq!(target(Some("ads.test"), None, 80), "REJECT");

@@ -1413,6 +1413,7 @@ dependencies = [
 name = "ferry-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arc-swap",
  "async-trait",

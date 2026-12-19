@@ -148,7 +148,14 @@ impl Profile {
         };
 
         let mut warnings = Vec::new();
-        let general: General = serde_json::from_value(Value::Object(map.clone())).unwrap_or_else(|e| {
+        // Only the scalar top-level keys: cloning the whole document here
+        // would copy every proxy and rule just to read six settings.
+        let scalars: serde_json::Map<String, Value> = map
+            .iter()
+            .filter(|(_, v)| !v.is_array() && !v.is_object())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let general: General = serde_json::from_value(Value::Object(scalars)).unwrap_or_else(|e| {
             warnings.push(format!("通用设置有无法识别的值，已用默认值：{e}"));
             General::default()
         });
@@ -162,14 +169,14 @@ impl Profile {
         };
 
         for (i, item) in list(&map, "proxies").iter().enumerate() {
-            match serde_json::from_value::<ProxyConfig>(item.clone()) {
+            match ProxyConfig::deserialize(item) {
                 Ok(p) if !p.name.is_empty() => profile.proxies.push(p),
                 Ok(_) => warnings.push(format!("第 {} 个节点没有名字，已跳过", i + 1)),
                 Err(e) => warnings.push(format!("第 {} 个节点无法解析，已跳过：{e}", i + 1)),
             }
         }
         for (i, item) in list(&map, "proxy-groups").iter().enumerate() {
-            match serde_json::from_value::<GroupConfig>(item.clone()) {
+            match GroupConfig::deserialize(item) {
                 Ok(g) => profile.groups.push(g),
                 Err(e) => warnings.push(format!("第 {} 个代理组无法解析，已跳过：{e}", i + 1)),
             }

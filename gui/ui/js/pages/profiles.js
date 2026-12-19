@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import { refreshStatus } from '../store.js';
 import { attempt, busy, confirmButton, emptyState, toast } from '../ui.js';
-import { clear, fullTime, h, relTime } from '../util.js';
+import { clear, formatBytes, fullTime, h, relTime } from '../util.js';
 
 /** Subscription links carry a token; show only where they point. */
 function sourceOf(profile) {
@@ -11,6 +11,46 @@ function sourceOf(profile) {
   } catch {
     return '订阅链接';
   }
+}
+
+/**
+ * Traffic quota and expiry, as the subscription server last reported them.
+ * Returns null when the server said nothing.
+ */
+function usageOf(profile) {
+  const u = profile.usage;
+  if (!u) return null;
+  const used = (u.upload || 0) + (u.download || 0);
+  const parts = [];
+  let ratio = null;
+  if (u.total > 0) {
+    ratio = Math.min(1, used / u.total);
+    parts.push(`已用 ${formatBytes(used)} / ${formatBytes(u.total)}`);
+  } else if (used > 0) {
+    parts.push(`已用 ${formatBytes(used)}`);
+  }
+  let expired = false;
+  let soon = false;
+  if (u.expire) {
+    const days = Math.ceil((u.expire * 1000 - Date.now()) / 86400e3);
+    const date = new Date(u.expire * 1000).toLocaleDateString('zh-CN');
+    expired = days <= 0;
+    soon = !expired && days <= 7;
+    parts.push(expired ? `已于 ${date} 到期` : `${date} 到期（还有 ${days} 天）`);
+  }
+  if (!parts.length) return null;
+  const level = expired || ratio >= 0.95 ? 'bad' : soon || ratio >= 0.8 ? 'warn' : '';
+  return { text: parts.join(' · '), ratio, level };
+}
+
+function usageRow(profile) {
+  const usage = usageOf(profile);
+  if (!usage) return null;
+  return h('div', { class: `profile-usage ${usage.level}` },
+    usage.ratio == null ? null : h('span', { class: 'usage-bar', role: 'img', 'aria-label': `已用 ${Math.round(usage.ratio * 100)}%` },
+      h('span', { class: 'usage-fill', style: `width: ${(usage.ratio * 100).toFixed(1)}%` })),
+    h('span', { class: 'num', text: usage.text }),
+  );
 }
 
 export default {
@@ -96,7 +136,11 @@ export default {
             h('span', { text: sourceOf(profile) }),
             h('span', { class: 'num', text: `${profile.nodeCount} 个节点` }),
             h('span', { text: `更新于 ${relTime(profile.updatedAt)}`, title: fullTime(profile.updatedAt) }),
+            profile.url && profile.updateIntervalHours
+              ? h('span', { class: 'num', text: `每 ${profile.updateIntervalHours} 小时更新` })
+              : null,
           ),
+          usageRow(profile),
         ),
         // Absent buttons leave an invisible stand-in so the columns line up across rows.
         h('div', { class: 'row-actions' },

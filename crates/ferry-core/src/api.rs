@@ -23,6 +23,9 @@ use crate::proxies::{Registry, DEFAULT_TEST_URL, GLOBAL};
 
 type App = Arc<Core>;
 
+/// Largest request body accepted, which bounds the size of an imported profile.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -66,10 +69,14 @@ pub fn router(core: App) -> Router {
         .route("/ferry/status", get(status))
         .route("/ferry/sysproxy", put(set_sysproxy))
         .route("/ferry/tun", put(set_tun))
+        .route("/ferry/autoupdate", put(set_auto_update))
         .route("/ferry/profiles", get(list_profiles).post(import_profile))
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
         .route("/ferry/profiles/{id}/update", axum::routing::post(update_profile))
+        // The default limit is 2 MB; a profile with its rules inline can be
+        // several times that when imported as a file.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(core.clone(), guard))
         .with_state(core)
 }
@@ -281,7 +288,9 @@ async fn proxy_delay(
     if !rt.registry.contains(&name) {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("没有名为 {name} 的代理")));
     }
-    match rt.registry.test(&name, q.url(), q.timeout()).await {
+    let result = rt.registry.test(&name, q.url(), q.timeout()).await;
+    core.save_addresses();
+    match result {
         Ok(delay) => Ok(Json(json!({ "delay": delay }))),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             Err(ApiError(StatusCode::REQUEST_TIMEOUT, "测速超时".into()))
@@ -302,6 +311,7 @@ async fn group_delay(
         .cloned()
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("没有名为 {name} 的代理组")))?;
     let delays: HashMap<String, u16> = rt.registry.test_group(&group, q.url(), q.timeout()).await;
+    core.save_addresses();
     Ok(Json(json!(delays)))
 }
 
@@ -311,7 +321,7 @@ async fn get_rules(State(core): State<App>) -> Json<Value> {
         .rules
         .rules()
         .iter()
-        .map(|r| json!({ "type": r.kind, "payload": r.payload, "proxy": r.target }))
+        .map(|r| json!({ "type": &*r.kind, "payload": r.payload, "proxy": &*r.target }))
         .collect();
     Json(json!({ "rules": rules }))
 }
@@ -494,6 +504,7 @@ async fn status(State(core): State<App>) -> Json<Value> {
         "mixedPort": settings.mixed_port,
         "listenError": core.listener_error(),
         "profile": settings.active_profile,
+        "autoUpdate": settings.auto_update,
         "groups": rt.registry.group_order,
         "connections": core.stats.count(),
         "memory": memory_in_use(),
@@ -508,6 +519,11 @@ struct Toggle {
 async fn set_sysproxy(State(core): State<App>, Json(body): Json<Toggle>) -> ApiResult<StatusCode> {
     core.set_sysproxy(body.enable).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_auto_update(State(core): State<App>, Json(body): Json<Toggle>) -> StatusCode {
+    core.set_auto_update(body.enable);
+    StatusCode::NO_CONTENT
 }
 
 async fn set_tun(State(core): State<App>, Json(body): Json<Toggle>) -> ApiResult<StatusCode> {

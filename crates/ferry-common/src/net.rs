@@ -172,6 +172,18 @@ impl Dialer {
         map.get(host).filter(|p| p.at.elapsed() < PREFERENCE_TTL).map(|p| p.order.clone())
     }
 
+    /// Every remembered order that is still fresh, for saving across restarts.
+    pub fn preferences(&self) -> Vec<(String, Vec<IpAddr>)> {
+        let map = self.preferences.lock().unwrap();
+        let mut all: Vec<(String, Vec<IpAddr>)> = map
+            .iter()
+            .filter(|(_, p)| p.at.elapsed() < PREFERENCE_TTL)
+            .map(|(host, p)| (host.clone(), p.order.clone()))
+            .collect();
+        all.sort();
+        all
+    }
+
     fn forget(&self, host: &str, ip: IpAddr) {
         let mut map = self.preferences.lock().unwrap();
         if let Some(p) = map.get_mut(host) {

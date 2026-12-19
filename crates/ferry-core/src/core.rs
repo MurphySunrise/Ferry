@@ -21,7 +21,7 @@ use crate::geoip::GeoIp;
 use crate::inbound::{self, MixedListener};
 use crate::loader::{self, LoadContext, PendingSet};
 use crate::logbus::LogBus;
-use crate::profiles::{download_any, ProfileMeta, ProfileStore};
+use crate::profiles::{download_any, download_any_with_info, ProfileMeta, ProfileStore, SubscriptionInfo};
 use crate::proxies::{Group, GroupKind};
 use crate::stats::Stats;
 use crate::{fsutil, sysproxy};
@@ -43,6 +43,8 @@ pub struct Settings {
     pub sys_proxy: bool,
     pub tun: bool,
     pub active_profile: Option<String>,
+    /// Re-download subscriptions on their own schedule.
+    pub auto_update: bool,
     /// Profile id -> group name -> chosen member.
     pub selected: HashMap<String, HashMap<String, String>>,
 }
@@ -57,6 +59,7 @@ impl Default for Settings {
             sys_proxy: false,
             tun: false,
             active_profile: None,
+            auto_update: true,
             selected: HashMap::new(),
         }
     }
@@ -218,6 +221,15 @@ impl Core {
         let names = Names { resolver: Arc::new(ferry_common::SystemResolver), fake: None };
 
         let dialer = Dialer::new(names.resolver.clone());
+        // Restored entries are trusted like fresh ones: for half an hour, or
+        // until a connection to the preferred address fails.
+        if let Ok(bytes) = std::fs::read(dir.join("addresses.json")) {
+            let saved: HashMap<String, Vec<String>> = serde_json::from_slice(&bytes).unwrap_or_default();
+            for (host, ips) in saved {
+                let order: Vec<IpAddr> = ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+                dialer.prefer(&host, order);
+            }
+        }
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
 
@@ -260,6 +272,7 @@ impl Core {
             let _ = core.apply_profile(None, false).await;
         }
         core.restart_listener().await;
+        tokio::spawn(auto_update(core.clone()));
         if want_sysproxy {
             if let Err(e) = core.set_sysproxy(true).await {
                 warn!("恢复系统代理失败：{}", e.message());
@@ -304,6 +317,14 @@ impl Core {
         self.update_settings(|s| s.mode = mode.as_str().to_string());
         self.stats.close_all();
         info!("模式切换为 {}", mode.as_str());
+    }
+
+    pub fn auto_update(&self) -> bool {
+        self.settings.lock().auto_update
+    }
+
+    pub fn set_auto_update(&self, enable: bool) {
+        self.update_settings(|s| s.auto_update = enable);
     }
 
     pub fn set_log_level(&self, level: &str) -> CoreResult<()> {
@@ -380,6 +401,22 @@ impl Core {
         self.dialer.clone()
     }
 
+    /// Saves which address of each proxy server tested best, so a restart
+    /// does not begin from the first address DNS happens to return.
+    pub fn save_addresses(&self) {
+        let map: std::collections::BTreeMap<String, Vec<String>> = self
+            .dialer
+            .preferences()
+            .into_iter()
+            .map(|(host, ips)| (host, ips.iter().map(|ip| ip.to_string()).collect()))
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+            if let Err(e) = fsutil::write(&self.dir.join("addresses.json"), &bytes) {
+                warn!("服务器地址优选结果没能保存：{e}");
+            }
+        }
+    }
+
     fn geoip(&self) -> Option<Arc<GeoIp>> {
         let mut slot = self.geoip.lock();
         if slot.is_none() {
@@ -438,9 +475,14 @@ impl Core {
             None => info!("当前没有订阅，所有连接直连"),
         }
 
-        let mut tasks = vec![tokio::spawn(health_checks(runtime))];
+        // Parsing a large profile allocates several times what the result
+        // keeps; hand the difference back to the system instead of holding it.
+        let geox = profile.geox_url.mmdb.clone();
+        drop(profile);
+        release_free_memory();
+
+        let mut tasks = vec![tokio::spawn(health_checks(self.clone(), runtime))];
         if !loaded.pending_sets.is_empty() || loaded.wants_geoip {
-            let geox = profile.geox_url.mmdb.clone();
             tasks.push(tokio::spawn(fetch_assets(self.clone(), loaded.pending_sets, loaded.wants_geoip, geox)));
         }
         *self.background.lock() = tasks;
@@ -469,14 +511,14 @@ impl Core {
         content: Option<String>,
     ) -> CoreResult<ProfileMeta> {
         let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-        let content = match (content, &url) {
-            (Some(text), _) => text,
+        let (content, info) = match (content, &url) {
+            (Some(text), _) => (text, SubscriptionInfo::default()),
             (None, Some(url)) => self.download_profile(url).await?,
             (None, None) => return Err(CoreError::BadRequest("需要订阅地址或配置内容".into())),
         };
         let meta = self
             .profiles
-            .add(name, url, &content)
+            .add(name, url, &content, &info)
             .map_err(|e| CoreError::BadRequest(explain_profile_error(&content, &e)))?;
         if self.active_profile().is_none() {
             self.apply_profile(Some(meta.id.clone()), true).await?;
@@ -484,24 +526,25 @@ impl Core {
         Ok(meta)
     }
 
-    async fn download_profile(&self, url: &str) -> CoreResult<String> {
+    async fn download_profile(&self, url: &str) -> CoreResult<(String, SubscriptionInfo)> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(CoreError::BadRequest("订阅地址要以 http:// 或 https:// 开头".into()));
         }
         let via = self.listener_error().is_none().then(|| self.mixed_port());
-        let bytes = download_any(url, via, Duration::from_secs(20))
+        let downloaded = download_any_with_info(url, via, Duration::from_secs(20))
             .await
             .map_err(|e| CoreError::Internal(format!("订阅下载失败：{e:#}")))?;
-        Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
+        let text = String::from_utf8_lossy(&downloaded.body).trim_start_matches('\u{feff}').to_string();
+        Ok((text, downloaded.info))
     }
 
     pub async fn update_profile(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
         let url = meta.url.ok_or_else(|| CoreError::BadRequest("这个订阅是从本地文件导入的，没有地址可更新".into()))?;
-        let content = self.download_profile(&url).await?;
+        let (content, info) = self.download_profile(&url).await?;
         let meta = self
             .profiles
-            .replace(id, &content)
+            .replace(id, &content, &info)
             .map_err(|e| CoreError::BadRequest(explain_profile_error(&content, &e)))?;
         if self.active_profile().as_deref() == Some(id) {
             self.apply_profile(Some(id.to_string()), false).await?;
@@ -652,6 +695,7 @@ impl Core {
         }
         *self.listener.lock().await = None;
         self.stats.close_all();
+        self.save_addresses();
     }
 }
 
@@ -668,8 +712,92 @@ fn explain_profile_error(content: &str, error: &anyhow::Error) -> String {
     }
 }
 
+/// Asks the allocator to return freed pages to the operating system.
+fn release_free_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means "all zones" and a goal of 0 means "as
+        // much as possible"; the call only releases unused pages.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Whether a subscription last downloaded at `updated` is due again.
+fn update_due(updated: Option<time::OffsetDateTime>, interval_hours: Option<u64>, now: time::OffsetDateTime) -> bool {
+    // The server's own rhythm if it gave one, otherwise daily; never more
+    // often than hourly, whatever a server asks for.
+    let hours = interval_hours.unwrap_or(24).clamp(1, 24 * 30) as i64;
+    match updated {
+        Some(t) => (now - t).whole_seconds() >= hours * 3600,
+        None => true,
+    }
+}
+
+/// Re-downloads subscriptions that have a URL when they come due. A failed
+/// attempt is retried half an hour later, not on every pass.
+async fn auto_update(core: Arc<Core>) {
+    const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+    let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        if core.auto_update() {
+            for meta in core.profiles.list() {
+                if meta.url.is_none() || !update_due(meta.updated(), meta.update_interval_hours, time::OffsetDateTime::now_utc()) {
+                    continue;
+                }
+                if last_attempt.get(&meta.id).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                    continue;
+                }
+                last_attempt.insert(meta.id.clone(), Instant::now());
+                match core.update_profile(&meta.id).await {
+                    Ok(updated) => info!("订阅「{}」已自动更新，{} 个节点", updated.name, updated.node_count),
+                    Err(e) => warn!("订阅「{}」自动更新失败，半小时后再试：{}", meta.name, e.message()),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::datetime;
+
+    #[test]
+    fn subscriptions_come_due_on_their_own_schedule() {
+        let now = datetime!(2026-12-19 12:00 UTC);
+        assert!(update_due(None, None, now), "never downloaded");
+        assert!(!update_due(Some(datetime!(2026-12-19 00:00 UTC)), None, now), "12 h old, daily by default");
+        assert!(update_due(Some(datetime!(2026-12-18 11:59 UTC)), None, now));
+        assert!(update_due(Some(datetime!(2026-12-19 05:59 UTC)), Some(6), now));
+        assert!(!update_due(Some(datetime!(2026-12-19 06:01 UTC)), Some(6), now));
+        assert!(!update_due(Some(datetime!(2026-12-19 11:30 UTC)), Some(0), now), "never more often than hourly");
+        assert!(!update_due(Some(datetime!(2026-12-19 13:00 UTC)), Some(1), now), "a clock set back is not due");
+    }
+
+    #[test]
+    fn settings_default_to_auto_update_and_survive_missing_fields() {
+        let s: Settings = serde_json::from_str(r#"{"mixedPort":17890}"#).unwrap();
+        assert!(s.auto_update && s.mixed_port == 17890 && !s.sys_proxy);
+        let s: Settings = serde_json::from_str(r#"{"autoUpdate":false}"#).unwrap();
+        assert!(!s.auto_update && s.mixed_port == 7890);
+    }
+}
+
 /// Keeps automatic groups (url-test, fallback, load-balance) up to date.
-async fn health_checks(runtime: Arc<Runtime>) {
+///
+/// Only groups that traffic can currently reach are tested. A subscription
+/// often has a dozen automatic groups over the same hundred nodes; testing
+/// all of them on a timer means hundreds of handshakes every few minutes for
+/// groups nothing is routed through. A group is picked up within seconds of
+/// becoming reachable (the user selects it, or the mode changes).
+async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
     let groups: Vec<Arc<Group>> = runtime
         .registry
         .group_order
@@ -680,15 +808,30 @@ async fn health_checks(runtime: Arc<Runtime>) {
     if groups.is_empty() {
         return;
     }
+    let mut rule_targets: Vec<&str> = runtime.rules.rules().iter().map(|r| &*r.target).collect();
+    rule_targets.sort_unstable();
+    rule_targets.dedup();
+
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut due: Vec<Option<Instant>> = vec![Some(Instant::now()); groups.len()];
     loop {
+        let roots = match core.dispatcher.mode() {
+            Mode::Rule => rule_targets.clone(),
+            Mode::Global => vec![crate::proxies::GLOBAL],
+            Mode::Direct => Vec::new(),
+        };
+        let in_use = runtime.registry.groups_in_use(roots);
+        let mut tested = false;
         for (i, group) in groups.iter().enumerate() {
-            if due[i].is_some_and(|t| Instant::now() >= t) {
+            if in_use.contains(&group.name) && due[i].is_some_and(|t| Instant::now() >= t) {
                 runtime.registry.test_group(group, &group.url, Duration::from_secs(5)).await;
+                tested = true;
                 // interval 0 means "test once".
                 due[i] = (group.interval > 0).then(|| Instant::now() + Duration::from_secs(group.interval.max(30)));
             }
+        }
+        if tested {
+            core.save_addresses();
         }
         if due.iter().all(Option::is_none) {
             return;

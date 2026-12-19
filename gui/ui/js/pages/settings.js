@@ -52,6 +52,15 @@ export default {
     const logLevel = h('select', { class: 'select', 'aria-label': '日志级别', onChange: () => patch({ 'log-level': logLevel.value }) },
       LOG_LEVELS.map(([value, label]) => h('option', { value, text: label })));
 
+    // ---- subscriptions
+    const autoUpdate = toggle({
+      label: '自动更新订阅',
+      onChange: async (value) => {
+        await attempt(() => api('PUT', '/ferry/autoupdate', { enable: value }));
+        refreshStatus();
+      },
+    });
+
     // ---- launch at login
     const autostart = toggle({
       label: '开机启动',
@@ -101,6 +110,7 @@ export default {
         row('允许局域网连接', '打开后，同一网络里的其他设备可以把这台电脑当作代理', lan),
         row('日志级别', '内核记录日志的详细程度', logLevel),
       ),
+      group('订阅', row('自动更新订阅', '按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
         row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
@@ -117,6 +127,7 @@ export default {
         lan.set(!!configs['allow-lan']);
         if (document.activeElement !== logLevel) logLevel.value = configs['log-level'];
       }
+      if (status) autoUpdate.set(status.autoUpdate !== false);
       installed = !!status?.privileged;
       serviceDot.className = `dot ${installed ? 'on' : ''}`;
       serviceState.textContent = !status ? '未连接内核' : installed ? '已安装，内核正以管理员权限运行' : '未安装';
