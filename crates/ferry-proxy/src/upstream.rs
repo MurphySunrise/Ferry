@@ -1,13 +1,20 @@
-//! Plain upstream proxies: HTTP CONNECT and SOCKS5. TCP only.
+//! Plain upstream proxies: HTTP CONNECT (TCP only) and SOCKS5 (TCP, and UDP
+//! through UDP ASSOCIATE).
 
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine;
-use ferry_common::{BoxStream, Dialer, Outbound, ProxyConfig, Target};
+use bytes::{BufMut, BytesMut};
+use ferry_common::net::bind_udp_for;
+use ferry_common::{BoxDatagram, BoxStream, Dialer, Host, Outbound, OutboundDatagram, ProxyConfig, Target};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 
 use crate::transport::{check_target, lenient_bool, options, Transport};
 
@@ -95,10 +102,16 @@ impl Outbound for Http {
 
 // ---- SOCKS5 ----
 
+const CMD_CONNECT: u8 = 1;
+const CMD_UDP_ASSOCIATE: u8 = 3;
+/// Largest payload of one UDP datagram over IPv4, SOCKS5 header included.
+const MAX_DATAGRAM: usize = 65_507;
+
 pub struct Socks5 {
     name: String,
     transport: Transport,
     credentials: Option<(String, String)>,
+    udp: bool,
 }
 
 pub fn build_socks5(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Outbound>> {
@@ -110,22 +123,14 @@ pub fn build_socks5(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Out
         }
     }
     let transport = Transport::with_tls(cfg, dialer, opts.tls, opts.sni.as_deref(), opts.skip_cert_verify)?;
-    Ok(Arc::new(Socks5 { name: cfg.name.clone(), transport, credentials }))
+    Ok(Arc::new(Socks5 { name: cfg.name.clone(), transport, credentials, udp: cfg.udp }))
 }
 
-#[async_trait]
-impl Outbound for Socks5 {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn kind(&self) -> &'static str {
-        "Socks5"
-    }
-
-    async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
-        check_target(target)?;
-        let mut stream = self.transport.connect().await?;
+impl Socks5 {
+    /// Connects to the proxy and gets through method negotiation and login.
+    /// Also returns the address of the proxy the connection landed on.
+    async fn open(&self) -> io::Result<(BoxStream, SocketAddr)> {
+        let (mut stream, peer) = self.transport.connect_with_peer().await?;
 
         // Method negotiation: 0 = none, 2 = username/password.
         let greeting: &[u8] = if self.credentials.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] };
@@ -155,20 +160,167 @@ impl Outbound for Socks5 {
             }
             _ => return Err(refused(format!("SOCKS5 proxy {} offers no usable authentication method", self.name))),
         }
+        Ok((stream, peer))
+    }
 
-        let mut request = bytes::BytesMut::with_capacity(3 + target.socks_len());
-        request.extend_from_slice(&[5, 1, 0]);
+    /// Sends one request and returns the address in the reply (BND.ADDR).
+    async fn request(&self, stream: &mut BoxStream, cmd: u8, target: &Target) -> io::Result<Target> {
+        let mut request = BytesMut::with_capacity(3 + target.socks_len());
+        request.extend_from_slice(&[5, cmd, 0]);
         target.write_socks(&mut request);
         stream.write_all(&request).await?;
         stream.flush().await?;
         let mut reply = [0u8; 3];
         stream.read_exact(&mut reply).await?;
         if reply[1] != 0 {
-            return Err(refused(format!("SOCKS5 proxy {} refused the connection (code {})", self.name, reply[1])));
+            let what = if cmd == CMD_UDP_ASSOCIATE { "the UDP association" } else { "the connection" };
+            return Err(refused(format!("SOCKS5 proxy {} refused {what} (code {})", self.name, reply[1])));
         }
+        Target::read_socks(stream).await
+    }
+}
+
+#[async_trait]
+impl Outbound for Socks5 {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> &'static str {
+        "Socks5"
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.udp
+    }
+
+    async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
+        let (mut stream, _) = self.open().await?;
         // The bound address is of no use to us, but it has to be read.
-        Target::read_socks(&mut stream).await?;
+        self.request(&mut stream, CMD_CONNECT, target).await?;
         Ok(stream)
+    }
+
+    /// UDP ASSOCIATE (RFC 1928 section 7). The proxy names a UDP relay; the
+    /// association lasts as long as the TCP connection that asked for it.
+    async fn connect_udp(&self) -> io::Result<BoxDatagram> {
+        if !self.udp {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} does not support UDP", self.name)));
+        }
+        let (mut control, server) = self.open().await?;
+        // We do not know yet which address we will send from: all zeros.
+        let unknown = Target::ip(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let bound = self.request(&mut control, CMD_UDP_ASSOCIATE, &unknown).await?;
+        if bound.port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SOCKS5 proxy {} named a UDP relay with port 0", self.name),
+            ));
+        }
+        let relay = match &bound.host {
+            // "Wherever you reached me": the address of the control connection.
+            Host::Ip(ip) if ip.is_unspecified() => SocketAddr::new(server.ip(), bound.port),
+            Host::Ip(ip) => SocketAddr::new(*ip, bound.port),
+            Host::Domain(_) => self.transport.dialer().resolve(&bound).await?[0],
+        };
+        let socket = bind_udp_for(relay)?;
+
+        let (ended, closed) = watch::channel(false);
+        let control = tokio::spawn(async move {
+            // Nothing is expected on this connection any more; its end is the
+            // end of the association.
+            let mut sink = [0u8; 64];
+            while matches!(control.read(&mut sink).await, Ok(n) if n > 0) {}
+            let _ = ended.send(true);
+        })
+        .abort_handle();
+        Ok(Box::new(Socks5Datagram {
+            socket,
+            relay,
+            closed,
+            control,
+            scratch: tokio::sync::Mutex::new(vec![0u8; 65_536]),
+        }))
+    }
+}
+
+/// Appends the header every datagram to or from the relay starts with:
+/// `RSV(2) FRAG(1) ATYP ADDR PORT`. Fragments are never sent.
+fn udp_header(target: &Target, dst: &mut BytesMut) {
+    dst.put_slice(&[0, 0, 0]);
+    target.write_socks(dst);
+}
+
+/// Splits a datagram from the relay into the remote address and the payload.
+/// `None` for a fragment (reassembly is optional and not done here) and for
+/// anything malformed.
+fn parse_udp_packet(packet: &[u8]) -> Option<(Target, &[u8])> {
+    if *packet.get(2)? != 0 {
+        return None;
+    }
+    let (from, used) = Target::parse_socks(&packet[3..])?;
+    Some((from, &packet[3 + used..]))
+}
+
+fn association_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the SOCKS5 proxy closed the UDP association")
+}
+
+struct Socks5Datagram {
+    socket: UdpSocket,
+    relay: SocketAddr,
+    /// Turns true when the control connection ends.
+    closed: watch::Receiver<bool>,
+    /// The task holding the control connection; stopping it closes the connection.
+    control: AbortHandle,
+    /// Where a datagram is received before its header is taken off.
+    scratch: tokio::sync::Mutex<Vec<u8>>,
+}
+
+impl Drop for Socks5Datagram {
+    fn drop(&mut self) {
+        self.control.abort();
+    }
+}
+
+#[async_trait]
+impl OutboundDatagram for Socks5Datagram {
+    async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+        check_target(target)?;
+        if 3 + target.socks_len() + data.len() > MAX_DATAGRAM {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"));
+        }
+        if *self.closed.borrow() {
+            return Err(association_closed());
+        }
+        let mut packet = BytesMut::with_capacity(3 + target.socks_len() + data.len());
+        udp_header(target, &mut packet);
+        packet.put_slice(data);
+        self.socket.send_to(&packet, self.relay).await?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
+        let mut closed = self.closed.clone();
+        let mut scratch = self.scratch.lock().await;
+        loop {
+            let (len, sender) = tokio::select! {
+                received = self.socket.recv_from(&mut scratch[..]) => received?,
+                // Also ends when the task is gone without having said so.
+                _ = closed.wait_for(|ended| *ended) => return Err(association_closed()),
+            };
+            // Only the relay may speak for the remote side.
+            if sender != self.relay {
+                continue;
+            }
+            let Some((from, payload)) = parse_udp_packet(&scratch[..len]) else {
+                continue;
+            };
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            return Ok((n, from));
+        }
     }
 }
 
@@ -183,5 +335,29 @@ mod tests {
             "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Connection: Keep-Alive\r\nProxy-Authorization: Basic dTpw\r\n\r\n"
         );
         assert!(connect_request(&Target::from_host_port("::1", 80), None).starts_with("CONNECT [::1]:80 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn socks5_udp_header_and_parsing() {
+        let mut packet = BytesMut::new();
+        udp_header(&Target::from_host_port("8.8.8.8", 53), &mut packet);
+        assert_eq!(&packet[..], &[0, 0, 0, 1, 8, 8, 8, 8, 0, 53]);
+        packet.put_slice(b"query");
+        let (from, payload) = parse_udp_packet(&packet).unwrap();
+        assert_eq!((from, payload), (Target::from_host_port("8.8.8.8", 53), &b"query"[..]));
+
+        // Domains travel as domains.
+        let mut packet = BytesMut::new();
+        udp_header(&Target::domain("example.com", 443), &mut packet);
+        assert_eq!(&packet[..5], &[0, 0, 0, 3, 11]);
+        assert_eq!(&packet[5..16], b"example.com");
+        let (from, payload) = parse_udp_packet(&packet).unwrap();
+        assert_eq!((from, payload.len()), (Target::domain("example.com", 443), 0));
+
+        // A fragment, a cut-off header and an unknown address type are dropped.
+        assert!(parse_udp_packet(&[0, 0, 1, 1, 8, 8, 8, 8, 0, 53, b'x']).is_none());
+        assert!(parse_udp_packet(&[0, 0, 0, 1, 8, 8, 8]).is_none());
+        assert!(parse_udp_packet(&[0, 0, 0, 9, 8, 8, 8, 8, 0, 53]).is_none());
+        assert!(parse_udp_packet(&[0, 0]).is_none());
     }
 }

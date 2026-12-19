@@ -1,4 +1,5 @@
-//! Building blocks for UDP carried over a stream (Trojan, VLESS, VMess).
+//! Building blocks for UDP carried over a stream (Trojan, VLESS, VMess, and
+//! AnyTLS for destinations that need a stream of their own).
 //!
 //! Each tunnelled stream is a [`Link`]: one background task that opens the
 //! stream, then writes queued frames and reads packets until the stream ends,
@@ -215,6 +216,14 @@ impl PerTargetDatagram {
             inbox_tx,
             inbox: tokio::sync::Mutex::new(inbox),
         }
+    }
+}
+
+impl PerTargetDatagram {
+    /// The next packet from any of the streams, for a caller that has other
+    /// sources of packets to watch as well. Safe to drop half-way.
+    pub async fn recv(&self) -> Option<(Bytes, Target)> {
+        self.inbox.lock().await.recv().await
     }
 }
 

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use ferry_common::{Dialer, Outbound, ProxyConfig};
 
+mod anytls;
 mod crypto;
 mod direct;
 mod framed;
@@ -28,6 +29,8 @@ mod ws;
 
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(test)]
+mod sing_box_tests;
 
 pub use direct::{Direct, Reject};
 
@@ -45,6 +48,7 @@ pub fn build(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Outbound>>
         "vmess" => vmess::build(cfg, dialer),
         "http" => upstream::build_http(cfg, dialer),
         "socks5" | "socks" => upstream::build_socks5(cfg, dialer),
+        "anytls" => anytls::build(cfg, dialer),
         "direct" => Ok(Arc::new(Direct::named(cfg.name.clone(), dialer))),
         other => Err(transport::unsupported(cfg, format!("protocol `{other}` is not supported yet"))),
     }

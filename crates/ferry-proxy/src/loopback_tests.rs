@@ -4,9 +4,10 @@
 //!
 //! The Shadowsocks server is shadowsocks-rust's own library and the WebSocket
 //! and TLS servers are tungstenite and rustls, so those paths are checked
-//! against independent implementations. The Trojan, VLESS and VMess servers
-//! are written here from the same reading of the specs as the clients, so
-//! those tests show self-consistency only.
+//! against independent implementations. The Trojan, VLESS, VMess, AnyTLS and
+//! SOCKS5 servers are written here from the same reading of the specs as the
+//! clients, so those tests show self-consistency only. AnyTLS and SOCKS5 UDP
+//! are checked against a real sing-box in `sing_box_tests`.
 
 use std::future::Future;
 use std::io;
@@ -25,12 +26,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 const BANNER: &[u8] = b"220 server speaks first\r\n";
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-const STEP: Duration = Duration::from_secs(10);
+pub(crate) const STEP: Duration = Duration::from_secs(10);
 
 // ---- Targets ----
 
 /// Echoes every byte back.
-async fn tcp_echo() -> SocketAddr {
+pub(crate) async fn tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -45,7 +46,7 @@ async fn tcp_echo() -> SocketAddr {
 }
 
 /// Sends a banner as soon as a client connects, like SMTP or SSH.
-async fn tcp_banner() -> SocketAddr {
+pub(crate) async fn tcp_banner() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -60,7 +61,7 @@ async fn tcp_banner() -> SocketAddr {
     addr
 }
 
-async fn udp_echo() -> SocketAddr {
+pub(crate) async fn udp_echo() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     tokio::spawn(async move {
@@ -74,17 +75,17 @@ async fn udp_echo() -> SocketAddr {
 
 // ---- Client-side checks ----
 
-fn node(config: Value) -> Arc<dyn Outbound> {
+pub(crate) fn node(config: Value) -> Arc<dyn Outbound> {
     crate::build(&serde_json::from_value(config).unwrap(), Dialer::system()).unwrap()
 }
 
-fn pattern(len: usize) -> Vec<u8> {
+pub(crate) fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 31 + i / 251) as u8).collect()
 }
 
 /// A small exchange, then 1 MiB pushed through while reading it back, then a
 /// clean shutdown.
-async fn check_tcp(out: &Arc<dyn Outbound>, target: &Target) {
+pub(crate) async fn check_tcp(out: &Arc<dyn Outbound>, target: &Target) {
     let work = async {
         let mut stream = out.connect_tcp(target).await.unwrap();
         stream.write_all(b"hello").await.unwrap();
@@ -114,7 +115,7 @@ async fn check_tcp(out: &Arc<dyn Outbound>, target: &Target) {
 }
 
 /// Reads without ever writing: the protocol header has to go out on its own.
-async fn check_banner(out: &Arc<dyn Outbound>, target: &Target) {
+pub(crate) async fn check_banner(out: &Arc<dyn Outbound>, target: &Target) {
     let work = async {
         let mut stream = out.connect_tcp(target).await.unwrap();
         let mut banner = vec![0u8; BANNER.len()];
@@ -124,7 +125,7 @@ async fn check_banner(out: &Arc<dyn Outbound>, target: &Target) {
     tokio::time::timeout(STEP, work).await.expect("banner check timed out");
 }
 
-async fn check_udp(out: &Arc<dyn Outbound>, targets: &[Target]) {
+pub(crate) async fn check_udp(out: &Arc<dyn Outbound>, targets: &[Target]) {
     assert!(out.supports_udp());
     let work = async {
         let socket = out.connect_udp().await.unwrap();
@@ -142,12 +143,12 @@ async fn check_udp(out: &Arc<dyn Outbound>, targets: &[Target]) {
     tokio::time::timeout(STEP, work).await.expect("UDP check timed out");
 }
 
-fn ip_target(addr: SocketAddr) -> Target {
+pub(crate) fn ip_target(addr: SocketAddr) -> Target {
     addr.into()
 }
 
 /// The same address written as a domain, to exercise domain encoding.
-fn domain_target(addr: SocketAddr) -> Target {
+pub(crate) fn domain_target(addr: SocketAddr) -> Target {
     Target::domain("localhost", addr.port())
 }
 
@@ -676,6 +677,881 @@ async fn socks5_upstream_with_authentication() {
     assert_eq!(denied.err().map(|e| e.kind()), Some(io::ErrorKind::ConnectionRefused));
 }
 
+// ---- SOCKS5 UDP ASSOCIATE ----
+
+/// What the test SOCKS5 server saw, for the test to check.
+#[derive(Default)]
+struct SocksUdpSeen {
+    /// Address type of the destination of every datagram that arrived.
+    address_types: Vec<u8>,
+    /// Control connections that have ended.
+    controls_closed: usize,
+}
+
+#[derive(Clone)]
+struct SocksUdpServer {
+    /// Demand the username/password login (user / pass).
+    auth: bool,
+    /// Name the relay as 0.0.0.0 instead of 127.0.0.1.
+    unspecified_relay: bool,
+    seen: Arc<std::sync::Mutex<SocksUdpSeen>>,
+}
+
+impl SocksUdpServer {
+    fn new(auth: bool, unspecified_relay: bool) -> Self {
+        Self { auth, unspecified_relay, seen: Arc::default() }
+    }
+
+    /// A SOCKS5 server that only does UDP ASSOCIATE. Around every reply it
+    /// relays it also sends two packets the client has to ignore: a fragment,
+    /// and a well-formed packet from a socket that is not the relay. A
+    /// datagram whose payload is `close` makes it drop the control connection.
+    async fn handle(self, mut stream: BoxStream) -> io::Result<()> {
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await?;
+        assert_eq!(greeting[0], 5);
+        let mut methods = vec![0u8; greeting[1] as usize];
+        stream.read_exact(&mut methods).await?;
+        if self.auth {
+            assert!(methods.contains(&2));
+            stream.write_all(&[5, 2]).await?;
+            assert_eq!(stream.read_u8().await?, 1);
+            let user = read_field(&mut stream).await?;
+            let pass = read_field(&mut stream).await?;
+            if (user.as_slice(), pass.as_slice()) != (b"user", b"pass") {
+                stream.write_all(&[1, 1]).await?;
+                return stream.shutdown().await;
+            }
+            stream.write_all(&[1, 0]).await?;
+        } else {
+            assert!(methods.contains(&0));
+            stream.write_all(&[5, 0]).await?;
+        }
+        let mut request = [0u8; 3];
+        stream.read_exact(&mut request).await?;
+        assert_eq!(request, [5, 3, 0], "UDP ASSOCIATE expected");
+        assert_eq!(Target::read_socks(&mut stream).await?, Target::from_host_port("0.0.0.0", 0));
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+        let stranger = UdpSocket::bind("127.0.0.1:0").await?;
+        let ip = if self.unspecified_relay { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+        let mut reply = vec![5, 0, 0, 1];
+        reply.extend_from_slice(&ip);
+        reply.extend_from_slice(&relay.local_addr()?.port().to_be_bytes());
+        stream.write_all(&reply).await?;
+        stream.flush().await?;
+
+        let mut client = None;
+        let (mut inbound, mut outbound, mut control) = (vec![0u8; 65536], vec![0u8; 65536], [0u8; 16]);
+        loop {
+            tokio::select! {
+                received = relay.recv_from(&mut inbound) => {
+                    let (n, from) = received?;
+                    client = Some(from);
+                    assert_eq!(&inbound[..3], &[0, 0, 0], "RSV and FRAG must be zero");
+                    let (target, used) = Target::parse_socks(&inbound[3..n]).unwrap();
+                    self.seen.lock().unwrap().address_types.push(inbound[3]);
+                    let payload = &inbound[3 + used..n];
+                    if payload == b"close" {
+                        break;
+                    }
+                    upstream.send_to(payload, v4(&target.to_string()).await).await?;
+                }
+                received = upstream.recv_from(&mut outbound) => {
+                    let (n, from) = received?;
+                    let client = client.unwrap();
+                    let mut header = BytesMut::new();
+                    header.extend_from_slice(&[0, 0, 0]);
+                    Target::from(from).write_socks(&mut header);
+                    let mut fragment = header.clone();
+                    fragment[2] = 1;
+                    fragment.extend_from_slice(b"a fragment");
+                    relay.send_to(&fragment, client).await?;
+                    let mut forged = header.clone();
+                    forged.extend_from_slice(b"not from the relay");
+                    stranger.send_to(&forged, client).await?;
+                    header.extend_from_slice(&outbound[..n]);
+                    relay.send_to(&header, client).await?;
+                }
+                read = stream.read(&mut control) => {
+                    if !matches!(read, Ok(n) if n > 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.seen.lock().unwrap().controls_closed += 1;
+        Ok(())
+    }
+}
+
+fn socks5_udp_node(port: u16, login: Option<(&str, &str)>) -> Arc<dyn Outbound> {
+    let mut config = json!({ "name": "s", "type": "socks5", "server": "127.0.0.1", "port": port, "udp": true });
+    if let Some((user, pass)) = login {
+        config["username"] = json!(user);
+        config["password"] = json!(pass);
+    }
+    node(config)
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_with_and_without_authentication() {
+    let udp_target = udp_echo().await;
+    for auth in [false, true] {
+        let socks = SocksUdpServer::new(auth, false);
+        let server = serve(PLAIN, {
+            let socks = socks.clone();
+            move |s| socks.clone().handle(s)
+        })
+        .await;
+        let out = socks5_udp_node(server.port(), auth.then_some(("user", "pass")));
+        // IPv4 and domain destinations on one association; the server's
+        // fragment and its packet from another address never surface.
+        check_udp(&out, &[ip_target(udp_target), domain_target(udp_target)]).await;
+        // A domain goes out as a domain (type 3), not resolved locally.
+        assert_eq!(socks.seen.lock().unwrap().address_types, [1, 3, 1, 3, 1, 3], "auth {auth}");
+
+        // Dropping the socket closes the control connection, which is what
+        // tells the server the association is over.
+        let closed = async {
+            while socks.seen.lock().unwrap().controls_closed == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(STEP, closed).await.expect("the control connection stayed open");
+    }
+}
+
+#[tokio::test]
+async fn socks5_udp_wrong_password_is_refused() {
+    let socks = SocksUdpServer::new(true, false);
+    let server = serve(PLAIN, move |s| socks.clone().handle(s)).await;
+    let denied = socks5_udp_node(server.port(), Some(("user", "nope"))).connect_udp().await;
+    assert_eq!(denied.err().map(|e| e.kind()), Some(io::ErrorKind::ConnectionRefused));
+}
+
+#[tokio::test]
+async fn socks5_udp_relay_named_as_all_zeros_means_the_server_itself() {
+    let udp_target = udp_echo().await;
+    let socks = SocksUdpServer::new(false, true);
+    let server = serve(PLAIN, move |s| socks.clone().handle(s)).await;
+    let out = socks5_udp_node(server.port(), None);
+    check_udp(&out, &[ip_target(udp_target)]).await;
+    // The same through a server reached by name, pinned to one address as
+    // the per-address test does.
+    let by_name = node(json!({ "name": "s", "type": "socks5", "server": "proxy.test", "port": server.port(), "udp": true }));
+    ferry_common::with_pinned_ip("127.0.0.1".parse().unwrap(), check_udp(&by_name, &[ip_target(udp_target)])).await;
+}
+
+#[tokio::test]
+async fn socks5_udp_ends_when_the_control_connection_closes() {
+    let udp_target = udp_echo().await;
+    let socks = SocksUdpServer::new(false, false);
+    let server = serve(PLAIN, move |s| socks.clone().handle(s)).await;
+    let socket = socks5_udp_node(server.port(), None).connect_udp().await.unwrap();
+    let to = ip_target(udp_target);
+    let mut buf = [0u8; 64];
+    socket.send_to(b"ping", &to).await.unwrap();
+    let (n, from) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("no reply").unwrap();
+    assert_eq!((&buf[..n], from), (&b"ping"[..], to.clone()));
+
+    // The server hangs up while a receive is waiting: the receive fails, so
+    // the dispatcher replaces the socket, and sending fails from then on.
+    socket.send_to(b"close", &to).await.unwrap();
+    let ended = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("recv_from kept waiting");
+    assert_eq!(ended.err().map(|e| e.kind()), Some(io::ErrorKind::ConnectionAborted));
+    assert!(socket.send_to(b"ping", &to).await.is_err());
+    let again = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("recv_from kept waiting");
+    assert!(again.is_err());
+}
+
+#[tokio::test]
+async fn socks5_udp_is_offered_only_when_the_node_asks_for_it() {
+    let out = node(json!({ "name": "s", "type": "socks5", "server": "127.0.0.1", "port": 9 }));
+    assert!(!out.supports_udp());
+    assert_eq!(out.connect_udp().await.err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+    assert!(node(json!({ "name": "s", "type": "socks5", "server": "127.0.0.1", "port": 9, "udp": true })).supports_udp());
+}
+
+// ---- AnyTLS ----
+
+/// A stand-in AnyTLS server, written here from the same reading of the
+/// protocol as the client: these tests show self-consistency and the
+/// client's handling of situations a real server is hard to bring into. The
+/// checks against a real server are in `sing_box_tests`.
+mod anytls_server {
+    use super::*;
+    use crate::anytls::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{DuplexStream, WriteHalf};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    pub struct Seen {
+        /// The settings text of every session.
+        pub settings: Vec<String>,
+        /// Length of the padding in every authentication block.
+        pub auth_padding: Vec<usize>,
+        pub heart_responses: usize,
+        /// Every UoT request: the "connect" flag and the destination.
+        pub uot_requests: Vec<(bool, Target)>,
+        /// Packets to a name on a stream that is not in the "connect" form;
+        /// sing-box drops those.
+        pub names_on_the_shared_stream: usize,
+        /// Packets to the other address family than the stream was opened
+        /// for; sing-box closes the stream on those.
+        pub wrong_family_on_the_shared_stream: usize,
+        pub sessions_ended: usize,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct Server {
+        pub password: &'static str,
+        /// Sent to clients whose own scheme is another one.
+        pub scheme: Option<&'static str>,
+        /// Answer every SYN with this failure.
+        pub refuse: Option<&'static str>,
+        /// Answer the settings with this alert and hang up.
+        pub alert: Option<&'static str>,
+        /// Protocol version 1: no server settings, no SYNACK.
+        pub v1: bool,
+        /// Drop the connection after relaying this many UDP replies.
+        pub die_after_replies: Option<usize>,
+        /// Close a UoT stream whose request has not come after this long.
+        pub uot_patience: Option<Duration>,
+        pub seen: Arc<Mutex<Seen>>,
+    }
+
+    type Writer = Arc<tokio::sync::Mutex<WriteHalf<BoxStream>>>;
+
+    async fn send(writer: &Writer, cmd: u8, stream: u32, data: &[u8]) -> io::Result<()> {
+        let mut out = BytesMut::new();
+        for part in data.chunks(60_000) {
+            put_frame(cmd, stream, part, &mut out);
+        }
+        if data.is_empty() {
+            put_frame(cmd, stream, &[], &mut out);
+        }
+        let mut writer = writer.lock().await;
+        writer.write_all(&out).await?;
+        writer.flush().await
+    }
+
+    impl Server {
+        pub fn new(password: &'static str) -> Self {
+            Self { password, ..Self::default() }
+        }
+
+        pub async fn serve(self, mut tls: BoxStream) -> io::Result<()> {
+            let mut hash = [0u8; 32];
+            tls.read_exact(&mut hash).await?;
+            let mut padding = vec![0u8; tls.read_u16().await? as usize];
+            tls.read_exact(&mut padding).await?;
+            self.seen.lock().unwrap().auth_padding.push(padding.len());
+            if hash != crate::crypto::sha256(self.password.as_bytes()) {
+                // Like sing-box without a fallback: hang up without a word.
+                return Ok(());
+            }
+            let result = self.session(tls).await;
+            self.seen.lock().unwrap().sessions_ended += 1;
+            result
+        }
+
+        async fn session(&self, tls: BoxStream) -> io::Result<()> {
+            // Where the data of the session's stream goes.
+            let mut to_stream = None;
+            let result = self.frames(tls, &mut to_stream).await;
+            // The end of the session is the end of its stream.
+            if let Some(mut stream) = to_stream {
+                let _ = stream.shutdown().await;
+            }
+            result
+        }
+
+        async fn frames(&self, tls: BoxStream, to_stream: &mut Option<WriteHalf<DuplexStream>>) -> io::Result<()> {
+            let (mut reader, writer) = tokio::io::split(tls);
+            let writer: Writer = Arc::new(tokio::sync::Mutex::new(writer));
+            let kill = Arc::new(Notify::new());
+            let mut buf = BytesMut::new();
+            let mut settled = false;
+            let closed = Arc::new(AtomicBool::new(false));
+            loop {
+                let Some(frame) = take_frame(&mut buf) else {
+                    tokio::select! {
+                        read = reader.read_buf(&mut buf) => if read? == 0 {
+                            return Ok(());
+                        },
+                        _ = kill.notified() => return Ok(()),
+                    }
+                    continue;
+                };
+                match frame.cmd {
+                    CMD_SETTINGS => {
+                        let text = String::from_utf8(frame.data.to_vec()).unwrap();
+                        let theirs = text.lines().find_map(|l| l.strip_prefix("padding-md5=")).unwrap().to_owned();
+                        self.seen.lock().unwrap().settings.push(text);
+                        settled = true;
+                        if let Some(alert) = self.alert {
+                            send(&writer, CMD_ALERT, 0, alert.as_bytes()).await?;
+                            // Closing with the client's frames unread would
+                            // reset the connection, and a reset can overtake
+                            // the alert. Read until the client hangs up.
+                            let mut sink = [0u8; 1024];
+                            while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+                            return Ok(());
+                        }
+                        if !self.v1 {
+                            send(&writer, CMD_SERVER_SETTINGS, 0, b"v=2").await?;
+                            send(&writer, CMD_HEART_REQUEST, 0, &[]).await?;
+                        }
+                        if let Some(scheme) = self.scheme {
+                            if theirs != crate::crypto::hex(&crate::crypto::md5(&[scheme.as_bytes()])) {
+                                send(&writer, CMD_UPDATE_PADDING_SCHEME, 0, scheme.as_bytes()).await?;
+                            }
+                        }
+                    }
+                    CMD_SYN => {
+                        assert!(settled, "SYN before the settings");
+                        if let Some(reason) = self.refuse {
+                            send(&writer, CMD_SYNACK, frame.stream, reason.as_bytes()).await?;
+                            send(&writer, CMD_FIN, frame.stream, &[]).await?;
+                            continue;
+                        }
+                        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+                        let (mut from_stream, into_stream) = tokio::io::split(ours);
+                        *to_stream = Some(into_stream);
+                        tokio::spawn(self.clone().stream(theirs, frame.stream, writer.clone(), kill.clone()));
+                        // What the stream's handler writes goes back as PSH
+                        // frames, and its end as FIN; nothing goes back once
+                        // the client has sent FIN, as with sing-box.
+                        let (writer, id, closed) = (writer.clone(), frame.stream, closed.clone());
+                        tokio::spawn(async move {
+                            let mut chunk = vec![0u8; 100_000];
+                            loop {
+                                let read = from_stream.read(&mut chunk).await;
+                                if closed.load(Ordering::SeqCst) {
+                                    return Ok(());
+                                }
+                                match read {
+                                    Ok(n) if n > 0 => send(&writer, CMD_PSH, id, &chunk[..n]).await?,
+                                    _ => return send(&writer, CMD_FIN, id, &[]).await,
+                                }
+                            }
+                        });
+                    }
+                    CMD_PSH => {
+                        if let Some(stream) = to_stream.as_mut() {
+                            stream.write_all(&frame.data).await?;
+                        }
+                    }
+                    // A FIN ends the stream in both directions.
+                    CMD_FIN => {
+                        closed.store(true, Ordering::SeqCst);
+                        if let Some(mut stream) = to_stream.take() {
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                    CMD_HEART_RESPONSE => self.seen.lock().unwrap().heart_responses += 1,
+                    CMD_WASTE => assert!(frame.data.iter().all(|b| *b == 0)),
+                    other => panic!("command {other} from a client"),
+                }
+            }
+        }
+
+        async fn stream(self, mut stream: DuplexStream, id: u32, writer: Writer, kill: Arc<Notify>) -> io::Result<()> {
+            let target = Target::read_socks(&mut stream).await?;
+            if !self.v1 {
+                send(&writer, CMD_SYNACK, id, &[]).await?;
+            }
+            if target != Target::domain(UOT_MAGIC, 0) {
+                return relay_tcp(stream, &target.to_string()).await;
+            }
+
+            let patience = self.uot_patience.unwrap_or(Duration::from_secs(3600));
+            let Ok(connect) = tokio::time::timeout(patience, stream.read_u8()).await else {
+                return Ok(());
+            };
+            let connect = connect? == 1;
+            let destination = Target::read_socks(&mut stream).await?;
+            self.seen.lock().unwrap().uot_requests.push((connect, destination.clone()));
+            // Like sing-box's direct outbound, the socket is of the family
+            // of the destination in the request.
+            let v6 = destination.socket_addr().is_some_and(|a| a.is_ipv6());
+            let socket = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" }).await?;
+            let (mut inbound, mut reply) = (BytesMut::new(), vec![0u8; 65536]);
+            let mut replies = 0;
+            loop {
+                // Every whole packet the client has sent so far.
+                loop {
+                    let packet = if !connect {
+                        uot_take_packet(&mut inbound)?
+                    } else if inbound.len() >= 2 && inbound.len() >= 2 + u16::from_be_bytes([inbound[0], inbound[1]]) as usize {
+                        let len = u16::from_be_bytes([inbound[0], inbound[1]]) as usize;
+                        let _ = inbound.split_to(2);
+                        Some((destination.clone(), inbound.split_to(len).freeze()))
+                    } else {
+                        None
+                    };
+                    let Some((to, payload)) = packet else {
+                        break;
+                    };
+                    let to = match to.socket_addr() {
+                        Some(addr) if addr.is_ipv6() != v6 => {
+                            self.seen.lock().unwrap().wrong_family_on_the_shared_stream += 1;
+                            return Ok(());
+                        }
+                        Some(addr) => addr,
+                        None if !connect => {
+                            self.seen.lock().unwrap().names_on_the_shared_stream += 1;
+                            continue;
+                        }
+                        None => v4(&to.to_string()).await,
+                    };
+                    // A packet the socket will not take is lost, no more.
+                    let _ = socket.send_to(&payload, to).await;
+                }
+                tokio::select! {
+                    read = stream.read_buf(&mut inbound) => if read? == 0 {
+                        return Ok(());
+                    },
+                    received = socket.recv_from(&mut reply) => {
+                        let (n, from) = received?;
+                        let mut out = BytesMut::new();
+                        if connect {
+                            out.extend_from_slice(&(n as u16).to_be_bytes());
+                            out.extend_from_slice(&reply[..n]);
+                        } else {
+                            uot_put_packet(&from.into(), &reply[..n], &mut out);
+                        }
+                        stream.write_all(&out).await?;
+                        replies += 1;
+                        if self.die_after_replies == Some(replies) {
+                            // Let the reply reach the client, then cut the connection.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            kill.notify_one();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+use anytls_server::Server as AnyTlsServer;
+
+async fn anytls_serve(server: &AnyTlsServer) -> SocketAddr {
+    let server = server.clone();
+    serve(TLS, move |s| server.clone().serve(s)).await
+}
+
+fn anytls_node(port: u16, password: &str) -> Arc<dyn Outbound> {
+    node(json!({
+        "name": "at", "type": "anytls", "server": "127.0.0.1", "port": port, "password": password,
+        "sni": "proxy.test", "skip-cert-verify": true, "udp": true,
+        // Accepted from Clash configs; sessions are not pooled.
+        "client-fingerprint": "chrome", "idle-session-check-interval": 30, "idle-session-timeout": 30,
+        "min-idle-session": 2, "alpn": ["h2", "http/1.1"],
+    }))
+}
+
+/// Reads until the stream ends and returns the error it ends with.
+pub(crate) async fn read_error(out: &Arc<dyn Outbound>, target: &Target) -> io::Error {
+    let work = async {
+        let mut stream = out.connect_tcp(target).await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut sink = Vec::new();
+        stream.read_to_end(&mut sink).await.expect_err("the stream ended as if all was well")
+    };
+    tokio::time::timeout(STEP, work).await.expect("the stream hung instead of failing")
+}
+
+#[tokio::test]
+async fn anytls_tcp_and_udp() {
+    let (echo, banner, udp_target, udp_other) = (tcp_echo().await, tcp_banner().await, udp_echo().await, udp_echo().await);
+    for v1 in [false, true] {
+        let server = AnyTlsServer { v1, ..AnyTlsServer::new("anytls-pass") };
+        let port = anytls_serve(&server).await.port();
+        let out = anytls_node(port, "anytls-pass");
+        assert_eq!(out.kind(), "AnyTLS");
+        check_tcp(&out, &ip_target(echo)).await;
+        check_tcp(&out, &domain_target(echo)).await;
+        check_banner(&out, &ip_target(banner)).await;
+        if v1 {
+            // Opening UDP waits a second for a greeting such a server never sends.
+            continue;
+        }
+        // Two addresses and a name through one socket.
+        check_udp(&out, &[ip_target(udp_target), ip_target(udp_other), domain_target(udp_target)]).await;
+
+        let seen = server.seen.lock().unwrap();
+        // Every session opened with the built-in scheme: its digest, and 30
+        // bytes of padding behind the password.
+        assert!(seen.settings.iter().all(|s| s.starts_with("v=2\nclient=ferry/")), "{:?}", seen.settings);
+        assert!(seen.settings.iter().all(|s| s.ends_with("padding-md5=75cff2ad89aadf5e257059ee571ebe11")));
+        assert!(seen.auth_padding.iter().all(|n| *n == 30), "{:?}", seen.auth_padding);
+        // A heart request is answered, on every session.
+        assert_eq!(seen.heart_responses, seen.settings.len());
+        // Addresses share one stream that names each packet's destination;
+        // the name got a stream of its own, in the connect form.
+        assert_eq!(
+            seen.uot_requests,
+            [(false, ip_target(udp_target)), (true, domain_target(udp_target))],
+        );
+        assert_eq!(seen.names_on_the_shared_stream, 0);
+        assert_eq!(seen.wrong_family_on_the_shared_stream, 0);
+    }
+}
+
+#[tokio::test]
+async fn anytls_large_transfer_and_answer_after_shutdown() {
+    let server = AnyTlsServer::new("anytls-pass");
+    let port = anytls_serve(&server).await.port();
+    let out = anytls_node(port, "anytls-pass");
+
+    // 3 MB out and back, written in one piece: more than two frames' worth
+    // per write, far more than the queue holds.
+    let echo = ip_target(tcp_echo().await);
+    let work = async {
+        let stream = out.connect_tcp(&echo).await.unwrap();
+        let data = pattern(3_000_000);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let to_send = data.clone();
+        let upload = tokio::spawn(async move {
+            writer.write_all(&to_send).await.unwrap();
+            writer.flush().await.unwrap();
+            writer
+        });
+        let mut back = vec![0u8; data.len()];
+        reader.read_exact(&mut back).await.unwrap();
+        assert!(back == data, "echoed data differs");
+        upload.await.unwrap();
+    };
+    tokio::time::timeout(STEP, work).await.expect("large transfer timed out");
+
+    // Shutting the write side down must not cost the answer.
+    const ANSWER: usize = 200_000;
+    let target = ip_target(tcp_slow_responder(ANSWER).await);
+    assert_eq!(request_then_fin(&out, &target).await, ANSWER);
+
+    // What was written just before the stream was dropped still arrives.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink = ip_target(listener.local_addr().unwrap());
+    let received = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        all.len()
+    });
+    let mut stream = out.connect_tcp(&sink).await.unwrap();
+    stream.write_all(&pattern(300_000)).await.unwrap();
+    drop(stream);
+    assert_eq!(tokio::time::timeout(STEP, received).await.expect("the upload never finished").unwrap(), 300_000);
+}
+
+#[tokio::test]
+async fn anytls_failures_are_reported() {
+    let echo = ip_target(tcp_echo().await);
+
+    // Wrong password: the server hangs up without a word.
+    let server = AnyTlsServer::new("right");
+    let port = anytls_serve(&server).await.port();
+    let wrong = anytls_node(port, "wrong");
+    let error = read_error(&wrong, &echo).await;
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+    assert!(error.to_string().contains("password"), "{error}");
+    let error = tokio::time::timeout(STEP, wrong.connect_udp()).await.unwrap().err().expect("UDP opened with a wrong password");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+
+    // The server cannot reach the destination and says why.
+    let server = AnyTlsServer { refuse: Some("dial tcp: connection refused"), ..AnyTlsServer::new("p") };
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    let error = read_error(&out, &echo).await;
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+    assert!(error.to_string().contains("dial tcp: connection refused"), "{error}");
+
+    // The server ends the session with an alert.
+    let server = AnyTlsServer { alert: Some("please update your client"), ..AnyTlsServer::new("p") };
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    let error = read_error(&out, &echo).await;
+    assert!(error.to_string().contains("please update your client"), "{error}");
+    let error = tokio::time::timeout(STEP, out.connect_udp()).await.unwrap().err().expect("UDP opened despite the alert");
+    assert!(error.to_string().contains("please update your client"), "{error}");
+
+    // Nobody listens: the connect itself fails.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let out = anytls_node(nobody, "p");
+    assert!(out.connect_tcp(&echo).await.is_err());
+    assert!(out.connect_udp().await.is_err());
+
+    // UDP is offered only when the node asks for it.
+    let quiet = node(json!({ "name": "at", "type": "anytls", "server": "127.0.0.1", "port": nobody, "password": "p" }));
+    assert!(!quiet.supports_udp());
+    assert_eq!(quiet.connect_udp().await.err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+}
+
+#[tokio::test]
+async fn anytls_udp_ends_when_its_stream_does() {
+    let udp_target = ip_target(udp_echo().await);
+    let server = AnyTlsServer { die_after_replies: Some(2), ..AnyTlsServer::new("p") };
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    let socket = out.connect_udp().await.unwrap();
+    let mut buf = [0u8; 64];
+    for packet in [&b"one"[..], b"two"] {
+        socket.send_to(packet, &udp_target).await.unwrap();
+        let (n, from) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("no reply").unwrap();
+        assert_eq!((&buf[..n], &from), (packet, &udp_target));
+    }
+    // The server cuts the connection while a receive is waiting: it fails,
+    // so the dispatcher opens a new socket, and so does sending from then on.
+    let ended = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("recv_from kept waiting");
+    assert!(ended.is_err());
+    assert!(socket.send_to(b"three", &udp_target).await.is_err());
+    assert!(tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("recv_from kept waiting").is_err());
+
+    // A new socket from the same node works again.
+    let socket = out.connect_udp().await.unwrap();
+    socket.send_to(b"again", &udp_target).await.unwrap();
+    let (n, _) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("no reply").unwrap();
+    assert_eq!(&buf[..n], b"again");
+}
+
+#[tokio::test]
+async fn anytls_udp_to_both_address_families_through_one_socket() {
+    // Not every machine has an IPv6 loopback.
+    let Ok(echo6) = UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    let udp6 = ip_target(echo6.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, from)) = echo6.recv_from(&mut buf).await {
+            let _ = echo6.send_to(&buf[..n], from).await;
+        }
+    });
+    let udp4 = ip_target(udp_echo().await);
+    for order in [[udp4.clone(), udp6.clone()], [udp6, udp4]] {
+        let server = AnyTlsServer::new("p");
+        let out = anytls_node(anytls_serve(&server).await.port(), "p");
+        check_udp(&out, &order).await;
+        let seen = server.seen.lock().unwrap();
+        // The shared stream stays with the family of its first packet; the
+        // other family goes on a stream of its own, so the server never has
+        // to send from a socket of the wrong kind.
+        assert_eq!(seen.uot_requests, [(false, order[0].clone()), (true, order[1].clone())]);
+        assert_eq!(seen.wrong_family_on_the_shared_stream, 0);
+    }
+}
+
+#[tokio::test]
+async fn anytls_udp_outlives_a_shared_stream_it_never_used() {
+    let udp_target = udp_echo().await;
+    // The server closes a UoT stream that stays without a request.
+    let server = AnyTlsServer { uot_patience: Some(Duration::from_millis(100)), ..AnyTlsServer::new("p") };
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    let socket = out.connect_udp().await.unwrap();
+    let by_name = domain_target(udp_target);
+    let mut buf = [0u8; 64];
+    for round in 0..3 {
+        // Only a name is used, which has its own stream.
+        socket.send_to(b"ping", &by_name).await.unwrap();
+        let (n, from) = tokio::time::timeout(STEP, socket.recv_from(&mut buf))
+            .await
+            .expect("no reply")
+            .unwrap_or_else(|e| panic!("round {round}: the socket ended with the unused stream: {e}"));
+        assert_eq!((&buf[..n], &from), (&b"ping"[..], &by_name));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    // An address needs the stream that is gone: say so, and the dispatcher
+    // opens a new socket.
+    assert!(socket.send_to(b"ping", &ip_target(udp_target)).await.is_err());
+}
+
+#[tokio::test]
+async fn anytls_udp_keeps_datagram_boundaries() {
+    let udp_target = ip_target(udp_echo().await);
+    let server = AnyTlsServer::new("p");
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    let socket = out.connect_udp().await.unwrap();
+    // Sent back to back, so several arrive in one read. 9216 bytes is the
+    // most macOS lets a UDP socket send, which is what the echo is behind.
+    let sizes = [0usize, 1, 2, 1200, 1472, 9000, 3, 9216, 17];
+    for len in sizes {
+        socket.send_to(&pattern(len), &udp_target).await.unwrap();
+    }
+    let mut buf = vec![0u8; 65_536];
+    let mut got = Vec::new();
+    for _ in sizes {
+        let (n, from) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("a packet is missing").unwrap();
+        assert_eq!(from, udp_target);
+        assert!(buf[..n] == pattern(n)[..]);
+        got.push(n);
+    }
+    // Loopback keeps the order.
+    assert_eq!(got, sizes);
+    let too_large = socket.send_to(&vec![0u8; 65_536], &udp_target).await.unwrap_err();
+    assert_eq!(too_large.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn anytls_adopts_the_padding_scheme_the_server_sends() {
+    const SCHEME: &str = "stop=3\n0=11-11\n1=64-64\n2=200-300,c,200-300";
+    let echo = ip_target(tcp_echo().await);
+    let server = AnyTlsServer { scheme: Some(SCHEME), ..AnyTlsServer::new("p") };
+    let out = anytls_node(anytls_serve(&server).await.port(), "p");
+    // The first session starts with the built-in scheme and is sent the
+    // server's in the middle; the second starts with the server's.
+    check_tcp(&out, &echo).await;
+    check_tcp(&out, &echo).await;
+    check_udp(&out, &[ip_target(udp_echo().await)]).await;
+    let seen = server.seen.lock().unwrap();
+    let digest = crate::crypto::hex(&crate::crypto::md5(&[SCHEME.as_bytes()]));
+    assert!(seen.settings[0].ends_with("padding-md5=75cff2ad89aadf5e257059ee571ebe11"));
+    assert!(seen.settings[1].ends_with(&format!("padding-md5={digest}")), "{:?}", seen.settings);
+    assert!(seen.settings[2].ends_with(&format!("padding-md5={digest}")));
+    assert_eq!(seen.auth_padding, [30, 11, 11]);
+}
+
+/// Forwards one connection to `server` and notes the plaintext length of
+/// every TLS 1.3 application-data record the client sends, which is what
+/// someone watching the connection can see of the padding.
+async fn tls_record_meter(server: SocketAddr) -> (SocketAddr, Arc<std::sync::Mutex<Vec<usize>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let lengths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = lengths.clone();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(server).await.unwrap();
+        let (mut client_reader, client_writer) = client.into_split();
+        let (upstream_reader, mut upstream_writer) = upstream.into_split();
+        tokio::spawn(pump(upstream_reader, client_writer));
+        let mut header = [0u8; 5];
+        while client_reader.read_exact(&mut header).await.is_ok() {
+            let mut body = vec![0u8; u16::from_be_bytes([header[3], header[4]]) as usize];
+            if client_reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if header[0] == 23 {
+                // Less the content type byte and the AEAD tag.
+                noted.lock().unwrap().push(body.len() - 17);
+            }
+            upstream_writer.write_all(&header).await.unwrap();
+            upstream_writer.write_all(&body).await.unwrap();
+        }
+    });
+    (addr, lengths)
+}
+
+#[tokio::test]
+async fn anytls_padding_shapes_the_tls_records_on_the_wire() {
+    let echo = ip_target(tcp_echo().await);
+    // Version 1, so that no heart request comes in: the answer to one is a
+    // write like any other and would take a place in the scheme.
+    let server = AnyTlsServer { v1: true, ..AnyTlsServer::new("p") };
+    let (meter, lengths) = tls_record_meter(anytls_serve(&server).await).await;
+    let out = anytls_node(meter.port(), "p");
+
+    let mut stream = out.connect_tcp(&echo).await.unwrap();
+    // The application's writes are numbers 2 to 9 of the session.
+    let writes = [2000usize, 10, 10, 10, 10, 10, 10, 10];
+    for len in writes {
+        stream.write_all(&pattern(len)).await.unwrap();
+        let mut back = vec![0u8; len];
+        tokio::time::timeout(STEP, stream.read_exact(&mut back)).await.expect("no echo").unwrap();
+        assert!(back == pattern(len));
+    }
+    let lengths = lengths.lock().unwrap().clone();
+    let mut records = lengths.iter().copied();
+    let mut next = || records.next().expect("fewer records than the scheme calls for");
+
+    // The handshake's Finished message, then the session.
+    assert!(next() < 100);
+    // 0=30-30: the password hash, a length and 30 bytes of padding.
+    assert_eq!(next(), 32 + 2 + 30);
+    // 1=100-400: settings, SYN and the destination, 95 bytes, filled up to
+    // the size drawn. A waste frame needs 7 bytes of header and one of data,
+    // so a size of 100 to 102 has no room for one and the 95 bytes go alone.
+    let first = next();
+    assert!(first == 95 || (103..400).contains(&first), "{lengths:?}");
+    // 2=400-500,c,500-1000,c,...: 2007 bytes of frame over three to five
+    // records, the last one filled up to its size.
+    let mut carried = next();
+    assert!((400..500).contains(&carried), "{lengths:?}");
+    let mut pieces = 1;
+    while carried < 2007 {
+        let record = next();
+        assert!((493..1000).contains(&record), "{lengths:?}");
+        carried += record;
+        pieces += 1;
+    }
+    assert!((3..=5).contains(&pieces), "{lengths:?}");
+    // 3=9-9,500-1000: nine bytes, then the rest of the 17-byte frame in a
+    // record of 500 to 1000.
+    assert_eq!(next(), 9, "{lengths:?}");
+    assert!((500..1000).contains(&next()), "{lengths:?}");
+    // 4 to 7: one record of 500 to 1000 each.
+    for _ in 4..8 {
+        assert!((500..1000).contains(&next()), "{lengths:?}");
+    }
+    // stop=8: from write 8 on, a 10-byte write is a 17-byte record.
+    assert_eq!(next(), 17, "{lengths:?}");
+    assert_eq!(next(), 17, "{lengths:?}");
+    assert_eq!(records.next(), None, "{lengths:?}");
+}
+
+/// The per-address test pins the dialer for one connection attempt. The pin
+/// must reach the dial made for AnyTLS (TCP and UDP) and for the SOCKS5
+/// control connection, and leave no trace.
+#[tokio::test]
+async fn address_pinning_reaches_anytls_and_socks5_udp() {
+    use ferry_common::{with_pinned_ip, Resolver};
+    use std::net::IpAddr;
+
+    struct Fixed(Vec<IpAddr>);
+    #[async_trait::async_trait]
+    impl Resolver for Fixed {
+        async fn resolve(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
+            Ok(self.0.clone())
+        }
+    }
+    let (ip4, ip6): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "::1".parse().unwrap());
+    let (echo, udp_target) = (ip_target(tcp_echo().await), ip_target(udp_echo().await));
+
+    // Both servers listen on the IPv4 loopback only; the name has both families.
+    let anytls = anytls_serve(&AnyTlsServer::new("p")).await.port();
+    let socks = SocksUdpServer::new(false, true);
+    let socks = serve(PLAIN, move |s| socks.clone().handle(s)).await.port();
+    for (kind, port, extra) in [
+        ("anytls", anytls, json!({ "password": "p", "skip-cert-verify": true, "sni": "proxy.test" })),
+        ("socks5", socks, json!({})),
+    ] {
+        let dialer = Dialer::new(Arc::new(Fixed(vec![ip6, ip4])));
+        let mut config = json!({ "name": "n", "type": kind, "server": "multi.test", "port": port, "udp": true });
+        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = crate::build(&serde_json::from_value(config).unwrap(), dialer.clone()).unwrap();
+
+        let refused = tokio::time::timeout(Duration::from_secs(2), with_pinned_ip(ip6, out.connect_tcp(&echo))).await;
+        assert!(matches!(refused, Ok(Err(_))), "{kind}: TCP pinned to an address with no listener must fail");
+        let refused = tokio::time::timeout(Duration::from_secs(2), with_pinned_ip(ip6, out.connect_udp())).await;
+        assert!(matches!(refused, Ok(Err(_))), "{kind}: UDP pinned to an address with no listener must fail");
+        assert!(dialer.preference("multi.test").is_none(), "{kind}: a pinned attempt leaves no trace");
+
+        if kind == "anytls" {
+            with_pinned_ip(ip4, check_tcp(&out, &echo)).await;
+        }
+        with_pinned_ip(ip4, check_udp(&out, std::slice::from_ref(&udp_target))).await;
+        assert!(dialer.preference("multi.test").is_none(), "{kind}: a pinned attempt leaves no trace");
+
+        // Unpinned, the first connection races both addresses and keeps the winner.
+        check_udp(&out, std::slice::from_ref(&udp_target)).await;
+        assert_eq!(dialer.preference("multi.test").unwrap()[0], ip4, "{kind}");
+    }
+}
+
 // ---- Built-ins and dispatch ----
 
 #[tokio::test]
@@ -720,6 +1596,8 @@ fn build_dispatch_and_errors() {
     assert_eq!(kind_of(base("direct")), None);
     assert_eq!(kind_of(base("http")), None);
     assert_eq!(kind_of(base("socks5")), None);
+    assert_eq!(kind_of(with("anytls", json!({ "password": "p" }))), None);
+    assert_eq!(kind_of(with("AnyTLS", json!({ "password": "p", "alpn": "h2", "skip-cert-verify": "true" }))), None);
 
     let unsupported = Some(io::ErrorKind::Unsupported);
     assert_eq!(kind_of(base("hysteria2")), unsupported);
@@ -735,6 +1613,9 @@ fn build_dispatch_and_errors() {
     let invalid = Some(io::ErrorKind::InvalidInput);
     assert_eq!(kind_of(base("trojan")), invalid);
     assert_eq!(kind_of(base("vless")), invalid);
+    assert_eq!(kind_of(base("anytls")), invalid);
+    assert_eq!(kind_of(json!({ "name": "n", "type": "anytls", "password": "p", "port": 1 })), invalid);
+    assert_eq!(kind_of(with("anytls", json!({ "password": "p", "sni": "not a name" }))), invalid);
     assert_eq!(kind_of(json!({ "name": "n", "type": "trojan", "password": "p", "port": 1 })), invalid);
     assert_eq!(kind_of(json!({ "name": "n", "type": "trojan", "password": "p", "server": "s" })), invalid);
 
@@ -758,7 +1639,7 @@ fn build_dispatch_and_errors() {
 
 /// Answers the first request byte with `total` bytes spread over about 0.4 s,
 /// then closes. It does not wait for the client to finish sending.
-async fn tcp_slow_responder(total: usize) -> SocketAddr {
+pub(crate) async fn tcp_slow_responder(total: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -784,7 +1665,7 @@ async fn tcp_slow_responder(total: usize) -> SocketAddr {
 
 /// What `printf request | nc host port` does: send, close the sending side,
 /// read the answer to the end. Returns how many bytes of answer arrived.
-async fn request_then_fin(out: &Arc<dyn Outbound>, target: &Target) -> usize {
+pub(crate) async fn request_then_fin(out: &Arc<dyn Outbound>, target: &Target) -> usize {
     let work = async {
         let mut stream = out.connect_tcp(target).await.unwrap();
         stream.write_all(b"request").await.unwrap();
@@ -940,6 +1821,7 @@ async fn a_domain_longer_than_255_bytes_is_refused_not_truncated() {
         with("vless", json!({ "uuid": UUID })),
         with("vmess", json!({ "uuid": UUID })),
         base("socks5"),
+        with("anytls", json!({ "password": "p" })),
     ] {
         let out = node(config);
         // Refused before anything is dialled (nothing listens on port 9).

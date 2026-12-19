@@ -475,6 +475,7 @@ rules:
             ("trojan", r#""password":"p","skip-cert-verify":true"#),
             ("vless", r#""uuid":"b831381d-6324-4d53-ad4f-8cda48b30811""#),
             ("vmess", r#""uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","alterId":0,"cipher":"auto""#),
+            ("anytls", r#""password":"p","skip-cert-verify":true"#),
         ] {
             let json = format!(r#"{{"name":"n","type":"{kind}","server":"multi.test","port":{port},{extra}}}"#);
             let cfg: ProxyConfig = serde_json::from_str(&json).unwrap();

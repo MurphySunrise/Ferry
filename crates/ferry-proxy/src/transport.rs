@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use ferry_common::{BoxStream, Dialer, ProxyConfig, Target};
@@ -225,8 +226,20 @@ impl Transport {
 
     /// Opens a connection to the server and runs the transport handshakes.
     pub async fn connect(&self) -> io::Result<BoxStream> {
+        Ok(self.connect_with_peer().await?.0)
+    }
+
+    /// Like [`connect`], and also tells which address of the server the
+    /// connection ended up on.
+    ///
+    /// [`connect`]: Transport::connect
+    pub async fn connect_with_peer(&self) -> io::Result<(BoxStream, SocketAddr)> {
         let tcp = self.dialer.tcp(&self.server).await?;
-        let mut stream: BoxStream = Box::new(tcp);
+        let peer = tcp.peer_addr()?;
+        Ok((self.handshake(Box::new(tcp)).await?, peer))
+    }
+
+    async fn handshake(&self, mut stream: BoxStream) -> io::Result<BoxStream> {
         if self.tls.is_none() && self.ws.is_none() {
             return Ok(stream);
         }
