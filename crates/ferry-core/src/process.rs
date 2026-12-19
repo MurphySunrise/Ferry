@@ -3,8 +3,31 @@
 //!
 //! The inbound knows the application's side of a connection only as an
 //! address and a port. The kernel's socket table maps that back to a process.
-//! Seeing other users' processes needs root, which the core has whenever TUN
-//! is on; as an ordinary user the lookup still covers that user's programs.
+//! Seeing other users' processes in full needs root, which the core has
+//! whenever TUN is on; as an ordinary user the lookup still covers that
+//! user's programs.
+//!
+//! What counts as a match, and what does not:
+//!
+//! - A socket bound to the very address (and port) the connection came from
+//!   matches. A socket bound to the wildcard address on that port matches
+//!   only when no socket is bound to the exact address. A socket on the same
+//!   port but bound to another specific address never matches: a port alone
+//!   says nothing about who sent a packet.
+//! - When the far end of the connection is known (the inbound's own address,
+//!   or the destination under TUN), a socket connected somewhere else does
+//!   not match. A TCP socket that is not connected (a listener) never opened
+//!   a connection, so it does not match a TCP connection.
+//! - When several sockets fit (`SO_REUSEPORT`, or several processes sharing
+//!   one socket) and they belong to the same program, that program is the
+//!   answer. When they belong to different programs, the answer is
+//!   [`Identity::Ambiguous`] with all of them, and nothing is guessed.
+//!
+//! Nothing is cached between lookups: every lookup reads the table again and
+//! asks the kernel about each process afresh. A process id can be reused
+//! once its process has exited, so the process found for an id is also
+//! checked to have started before the table was read; one that started
+//! after it cannot own a socket that was in it.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -22,11 +45,63 @@ pub struct ProcessInfo {
     /// system helper opened it for (WebKit's network process works that way
     /// for every app that embeds a web view). Rules match either program.
     pub origin: Option<Box<ProcessInfo>>,
+    /// When the process started, in microseconds since the Unix epoch, if
+    /// the kernel would tell.
+    pub start: Option<u64>,
 }
 
-/// The process whose socket is bound to `local`, if it can be told.
+impl ProcessInfo {
+    /// What tells programs apart for rules: name, path and origin.
+    fn program(&self) -> (&str, &str, Option<(&str, &str)>) {
+        (&self.name, &self.path, self.origin.as_deref().map(|o| (o.name.as_str(), o.path.as_str())))
+    }
+
+    /// "name (pid)", for showing a candidate.
+    pub fn label(&self) -> String {
+        let name = if self.name.is_empty() { "?" } else { &self.name };
+        format!("{name} ({})", self.pid)
+    }
+}
+
+/// The connection to find the owner of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub network: Network,
+    /// The application's address: the connection's source.
+    pub local: SocketAddr,
+    /// Where the application's socket is connected to, when known.
+    pub remote: Option<SocketAddr>,
+}
+
+/// What a lookup found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Identity {
+    /// One program owns the socket (possibly through several processes of
+    /// that program sharing it).
+    Found(ProcessInfo),
+    /// No socket in the tables fits.
+    Unknown,
+    /// Sockets of different programs fit; all of them.
+    Ambiguous(Vec<ProcessInfo>),
+    /// The socket belongs to another user's process, which cannot be looked
+    /// at in full without root. What could be read: the pid, and the short
+    /// name if the kernel gave it.
+    Denied(ProcessInfo),
+}
+
+/// Who owns the socket a connection came from. See the module docs for
+/// what counts as a match.
+pub fn identify(query: &Query) -> Identity {
+    imp::identify(query)
+}
+
+/// The process whose socket is bound to `local`, if it can be told without
+/// doubt. Same as [`identify`] without a far end, keeping only a clear answer.
 pub fn lookup(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
-    imp::lookup(network, local)
+    match identify(&Query { network, local, remote: None }) {
+        Identity::Found(info) => Some(info),
+        _ => None,
+    }
 }
 
 /// A socket in the kernel's tables, with the program that owns it.
@@ -64,9 +139,28 @@ pub fn sockets_where(keep: impl Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSoc
     imp::sockets_where(&keep)
 }
 
+/// A TCP socket that holds a port without being connected (a listener).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortHolder {
+    pub local: SocketAddr,
+    pub pid: u32,
+    /// Empty when the kernel would not tell.
+    pub name: String,
+}
+
+/// TCP sockets that listen on (or are bound to) `want`'s port at an address
+/// that overlaps `want`'s: the same address, or either of them the wildcard.
+/// Binding `want` would clash with each of them, even where the system
+/// would let the bind through (`SO_REUSEADDR` lets a wildcard bind succeed
+/// next to a specific one, which leaves the two sharing the port).
+pub fn tcp_port_holders(want: SocketAddr) -> Vec<PortHolder> {
+    imp::tcp_port_holders(want)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::CStr;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -74,31 +168,55 @@ mod imp {
     // one starting with its length and a kind tag and padded to 8 bytes. Walking
     // by those headers, instead of assuming a fixed size per socket, keeps this
     // working when a macOS release grows one of the records.
-    const XSO_SOCKET: u32 = 0x001;
-    const XSO_INPCB: u32 = 0x010;
+    pub(super) const XSO_SOCKET: u32 = 0x001;
+    pub(super) const XSO_INPCB: u32 = 0x010;
 
     // struct xinpcb_n (packed to 4 bytes)
-    const INP_LPORT: usize = 18;
-    const INP_VFLAG: usize = 44;
-    const INP_LADDR: usize = 64;
-    const INP_MIN_LEN: usize = 80;
-    const INP_IPV4: u8 = 0x1;
-    const INP_IPV6: u8 = 0x2;
+    pub(super) const INP_FPORT: usize = 16;
+    pub(super) const INP_LPORT: usize = 18;
+    pub(super) const INP_VFLAG: usize = 44;
+    pub(super) const INP_FADDR: usize = 48;
+    pub(super) const INP_LADDR: usize = 64;
+    pub(super) const INP_MIN_LEN: usize = 80;
+    pub(super) const INP_IPV4: u8 = 0x1;
+    pub(super) const INP_IPV6: u8 = 0x2;
 
     // struct xsocket_n (packed to 4 bytes)
-    const SO_LAST_PID: usize = 68;
-    const SO_E_PID: usize = 72;
-    const SO_MIN_LEN: usize = 76;
+    pub(super) const SO_LAST_PID: usize = 68;
+    pub(super) const SO_E_PID: usize = 72;
+    pub(super) const SO_MIN_LEN: usize = 76;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct Entry {
         pub port: u16,
         pub v4: Option<Ipv4Addr>,
         pub v6: Option<Ipv6Addr>,
+        /// The far end; port 0 when the socket is not connected.
+        pub fport: u16,
+        pub fv4: Option<Ipv4Addr>,
+        pub fv6: Option<Ipv6Addr>,
         /// The process that last used the socket.
         pub pid: u32,
         /// The process it was created by or for; 0 when the same or unknown.
         pub origin: u32,
+    }
+
+    impl Entry {
+        fn local_ip(&self, v4: bool) -> Option<IpAddr> {
+            if v4 {
+                self.v4.map(IpAddr::V4)
+            } else {
+                self.v6.map(IpAddr::V6)
+            }
+        }
+
+        fn foreign_ip(&self, v4: bool) -> Option<IpAddr> {
+            if v4 {
+                self.fv4.map(IpAddr::V4)
+            } else {
+                self.fv6.map(IpAddr::V6)
+            }
+        }
     }
 
     fn sysctl(name: &CStr) -> Option<Vec<u8>> {
@@ -151,14 +269,19 @@ mod imp {
             match kind {
                 XSO_INPCB if len >= INP_MIN_LEN => {
                     let flag = rec[INP_VFLAG];
-                    let addr = &rec[INP_LADDR..INP_LADDR + 16];
+                    let (v4, v6) = (flag & INP_IPV4 != 0, flag & INP_IPV6 != 0);
+                    let laddr = &rec[INP_LADDR..INP_LADDR + 16];
+                    let faddr = &rec[INP_FADDR..INP_FADDR + 16];
+                    // An IPv4 address sits in the last four bytes of the field.
+                    let ip4 = |a: &[u8]| Ipv4Addr::new(a[12], a[13], a[14], a[15]);
+                    let ip6 = |a: &[u8]| Ipv6Addr::from(<[u8; 16]>::try_from(a).unwrap());
                     pending = Some(Entry {
                         port: u16::from_be_bytes([rec[INP_LPORT], rec[INP_LPORT + 1]]),
-                        // An IPv4 address sits in the last four bytes of the field.
-                        v4: (flag & INP_IPV4 != 0)
-                            .then(|| Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15])),
-                        v6: (flag & INP_IPV6 != 0)
-                            .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(addr).unwrap())),
+                        v4: v4.then(|| ip4(laddr)),
+                        v6: v6.then(|| ip6(laddr)),
+                        fport: u16::from_be_bytes([rec[INP_FPORT], rec[INP_FPORT + 1]]),
+                        fv4: v4.then(|| ip4(faddr)),
+                        fv6: v6.then(|| ip6(faddr)),
                         pid: 0,
                         origin: 0,
                     });
@@ -181,53 +304,117 @@ mod imp {
         out
     }
 
-    /// Picks the socket that best fits `local`: the exact address first, then a
-    /// socket bound to the wildcard address, then the only socket on that port.
-    pub(super) fn pick(entries: &[Entry], local: SocketAddr) -> Option<Entry> {
-        let ip = local.ip().to_canonical();
-        let mut wildcard = None;
-        let mut same_port: Vec<Entry> = Vec::new();
-        for e in entries.iter().filter(|e| e.port == local.port()) {
-            let (exact, any) = match ip {
-                IpAddr::V4(want) => match e.v4 {
-                    Some(have) => (have == want, have.is_unspecified()),
-                    None => continue,
-                },
-                IpAddr::V6(want) => match e.v6 {
-                    Some(have) => (have == want, have.is_unspecified()),
-                    None => continue,
-                },
+    /// The sockets that could have sent the connection: those bound to its
+    /// exact source address, or failing any, those bound to the wildcard
+    /// address on its port. See the module docs.
+    pub(super) fn candidates(entries: &[Entry], query: &Query) -> Vec<Entry> {
+        let ip = query.local.ip().to_canonical();
+        let v4 = ip.is_ipv4();
+        let remote = query.remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+        let (mut exact, mut wildcard) = (Vec::new(), Vec::new());
+        for e in entries.iter().filter(|e| e.port == query.local.port()) {
+            let Some(have) = e.local_ip(v4) else { continue };
+            let tier = if have == ip {
+                &mut exact
+            } else if have.is_unspecified() {
+                &mut wildcard
+            } else {
+                continue; // the same port on another address is another socket
             };
-            if exact {
-                return Some(*e);
+            let connected = e.fport != 0;
+            if query.network == Network::Tcp && !connected {
+                continue; // a listener did not open this connection
             }
-            if any {
-                wildcard.get_or_insert(*e);
+            if let (true, Some(remote)) = (connected, remote) {
+                let same = e.fport == remote.port() && e.foreign_ip(remote.is_ipv4()) == Some(remote.ip());
+                if !same {
+                    continue; // connected somewhere else
+                }
             }
-            same_port.push(*e);
+            tier.push(*e);
         }
-        wildcard.or_else(|| {
-            same_port.dedup_by_key(|e| e.pid);
-            (same_port.len() == 1).then(|| same_port[0])
-        })
+        if exact.is_empty() {
+            wildcard
+        } else {
+            exact
+        }
     }
 
-    fn describe(pid: u32) -> ProcessInfo {
+    /// Microseconds since the Unix epoch.
+    fn now_micros() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0)
+    }
+
+    /// What the kernel says about one process.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Described {
+        pub info: ProcessInfo,
+        /// Another user's process whose path this core may not read.
+        pub denied: bool,
+    }
+
+    /// The process's owner and start time, from `proc_pidinfo`.
+    fn bsd_info(pid: u32) -> Option<(u32, u64, String)> {
+        // SAFETY: a zeroed proc_bsdinfo is a valid value of this plain C struct.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` is writable for `size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+        };
+        if n != size {
+            return None;
+        }
+        let start = info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec);
+        let name_bytes: Vec<u8> = info.pbi_name.iter().chain(info.pbi_comm.iter()).map(|&c| c as u8).collect();
+        let name_of = |bytes: &[u8]| {
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        };
+        let mut name = name_of(&name_bytes[..info.pbi_name.len()]);
+        if name.is_empty() {
+            name = name_of(&name_bytes[info.pbi_name.len()..]);
+        }
+        Some((info.pbi_uid, start, name))
+    }
+
+    /// Looks one process up. `None` when it no longer exists, or when the
+    /// process now under this pid started after `scanned_at` (the pid was
+    /// reused: the socket's owner is gone).
+    pub(super) fn describe(pid: u32, scanned_at: u64) -> Option<Described> {
+        let bsd = bsd_info(pid);
+        let start = bsd.as_ref().map(|(_, start, _)| *start);
+        if start.is_some_and(|start| start > scanned_at) {
+            return None;
+        }
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: `buf` is writable for its whole length.
         let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if n > 0 {
             let path = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
             let name = path.rsplit('/').next().unwrap_or_default().to_string();
-            return ProcessInfo { pid, path, name, origin: None };
+            return Some(Described { info: ProcessInfo { pid, path, name, origin: None, start }, denied: false });
+        }
+        let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone && bsd.is_none() {
+            return None;
         }
         // The path of another user's process is off limits without root, but
         // its short name may still be readable.
         let mut short = [0u8; 256];
         // SAFETY: as above.
         let n = unsafe { libc::proc_name(pid as libc::c_int, short.as_mut_ptr().cast(), short.len() as u32) };
-        let name = if n > 0 { String::from_utf8_lossy(&short[..n as usize]).into_owned() } else { String::new() };
-        ProcessInfo { pid, path: String::new(), name, origin: None }
+        let mut name = if n > 0 { String::from_utf8_lossy(&short[..n as usize]).into_owned() } else { String::new() };
+        if name.is_empty() {
+            name = bsd.as_ref().map(|(_, _, name)| name.clone()).unwrap_or_default();
+        }
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let denied = me != 0 && bsd.as_ref().is_none_or(|(uid, _, _)| *uid != me);
+        Some(Described { info: ProcessInfo { pid, path: String::new(), name, origin: None, start }, denied })
     }
 
     pub(super) fn entries(network: Network) -> Vec<Entry> {
@@ -238,19 +425,48 @@ mod imp {
         sysctl(name).map(|buf| parse(&buf)).unwrap_or_default()
     }
 
-    pub fn lookup(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
-        let entry = pick(&entries(network), local)?;
-        let mut info = describe(entry.pid);
-        if entry.origin != 0 {
-            let origin = describe(entry.origin);
-            if !origin.name.is_empty() {
-                if info.name.is_empty() {
-                    return Some(origin);
+    /// Turns the fitting sockets into an answer, asking `describe` about
+    /// each distinct process once.
+    pub(super) fn decide(found: &[Entry], mut describe: impl FnMut(u32) -> Option<Described>) -> Identity {
+        let mut owners: Vec<(u32, u32)> = found.iter().map(|e| (e.pid, e.origin)).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        let mut seen: HashMap<u32, Option<Described>> = HashMap::new();
+        let mut whois = |pid: u32| seen.entry(pid).or_insert_with(|| describe(pid)).clone();
+        let mut programs: Vec<(ProcessInfo, bool)> = Vec::new();
+        for (pid, origin) in owners {
+            let Some(Described { mut info, denied }) = whois(pid) else { continue };
+            if origin != 0 {
+                if let Some(o) = whois(origin).filter(|o| !o.info.name.is_empty()) {
+                    if info.name.is_empty() {
+                        // Nothing readable about the user of the socket:
+                        // the program it was made for stands in.
+                        programs.push((o.info, o.denied));
+                        continue;
+                    }
+                    info.origin = Some(Box::new(o.info));
                 }
-                info.origin = Some(Box::new(origin));
             }
+            programs.push((info, denied));
         }
-        (!info.name.is_empty()).then_some(info)
+        match programs.len() {
+            0 => Identity::Unknown,
+            _ if programs.iter().all(|(p, _)| p.program() == programs[0].0.program()) => {
+                let (info, denied) = programs.swap_remove(0);
+                if denied || info.name.is_empty() {
+                    Identity::Denied(info)
+                } else {
+                    Identity::Found(info)
+                }
+            }
+            _ => Identity::Ambiguous(programs.into_iter().map(|(p, _)| p).collect()),
+        }
+    }
+
+    pub fn identify(query: &Query) -> Identity {
+        let scanned_at = now_micros();
+        let found = candidates(&entries(query.network), query);
+        decide(&found, |pid| describe(pid, scanned_at))
     }
 
     /// The local address of a table entry: IPv4 when the socket carries
@@ -265,16 +481,15 @@ mod imp {
     }
 
     pub fn sockets_where(keep: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
-        use std::collections::HashMap;
         // One scan: a pid is looked up once, and cannot be reused by another
         // process within it in any way that matters.
+        let scanned_at = now_micros();
         let mut known: HashMap<u32, (String, String)> = HashMap::new();
         let mut describe_once = |pid: u32| -> (String, String) {
             known
                 .entry(pid)
                 .or_insert_with(|| {
-                    let info = describe(pid);
-                    (info.name, info.path)
+                    describe(pid, scanned_at).map(|d| (d.info.name, d.info.path)).unwrap_or_default()
                 })
                 .clone()
         };
@@ -294,26 +509,57 @@ mod imp {
         }
         out
     }
+
+    pub(super) fn holders(entries: &[Entry], want: SocketAddr) -> Vec<Entry> {
+        let want_ip = want.ip().to_canonical();
+        entries
+            .iter()
+            .filter(|e| e.port == want.port() && e.fport == 0)
+            .filter(|e| {
+                e.local_ip(want_ip.is_ipv4())
+                    .is_some_and(|have| have == want_ip || have.is_unspecified() || want_ip.is_unspecified())
+            })
+            .copied()
+            .collect()
+    }
+
+    pub fn tcp_port_holders(want: SocketAddr) -> Vec<PortHolder> {
+        let scanned_at = now_micros();
+        holders(&entries(Network::Tcp), want)
+            .into_iter()
+            .map(|e| PortHolder {
+                local: local_of(&e),
+                pid: e.pid,
+                name: describe(e.pid, scanned_at).map(|d| d.info.name).unwrap_or_default(),
+            })
+            .collect()
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::*;
 
-    pub fn lookup(_: Network, _: SocketAddr) -> Option<ProcessInfo> {
-        None
+    pub fn identify(_: &Query) -> Identity {
+        Identity::Unknown
     }
 
     pub fn sockets_where(_: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
         Vec::new()
     }
+
+    pub fn tcp_port_holders(_: SocketAddr) -> Vec<PortHolder> {
+        Vec::new()
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::imp::{pick, Entry};
+pub(crate) mod tests {
+    use super::imp::{candidates, decide, parse, Described, Entry};
     use super::*;
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::{AsRawFd, FromRawFd};
 
     fn me() -> (u32, String) {
         (std::process::id(), std::env::current_exe().unwrap().canonicalize().unwrap().display().to_string())
@@ -326,6 +572,11 @@ mod tests {
         assert_eq!(found.origin, None, "{what}: a socket this process made for itself");
         assert_eq!(std::fs::canonicalize(&found.path).unwrap().display().to_string(), path, "{what}");
         assert_eq!(found.name, path.rsplit('/').next().unwrap(), "{what}");
+        assert!(found.start.is_some_and(|s| s > 0), "{what}: start time known");
+    }
+
+    fn query(network: Network, local: SocketAddr, remote: Option<SocketAddr>) -> Query {
+        Query { network, local, remote }
     }
 
     // These read the real kernel table, so they also check the record offsets
@@ -367,29 +618,383 @@ mod tests {
             let s = UdpSocket::bind("127.0.0.1:0").unwrap();
             s.local_addr().unwrap().port()
         };
-        assert_eq!(lookup(Network::Udp, SocketAddr::new("127.0.0.1".parse().unwrap(), port)), None);
+        let at = SocketAddr::new("127.0.0.1".parse().unwrap(), port);
+        assert_eq!(identify(&query(Network::Udp, at, None)), Identity::Unknown);
+    }
+
+    /// 8.1: a socket on the same port but another address is not the owner,
+    /// and a connected socket is matched by its far end too.
+    #[test]
+    fn the_same_port_alone_is_not_enough() {
+        let bound = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = bound.local_addr().unwrap().port();
+        // The old lookup named this process: "the only socket on that port".
+        let elsewhere = SocketAddr::new("127.0.0.9".parse().unwrap(), port);
+        assert_eq!(identify(&query(Network::Udp, elsewhere, None)), Identity::Unknown);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        let local = client.local_addr().unwrap();
+        assert!(matches!(identify(&query(Network::Tcp, local, Some(server))), Identity::Found(_)));
+        let other_end: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(identify(&query(Network::Tcp, local, Some(other_end))), Identity::Unknown, "connected elsewhere");
+        // A listener's own port, with no connection on it: a listener is not
+        // a connection's source.
+        let idle = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(identify(&query(Network::Tcp, idle.local_addr().unwrap(), None)), Identity::Unknown, "a listener opens no connection");
+
+        // A UDP socket connected to one peer did not send to another.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let connected = UdpSocket::bind("127.0.0.1:0").unwrap();
+        connected.connect(peer.local_addr().unwrap()).unwrap();
+        let src = connected.local_addr().unwrap();
+        assert!(matches!(identify(&query(Network::Udp, src, Some(peer.local_addr().unwrap()))), Identity::Found(_)));
+        assert_eq!(identify(&query(Network::Udp, src, Some(other_end))), Identity::Unknown);
+    }
+
+    fn v4(ip: [u8; 4], port: u16, pid: u32) -> Entry {
+        Entry { port, v4: Some(Ipv4Addr::from(ip)), v6: None, fport: 0, fv4: Some(Ipv4Addr::UNSPECIFIED), fv6: None, pid, origin: 0 }
     }
 
     #[test]
     fn prefers_the_exact_address_then_the_wildcard() {
-        let v4 = |ip: [u8; 4], port, pid| Entry { port, v4: Some(Ipv4Addr::from(ip)), v6: None, pid, origin: 0 };
+        let mut connected = v4([10, 0, 0, 7], 9000, 8);
+        connected.fport = 443;
+        connected.fv4 = Some(Ipv4Addr::new(1, 1, 1, 1));
         let entries = [
             v4([0, 0, 0, 0], 5000, 1),
             v4([10, 0, 0, 2], 5000, 2),
             v4([10, 0, 0, 3], 6000, 3),
             v4([10, 0, 0, 4], 7000, 4),
             v4([10, 0, 0, 5], 7000, 5),
-            Entry { port: 8000, v4: None, v6: Some(Ipv6Addr::LOCALHOST), pid: 6, origin: 0 },
+            Entry { port: 8000, v4: None, v6: Some(Ipv6Addr::LOCALHOST), fport: 0, fv4: None, fv6: Some(Ipv6Addr::UNSPECIFIED), pid: 6, origin: 0 },
+            connected,
         ];
-        let at = |s: &str| pick(&entries, s.parse().unwrap()).map(|e| e.pid);
-        assert_eq!(at("10.0.0.2:5000"), Some(2));
-        assert_eq!(at("10.0.0.9:5000"), Some(1), "wildcard socket");
-        assert_eq!(at("10.0.0.9:6000"), Some(3), "only socket on that port");
-        assert_eq!(at("10.0.0.9:7000"), None, "two candidates, neither fits");
-        assert_eq!(at("[::ffff:10.0.0.2]:5000"), Some(2), "mapped address");
-        assert_eq!(at("127.0.0.1:8000"), None, "wrong family");
-        assert_eq!(at("[::1]:8000"), Some(6));
-        assert_eq!(at("10.0.0.2:9999"), None);
+        let at = |s: &str| {
+            let pids: Vec<u32> = candidates(&entries, &query(Network::Udp, s.parse().unwrap(), None)).iter().map(|e| e.pid).collect();
+            pids
+        };
+        assert_eq!(at("10.0.0.2:5000"), [2]);
+        assert_eq!(at("10.0.0.9:5000"), [1], "wildcard socket");
+        assert!(at("10.0.0.9:6000").is_empty(), "the only socket on the port, but bound elsewhere");
+        assert!(at("10.0.0.9:7000").is_empty(), "two candidates, neither fits");
+        assert_eq!(at("[::ffff:10.0.0.2]:5000"), [2], "mapped address");
+        assert!(at("127.0.0.1:8000").is_empty(), "wrong family");
+        assert_eq!(at("[::1]:8000"), [6]);
+        assert!(at("10.0.0.2:9999").is_empty());
+        // The far end.
+        let with = |remote: &str| candidates(&entries, &query(Network::Udp, "10.0.0.7:9000".parse().unwrap(), Some(remote.parse().unwrap()))).len();
+        assert_eq!(with("1.1.1.1:443"), 1);
+        assert_eq!(with("1.1.1.1:53"), 0);
+        assert_eq!(with("[::ffff:1.1.1.1]:443"), 1);
+        // A TCP connection comes only from a connected socket.
+        assert!(candidates(&entries, &query(Network::Tcp, "10.0.0.2:5000".parse().unwrap(), None)).is_empty());
+        assert_eq!(candidates(&entries, &query(Network::Tcp, "10.0.0.7:9000".parse().unwrap(), None)).len(), 1);
+    }
+
+    fn described(pid: u32, name: &str, path: &str) -> Option<Described> {
+        Some(Described {
+            info: ProcessInfo { pid, path: path.into(), name: name.into(), origin: None, start: Some(1) },
+            denied: false,
+        })
+    }
+
+    /// 8.2: sockets of one program agree; sockets of two programs do not,
+    /// and then nothing is guessed. 8.8: denied is its own answer.
+    #[test]
+    fn several_owners_of_one_port() {
+        let found = [v4([127, 0, 0, 1], 5000, 10), v4([127, 0, 0, 1], 5000, 11), v4([127, 0, 0, 1], 5000, 10)];
+        let same = |pid| described(pid, "app", "/Applications/App.app/Contents/MacOS/app");
+        match decide(&found, same) {
+            Identity::Found(info) => assert_eq!((info.pid, info.name.as_str()), (10, "app")),
+            other => panic!("{other:?}"),
+        }
+        let different = |pid| if pid == 10 { described(pid, "app", "/a/app") } else { described(pid, "other", "/b/other") };
+        match decide(&found, different) {
+            Identity::Ambiguous(all) => {
+                let labels: Vec<String> = all.iter().map(ProcessInfo::label).collect();
+                assert_eq!(labels, ["app (10)", "other (11)"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A candidate whose process is gone (or whose pid was reused since
+        // the scan) drops out.
+        let gone = |pid| if pid == 11 { None } else { described(pid, "app", "/a/app") };
+        assert!(matches!(decide(&found, gone), Identity::Found(info) if info.pid == 10));
+        assert_eq!(decide(&found, |_| None), Identity::Unknown);
+        assert_eq!(decide(&[], |_| described(1, "x", "/x")), Identity::Unknown);
+        // Another user's process without root: its short name at most.
+        let denied = |pid| Some(Described { info: ProcessInfo { pid, path: String::new(), name: "nobodyd".into(), origin: None, start: None }, denied: true });
+        assert!(matches!(decide(&found[..1], denied), Identity::Denied(info) if info.name == "nobodyd"));
+        let nothing = |pid| Some(Described { info: ProcessInfo { pid, path: String::new(), name: String::new(), origin: None, start: None }, denied: false });
+        assert!(matches!(decide(&found[..1], nothing), Identity::Denied(info) if info.pid == 10));
+    }
+
+    /// 8.9: a socket a system helper opened for an app names both: the
+    /// helper (the process using it) and the app it was opened for. The
+    /// record is built by hand the way the kernel lays it out for a
+    /// delegated socket (`so_e_pid` set to the app); doing it for real needs
+    /// a privilege only system helpers have.
+    #[test]
+    fn a_delegated_socket_names_the_helper_and_the_app() {
+        let inpcb = |port: u16| {
+            let mut rec = vec![0u8; 104];
+            rec[0..4].copy_from_slice(&104u32.to_ne_bytes());
+            rec[4..8].copy_from_slice(&imp::XSO_INPCB.to_ne_bytes());
+            rec[imp::INP_LPORT..imp::INP_LPORT + 2].copy_from_slice(&port.to_be_bytes());
+            rec[imp::INP_FPORT..imp::INP_FPORT + 2].copy_from_slice(&443u16.to_be_bytes());
+            rec[imp::INP_VFLAG] = imp::INP_IPV4;
+            rec[imp::INP_LADDR + 12..imp::INP_LADDR + 16].copy_from_slice(&[192, 168, 1, 20]);
+            rec[imp::INP_FADDR + 12..imp::INP_FADDR + 16].copy_from_slice(&[17, 253, 144, 10]);
+            rec
+        };
+        let socket = |last: u32, effective: u32| {
+            let mut rec = vec![0u8; 80];
+            rec[0..4].copy_from_slice(&80u32.to_ne_bytes());
+            rec[4..8].copy_from_slice(&imp::XSO_SOCKET.to_ne_bytes());
+            rec[imp::SO_LAST_PID..imp::SO_LAST_PID + 4].copy_from_slice(&last.to_ne_bytes());
+            rec[imp::SO_E_PID..imp::SO_E_PID + 4].copy_from_slice(&effective.to_ne_bytes());
+            rec
+        };
+        let mut buf = vec![0u8; 24];
+        buf[0..4].copy_from_slice(&24u32.to_ne_bytes());
+        buf.extend(inpcb(50000));
+        buf.extend(socket(300, 700)); // WebKit networking (300) for the app (700)
+        buf.extend(inpcb(50001));
+        buf.extend(socket(701, 0)); // an ordinary socket
+        buf.extend(vec![0u8; 24]);
+        let entries = parse(&buf);
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].pid, entries[0].origin, entries[0].fport), (300, 700, 443));
+        assert_eq!((entries[1].pid, entries[1].origin), (701, 0));
+
+        let q = query(Network::Tcp, "192.168.1.20:50000".parse().unwrap(), Some("17.253.144.10:443".parse().unwrap()));
+        let names = |pid| match pid {
+            300 => described(pid, "com.apple.WebKit.Networking", "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking"),
+            700 => described(pid, "Skydive", "/Applications/Skydive.app/Contents/MacOS/Skydive"),
+            _ => None,
+        };
+        match decide(&candidates(&entries, &q), names) {
+            Identity::Found(info) => {
+                assert_eq!(info.name, "com.apple.WebKit.Networking");
+                assert_eq!(info.origin.unwrap().name, "Skydive");
+            }
+            other => panic!("{other:?}"),
+        }
+        // When the helper cannot be named, the app it worked for stands in.
+        let only_app = |pid| if pid == 700 { described(pid, "Skydive", "/Applications/Skydive.app/Contents/MacOS/Skydive") } else {
+            Some(Described { info: ProcessInfo { pid, path: String::new(), name: String::new(), origin: None, start: None }, denied: true })
+        };
+        assert!(matches!(decide(&candidates(&entries, &q), only_app), Identity::Found(info) if info.name == "Skydive"));
+    }
+
+    /// 8.7: a pid whose process started after the table was read belongs to
+    /// a new process; the socket's owner is gone.
+    #[test]
+    fn a_reused_pid_is_not_taken_for_the_old_process() {
+        let pid = std::process::id();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let mine = imp::describe(pid, now).expect("this process started before now");
+        assert!(mine.info.start.unwrap() < now && !mine.denied);
+        assert_eq!(imp::describe(pid, 1_000_000), None, "a table read in 1970 cannot have held this process's socket");
+        // A process that exited is not described at all.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(imp::describe(gone, now + 60_000_000), None);
+    }
+
+    /// `socket(2)` + `SO_REUSEPORT` + `bind(2)`, which std cannot do.
+    pub(crate) fn reuseport_udp(at: SocketAddr) -> UdpSocket {
+        let SocketAddr::V4(at) = at else { panic!("IPv4 only") };
+        // SAFETY: plain socket calls on a descriptor this function owns.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            assert!(fd >= 0);
+            let one: libc::c_int = 1;
+            let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            assert_eq!(libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, (&one as *const libc::c_int).cast(), size), 0);
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = at.port().to_be();
+            addr.sin_addr.s_addr = u32::from(*at.ip()).to_be();
+            let rc = libc::bind(fd, (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t);
+            assert_eq!(rc, 0, "bind {at}: {}", std::io::Error::last_os_error());
+            UdpSocket::from_raw_fd(fd)
+        }
+    }
+
+    /// Runs as a child process of the test below: holds a UDP socket on the
+    /// port it is given, with `SO_REUSEPORT`, until its stdin closes.
+    #[test]
+    #[ignore]
+    fn helper_hold_udp_port() {
+        let Ok(at) = std::env::var("FERRY_TEST_HOLD_UDP") else { return };
+        let socket = reuseport_udp(at.parse().unwrap());
+        let _ = socket.local_addr();
+        println!("READY");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    /// Another process holding `at` with `SO_REUSEPORT`, running `exe` (a
+    /// copy of the test binary under another name, or the binary itself).
+    pub(crate) struct Holder {
+        child: std::process::Child,
+        pub pid: u32,
+    }
+
+    impl Holder {
+        pub(crate) fn start(exe: &std::path::Path, at: SocketAddr) -> Holder {
+            let mut child = std::process::Command::new(exe)
+                .args(["--exact", "process::tests::helper_hold_udp_port", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("FERRY_TEST_HOLD_UDP", at.to_string())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            loop {
+                match lines.next() {
+                    Some(Ok(line)) if line.contains("READY") => break,
+                    Some(Ok(_)) => continue,
+                    other => panic!("helper did not start: {other:?}"),
+                }
+            }
+            let pid = child.id();
+            Holder { child, pid }
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A copy of the test binary under another name in the temporary
+    /// directory: a "different program" for the kernel. Removed on drop.
+    pub(crate) struct OtherProgram(pub std::path::PathBuf);
+
+    impl OtherProgram {
+        pub(crate) fn new() -> OtherProgram {
+            let dir = std::env::temp_dir().join(format!("ferry-other-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("ferry-other-program");
+            std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+            OtherProgram(path)
+        }
+    }
+
+    impl Drop for OtherProgram {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// 8.2 with real sockets: two sockets of this process on one port agree;
+    /// a second process of the same program agrees too; a different program
+    /// on the same port makes the answer ambiguous, listing both.
+    #[test]
+    fn a_shared_port_is_ambiguous_only_between_different_programs() {
+        let first = reuseport_udp("127.0.0.1:0".parse().unwrap());
+        let at = first.local_addr().unwrap();
+        let _second = reuseport_udp(at);
+        let q = query(Network::Udp, at, None);
+        assert!(matches!(identify(&q), Identity::Found(info) if info.pid == std::process::id()), "two sockets, one process");
+
+        let same_program = Holder::start(&std::env::current_exe().unwrap(), at);
+        match identify(&q) {
+            Identity::Found(info) => assert!([std::process::id(), same_program.pid].contains(&info.pid)),
+            other => panic!("one program in two processes: {other:?}"),
+        }
+        drop(same_program);
+
+        let other = OtherProgram::new();
+        let holder = Holder::start(&other.0, at);
+        match identify(&q) {
+            Identity::Ambiguous(all) => {
+                let mut pids: Vec<u32> = all.iter().map(|p| p.pid).collect();
+                pids.sort_unstable();
+                let mut want = vec![std::process::id(), holder.pid];
+                want.sort_unstable();
+                assert_eq!(pids, want);
+                assert!(all.iter().any(|p| p.name == "ferry-other-program"), "{all:?}");
+            }
+            other => panic!("two programs: {other:?}"),
+        }
+        assert_eq!(lookup(Network::Udp, at), None, "no guess");
+        drop(holder);
+        assert!(matches!(identify(&q), Identity::Found(info) if info.pid == std::process::id()), "the other one left");
+    }
+
+    /// A socket made by this process and used by a child it handed the
+    /// descriptor to. Shows what the kernel itself records about such a
+    /// hand-over (no delegation privilege involved): the process that used
+    /// the socket last is the one reported.
+    #[test]
+    fn a_socket_handed_to_a_child_is_reported_for_the_process_using_it() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = socket.local_addr().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        // Connected, so that the child's plain write is a send on it.
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        let fd = socket.as_raw_fd();
+        // SAFETY: clearing close-on-exec on a descriptor this test owns.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        // The child sends one packet on the inherited descriptor, then waits.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf x >&{fd}; read line")])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: as above, back to close-on-exec.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let mut buf = [0u8; 8];
+        assert_eq!(peer.recv(&mut buf).unwrap(), 1, "the child's packet arrived");
+        let q = query(Network::Udp, at, Some(peer.local_addr().unwrap()));
+        match identify(&q) {
+            Identity::Found(info) => {
+                assert_eq!(info.pid, child.id(), "the last user of the socket: {info:?}");
+                // Whether the creator shows up as the origin is the kernel's
+                // business (it does only for delegated sockets); either way
+                // the rules see the program that sent.
+                assert!(info.origin.is_none() || info.origin.as_ref().unwrap().pid == std::process::id(), "{info:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        // The last user is gone: its pid names nobody, and nobody else is
+        // named in its place.
+        assert_eq!(identify(&q), Identity::Unknown);
+        // Used again here, it is this process's again.
+        socket.send(b"y").unwrap();
+        assert!(matches!(identify(&q), Identity::Found(info) if info.pid == std::process::id()));
+    }
+
+    #[test]
+    fn finds_what_holds_a_tcp_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let held = tcp_port_holders(at);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].pid, std::process::id());
+        assert_eq!(tcp_port_holders(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), at.port())).len(), 1, "a wildcard bind overlaps");
+        assert!(tcp_port_holders(SocketAddr::new("127.0.0.9".parse().unwrap(), at.port())).is_empty(), "another address does not");
+        // A connection on that port does not hold it; the listener gone, nothing does.
+        let _c = TcpStream::connect(at).unwrap();
+        drop(listener);
+        assert!(tcp_port_holders(at).is_empty());
     }
 
     #[test]

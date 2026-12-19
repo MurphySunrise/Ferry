@@ -242,6 +242,31 @@ const rules = [];
   rules.push({ type: 'MATCH', payload: '', proxy: '漏网之鱼' });
 }
 
+// ---- proxy providers of the active profile, as /ferry/providers reports them
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+const ahead = (ms) => new Date(Date.now() + ms).toISOString();
+const providers = [
+  {
+    name: '机场节点', type: 'http', url: 'https://sub.example.com/nodes?token=mock', interval: 3600, source: 'cache',
+    updatedAt: ago(40 * 60e3), nodes: nodeNames.slice(0, 12), usable: 12, unavailable: [], loadError: null,
+    lastAttempt: ago(40 * 60e3), lastError: null, updating: false, nextUpdate: ahead(20 * 60e3),
+    healthCheck: { url: 'https://www.gstatic.com/generate_204', interval: 300, lazy: true, expectedStatus: '204', lastRun: ago(3 * 60e3) },
+  },
+  {
+    name: '备用节点集', type: 'http', url: 'https://backup.example.net/provider.yaml', interval: 86400, source: 'none',
+    updatedAt: null, nodes: [], usable: 0, unavailable: [],
+    loadError: '首次下载失败：直连下载失败（服务器返回 404 Not Found），经代理下载也失败（服务器返回 404 Not Found）',
+    lastAttempt: ago(5 * 60e3), lastError: '下载失败：直连下载失败（服务器返回 404 Not Found）', updating: false, nextUpdate: ahead(4 * 60e3),
+    healthCheck: null,
+  },
+  {
+    name: '自建', type: 'inline', url: null, interval: 0, source: 'inline', updatedAt: null,
+    nodes: ['香港 Hy2 01', '日本 Tuic 01'], usable: 0,
+    unavailable: [{ name: '香港 Hy2 01', reason: unavailable['香港 Hy2 01'] }, { name: '日本 Tuic 01', reason: unavailable['日本 Tuic 01'] }],
+    loadError: null, lastAttempt: null, lastError: null, updating: false, nextUpdate: null, healthCheck: null,
+  },
+];
+
 let profiles = [
   { id: 'p1', name: '主力订阅', url: 'https://sub.example.com/api/v1/client/subscribe?token=mock', updatedAt: new Date(Date.now() - 3 * 3600e3).toISOString(), nodeCount: nodeNames.length, active: true, updateIntervalHours: 12, usage: { upload: 3.2 * 2 ** 30, download: 61.5 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 41 * 86400 } },
   { id: 'p2', name: '备用线路', url: 'https://backup.example.net/link/mock', updatedAt: new Date(Date.now() - 6 * 86400e3).toISOString(), nodeCount: 18, active: false, usage: { upload: 1.1 * 2 ** 30, download: 46.8 * 2 ** 30, total: 50 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 5 * 86400 } },
@@ -261,6 +286,44 @@ const customProblems = () => [
     return problem ? [`${l}（${problem}，命中的连接会被拒绝）`] : [];
   }),
 ];
+// The profile's `listeners:` as the core reports them, one of each state.
+const LISTENERS_AT = new Date().toISOString();
+const listenerSpecs = [
+  { name: '办公', type: 'mixed', listen: '', port: 18101, proxy: '节点选择', users: 1, udp: true, warnings: [] },
+  { name: '局域网共享', type: 'socks', listen: '0.0.0.0', port: 18102, proxy: null, users: 0, udp: true, warnings: [] },
+  { name: '仅 HTTP', type: 'http', listen: '', port: 7890, proxy: 'AI 服务', users: 0, udp: false, warnings: [] },
+  { name: '旧节点', type: 'mixed', listen: '', port: 18104, proxy: '香港 03', users: 0, udp: true, warnings: [], problem: '没有名为 香港 03 的节点或代理组' },
+  { name: '透明代理', type: 'tproxy', listen: '', port: 18105, proxy: null, users: 0, udp: true, warnings: [], unsupported: '暂不支持 tproxy 类型的监听器，只支持 http、socks、mixed' },
+];
+const listenerSwitch = {}; // name -> true | false (the user's choice)
+let listeners = [];
+function computeListeners() {
+  const lan = !!configs['allow-lan'];
+  listeners = listenerSpecs.map((spec, i) => {
+    const byUser = listenerSwitch[spec.name] ?? null;
+    const enabled = byUser ?? true;
+    const warnings = [...spec.warnings];
+    let ip = '127.0.0.1';
+    if (spec.listen && spec.listen !== '127.0.0.1') {
+      if (lan) ip = spec.listen;
+      else warnings.push(`配置要监听 ${spec.listen}，但「允许局域网连接」没有打开，所以只监听本机地址 127.0.0.1`);
+      if (lan && !spec.users) warnings.push(`监听在 ${spec.listen} 上且没有设置用户名和密码：局域网里的任何设备都能通过它上网`);
+    }
+    const base = {
+      name: spec.name, type: spec.type, listen: spec.listen, port: spec.port, address: null, proxy: spec.proxy, users: spec.users,
+      udp: spec.type !== 'http' && spec.udp, enabled, enabledByUser: byUser, state: 'running', error: null, warnings,
+      since: null, instance: null, connections: 0, proxyProblem: null,
+    };
+    if (spec.unsupported) return { ...base, state: 'unsupported', error: spec.unsupported, warnings: spec.warnings };
+    if (!enabled) return { ...base, state: 'disabled', error: '已停用', warnings: spec.warnings };
+    if (spec.port === configs['mixed-port']) return { ...base, state: 'conflict', error: `端口 ${spec.port} 是混合端口，已被占用` };
+    return {
+      ...base, address: `${ip}:${spec.port}`, since: LISTENERS_AT, instance: i + 1, proxyProblem: spec.problem || null,
+      connections: connections.filter((c) => c.metadata.inboundName === spec.name).length,
+    };
+  });
+  return listeners;
+}
 let connections = [];
 const totals = { up: 0, down: 0 };
 const traffic = { up: 0, down: 0 };
@@ -269,13 +332,27 @@ function resolveChain(name) {
   const r = route(name);
   return r.failure ? null : r.chain; // leaf first, like Clash
 }
+/** Who is behind a connection, with the states the core reports (8.8). */
+function processFields() {
+  const name = pick(processes);
+  const none = { process: '', processPath: '', processOrigin: '', processCandidates: [] };
+  if (name) return { ...none, process: name, processState: 'ok' };
+  const roll = Math.random();
+  if (roll < 0.45) return { ...none, processState: 'unknown' };
+  if (roll < 0.75) return { ...none, processState: 'ambiguous', processCandidates: ['Discord Helper (5112)', 'node (6230)'] };
+  if (roll < 0.9) return { ...none, process: 'mDNSResponder', processState: 'denied' };
+  return { ...none, processState: 'skipped' };
+}
 function newConnection() {
   const host = pick(hosts);
   const udp = Math.random() < 0.15;
   const direct = /bilibili|taobao|icloud/.test(host);
   const viaTun = runtime.tun.running;
-  const chains = direct ? ['DIRECT'] : resolveChain(/openai/.test(host) ? 'AI 服务' : /netflix|ytimg/.test(host) ? '流媒体' : '节点选择');
+  const viaListener = !viaTun && Math.random() < 0.15 ? listeners.find((l) => l.state === 'running' && l.proxy && !l.proxyProblem) : null;
+  const chains = viaListener ? resolveChain(viaListener.proxy)
+    : direct ? ['DIRECT'] : resolveChain(/openai/.test(host) ? 'AI 服务' : /netflix|ytimg/.test(host) ? '流媒体' : '节点选择');
   if (!chains) return null; // refused: never shows up as a connection
+  const listenerFields = viaListener ? { inboundName: viaListener.name, specialProxy: viaListener.proxy } : { inboundName: '', specialProxy: '' };
   return {
     id: randomUUID(),
     metadata: {
@@ -286,19 +363,20 @@ function newConnection() {
       destinationIP: direct ? `${randInt(1, 223)}.${randInt(0, 255)}.${randInt(0, 255)}.${randInt(1, 254)}` : '',
       destinationPort: udp ? '443' : pick(['443', '443', '443', '80']),
       host,
-      process: pick(processes),
-      processPath: '',
-      processOrigin: '',
+      ...processFields(),
+      ...listenerFields,
       sniffHost: '',
     },
     upload: 0,
     download: 0,
     start: new Date().toISOString(),
     chains,
-    rule: direct ? 'GEOIP' : 'DOMAIN-SUFFIX',
-    rulePayload: direct ? 'CN' : host.split('.').slice(-2).join('.'),
+    rule: viaListener ? 'Listener' : direct ? 'GEOIP' : 'DOMAIN-SUFFIX',
+    rulePayload: viaListener ? viaListener.name : direct ? 'CN' : host.split('.').slice(-2).join('.'),
+    association: udp ? randomUUID() : null,
   };
 }
+computeListeners();
 for (let i = 0; i < 14; i++) connections.push(newConnection());
 connections = connections.filter(Boolean);
 
@@ -733,6 +811,20 @@ async function handle(req, res) {
       g.onFailureFrom = 'user';
       return send(res, 204);
     }
+    if (sub === 'GET /listeners') {
+      if (blocked() || runtime.config === 'none') return send(res, 200, { listeners: [], warnings: [], allowLan: !!configs['allow-lan'], mixedPort: configs['mixed-port'] });
+      return send(res, 200, { listeners: computeListeners(), warnings: [], allowLan: !!configs['allow-lan'], mixedPort: configs['mixed-port'] });
+    }
+    if (method === 'PUT' && seg[1] === 'listeners' && seg.length === 3) {
+      const spec = blocked() || runtime.config === 'none' ? null : listenerSpecs.find((l) => l.name === seg[2]);
+      if (!spec) return fail(res, 404, `当前配置里没有名为 ${seg[2]} 的监听器`);
+      const { enable } = await readJson(req);
+      if (enable === null || enable === undefined) delete listenerSwitch[spec.name];
+      else listenerSwitch[spec.name] = !!enable;
+      if (enable === false) connections = connections.filter((c) => c.metadata.inboundName !== spec.name);
+      await later(150);
+      return send(res, 200, { listeners: computeListeners(), warnings: [], allowLan: !!configs['allow-lan'], mixedPort: configs['mixed-port'] });
+    }
     if (sub === 'PUT /autoupdate') {
       runtime.autoUpdate = !!(await readJson(req)).enable;
       return send(res, 204);
@@ -768,6 +860,33 @@ async function handle(req, res) {
       customRules = ((await readJson(req)).rules || []).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
       if (blocked()) return fail(res, 400, `规则已保存，但当前没有可用的配置，它们还没有生效：${BLOCKED_REASON}`);
       return send(res, 200, { skipped: customProblems() });
+    }
+    if (sub === 'GET /providers') return send(res, 200, { providers: blocked() || runtime.config === 'none' ? [] : providers });
+    if (seg[1] === 'providers' && seg[2] && method === 'POST') {
+      const provider = providers.find((p) => p.name === decodeURIComponent(seg[2]));
+      if (!provider) return fail(res, 404, `没有名为 ${decodeURIComponent(seg[2])} 的节点集`);
+      if (seg[3] === 'update') {
+        if (provider.type !== 'http') return fail(res, 400, `节点集 ${provider.name} 不是从网上下载的（${provider.type}），不需要更新`);
+        await later(800);
+        provider.lastAttempt = new Date().toISOString();
+        if (!provider.usable) {
+          provider.lastError = '更新失败，继续使用原来的节点：直连下载失败（服务器返回 404 Not Found）';
+          return fail(res, 400, provider.lastError);
+        }
+        provider.updatedAt = provider.lastAttempt;
+        provider.lastError = null;
+        provider.nextUpdate = ahead(provider.interval * 1000);
+        return send(res, 200, { message: `已更新，${provider.usable} 个节点可用`, provider });
+      }
+      if (seg[3] === 'healthcheck') {
+        await later(600);
+        const delays = {};
+        for (const name of provider.nodes) {
+          if (proxies[name] && !proxies[name].dead) delays[name] = Math.round(proxies[name].base * rand(0.8, 1.4));
+        }
+        if (provider.healthCheck) provider.healthCheck.lastRun = new Date().toISOString();
+        return send(res, 200, { delays });
+      }
     }
     if (sub === 'GET /profiles') return send(res, 200, profiles);
     if (sub === 'POST /profiles') {

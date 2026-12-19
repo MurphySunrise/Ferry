@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ferry_common::Session;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
 pub struct Conn {
@@ -21,7 +21,13 @@ pub struct Conn {
     pub rule_payload: String,
     pub upload: AtomicU64,
     pub download: AtomicU64,
+    /// For one destination of a UDP association: the association it belongs
+    /// to. A UDP socket that talks to several destinations is listed once
+    /// per destination, each with its own route and byte counts.
+    pub association: Option<Uuid>,
     close: watch::Sender<bool>,
+    /// Woken when this entry is closed, for whoever has to drop it.
+    on_close: Option<Arc<Notify>>,
     stats: Arc<Stats>,
 }
 
@@ -43,7 +49,12 @@ impl Conn {
     }
 
     pub fn close(&self) {
-        let _ = self.close.send(true);
+        // `send` would drop the value when nobody is waiting yet (a UDP
+        // entry never waits): the close would be lost.
+        self.close.send_replace(true);
+        if let Some(notify) = &self.on_close {
+            notify.notify_one();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -82,6 +93,32 @@ impl Stats {
         rule: String,
         rule_payload: String,
     ) -> ConnGuard {
+        self.track_entry(session, chains, rule, rule_payload, None, None)
+    }
+
+    /// Lists one destination of a UDP association. `on_close` is woken when
+    /// the entry is closed (from the API, or because its route changed).
+    pub fn track_flow(
+        self: &Arc<Self>,
+        session: Session,
+        chains: Vec<String>,
+        rule: String,
+        rule_payload: String,
+        association: Uuid,
+        on_close: Arc<Notify>,
+    ) -> ConnGuard {
+        self.track_entry(session, chains, rule, rule_payload, Some(association), Some(on_close))
+    }
+
+    fn track_entry(
+        self: &Arc<Self>,
+        session: Session,
+        chains: Vec<String>,
+        rule: String,
+        rule_payload: String,
+        association: Option<Uuid>,
+        on_close: Option<Arc<Notify>>,
+    ) -> ConnGuard {
         let host = session
             .target
             .domain_str()
@@ -98,7 +135,9 @@ impl Stats {
             rule_payload,
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
+            association,
             close: watch::channel(false).0,
+            on_close,
             stats: self.clone(),
         });
         self.conns.lock().insert(conn.id, conn.clone());
@@ -113,6 +152,18 @@ impl Stats {
 
     pub fn count(&self) -> usize {
         self.conns.lock().len()
+    }
+
+    /// How many entries `predicate` says yes to.
+    pub fn count_where(&self, predicate: impl Fn(&Conn) -> bool) -> usize {
+        self.conns.lock().values().filter(|c| predicate(c)).count()
+    }
+
+    /// Bytes that reached an application without belonging to any listed
+    /// entry (a reply from an address nothing was sent to). They still
+    /// count in the totals.
+    pub fn add_unattributed_download(&self, n: usize) {
+        self.download_total.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     pub fn close(&self, id: &Uuid) -> bool {
@@ -132,7 +183,9 @@ impl Stats {
     }
 
     pub fn close_where(&self, predicate: impl Fn(&Conn) -> bool) {
-        for c in self.conns.lock().values().filter(|c| predicate(c)) {
+        let chosen: Vec<Arc<Conn>> = self.conns.lock().values().filter(|c| predicate(c)).cloned().collect();
+        // Outside the table's lock: closing wakes the owners of the entries.
+        for c in chosen {
             c.close();
         }
     }

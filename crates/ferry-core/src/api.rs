@@ -74,10 +74,14 @@ pub fn router(core: App) -> Router {
         .route("/ferry/autoupdate", put(set_auto_update))
         .route("/ferry/rules", get(get_custom_rules).put(set_custom_rules))
         .route("/ferry/groups/{name}/failure", put(set_group_failure))
+        .route("/ferry/listeners", get(get_listeners))
+        .route("/ferry/listeners/{name}", put(set_listener))
         .route("/ferry/profiles", get(list_profiles).post(import_profile))
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
         .route("/ferry/profiles/{id}/update", axum::routing::post(update_profile))
+        // Proxy providers: Clash's /providers/proxies and /ferry/providers.
+        .merge(crate::providers::routes())
         // The default limit is 2 MB; a profile with its rules inline can be
         // several times that when imported as a file.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -442,6 +446,18 @@ fn connections_json(core: &Core) -> Value {
                     "processPath": c.session.process_path.clone().unwrap_or_default(),
                     "processOrigin": c.session.process_origin.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
                     "sniffHost": c.session.sniffed_host.clone().unwrap_or_default(),
+                    // Ferry extensions. `processState`: `ok`, `unknown` (no
+                    // socket matched), `ambiguous` (sockets of several
+                    // programs matched; `processCandidates` lists them, and
+                    // program rules match none), `denied` (another user's
+                    // process, without root) or `skipped` (not looked up).
+                    "processState": c.session.process_state.as_str(),
+                    "processCandidates": match &c.session.process_state {
+                        ferry_common::ProcessState::Ambiguous(all) => all.clone(),
+                        _ => Vec::new(),
+                    },
+                    "inboundName": c.session.inbound_name.clone().unwrap_or_default(),
+                    "specialProxy": c.session.special_proxy.clone().unwrap_or_default(),
                 },
                 "upload": c.upload.load(std::sync::atomic::Ordering::Relaxed),
                 "download": c.download.load(std::sync::atomic::Ordering::Relaxed),
@@ -449,6 +465,9 @@ fn connections_json(core: &Core) -> Value {
                 "chains": c.chains,
                 "rule": c.rule,
                 "rulePayload": c.rule_payload,
+                // Ferry extension: the UDP association this destination
+                // belongs to; one association is listed once per destination.
+                "association": c.association.map(|id| id.to_string()),
             })
         })
         .collect();
@@ -727,6 +746,23 @@ async fn activate_profile(State(core): State<App>, Path(id): Path<String>) -> Ap
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------- listeners
+
+async fn get_listeners(State(core): State<App>) -> Json<Value> {
+    Json(core.listeners_json())
+}
+
+#[derive(Deserialize)]
+struct ListenerBody {
+    /// `true` or `false`; `null` goes back to what the profile says.
+    enable: Option<bool>,
+}
+
+async fn set_listener(State(core): State<App>, Path(name): Path<String>, Json(body): Json<ListenerBody>) -> ApiResult<Json<Value>> {
+    core.set_listener_enabled(&name, body.enable).await?;
+    Ok(Json(core.listeners_json()))
+}
+
 async fn delete_profile(State(core): State<App>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     core.delete_profile(&id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -900,6 +936,56 @@ mod tests {
         let Json(body) = status(State(core.clone())).await;
         assert_eq!((body["tun"]["strict"]["enabled"].as_bool(), body["tun"]["strict"]["inEffect"].as_bool()), (Some(true), Some(false)));
         assert_eq!(core.settings().strict_apps, ["zoom.us"], "kept across a restart");
+        core.shutdown().await;
+    }
+
+    /// 8.8 and the listener routes: how the program was (not) found is in
+    /// every connection, and listeners can be listed and switched.
+    #[tokio::test]
+    async fn connections_carry_the_process_state_and_listeners_have_routes() {
+        use crate::core::testing::{start, TempDir};
+        use ferry_common::{InboundKind, Network, ProcessState, Session, Target};
+
+        let dir = TempDir::new("api-listeners");
+        let core = start(&dir, json!({})).await;
+        let mut session = Session::new(Network::Udp, InboundKind::Socks5, "127.0.0.1:5000".parse().unwrap(), Target::from_host_port("9.9.9.9", 53));
+        session.process_state = ProcessState::Ambiguous(vec!["a (1)".into(), "b (2)".into()]);
+        session.inbound_name = Some("work".into());
+        session.special_proxy = Some("Office".into());
+        let association = uuid::Uuid::new_v4();
+        let _entry = core.stats.track_flow(session, vec!["DIRECT".into()], "Listener".into(), "work".into(), association, Arc::new(tokio::sync::Notify::new()));
+        let mut plain = Session::new(Network::Tcp, InboundKind::Http, "127.0.0.1:5001".parse().unwrap(), Target::domain("a.test", 443));
+        plain.process_state = ProcessState::Denied;
+        plain.process = Some("nobodyd".into());
+        let _plain = core.stats.track(plain, vec!["DIRECT".into()], "Match".into(), String::new());
+        let body = connections_json(&core);
+        let all = body["connections"].as_array().unwrap();
+        let udp = all.iter().find(|c| c["metadata"]["network"] == "udp").unwrap();
+        assert_eq!(udp["metadata"]["processState"], json!("ambiguous"));
+        assert_eq!(udp["metadata"]["processCandidates"], json!(["a (1)", "b (2)"]));
+        assert_eq!((udp["metadata"]["inboundName"].as_str(), udp["metadata"]["specialProxy"].as_str()), (Some("work"), Some("Office")));
+        assert_eq!(udp["association"], json!(association.to_string()));
+        let tcp = all.iter().find(|c| c["metadata"]["network"] == "tcp").unwrap();
+        assert_eq!((tcp["metadata"]["processState"].as_str(), tcp["metadata"]["process"].as_str()), (Some("denied"), Some("nobodyd")));
+        assert_eq!(tcp["metadata"]["processCandidates"], json!([]));
+        assert!(tcp["association"].is_null());
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let yaml = format!("proxy-groups:\n  - {{name: OPEN, type: select, proxies: [DIRECT]}}\nlisteners:\n  - {{name: work, type: http, port: {port}, proxy: OPEN}}\nrules:\n  - MATCH,REJECT\n");
+        core.import_profile(None, None, Some(yaml)).await.unwrap();
+        core.sync_listeners().await;
+        let Json(list) = get_listeners(State(core.clone())).await;
+        assert_eq!(list["listeners"][0]["state"], json!("running"), "{list}");
+        assert_eq!(list["listeners"][0]["type"], json!("http"));
+        assert_eq!(list["mixedPort"], json!(core.mixed_port()));
+        let off: ListenerBody = serde_json::from_value(json!({ "enable": false })).unwrap();
+        let Json(list) = set_listener(State(core.clone()), Path("work".into()), Json(off)).await.ok().unwrap();
+        assert_eq!(list["listeners"][0]["state"], json!("disabled"));
+        let back: ListenerBody = serde_json::from_value(json!({ "enable": null })).unwrap();
+        let Json(list) = set_listener(State(core.clone()), Path("work".into()), Json(back)).await.ok().unwrap();
+        assert_eq!((list["listeners"][0]["state"].as_str(), list["listeners"][0]["enabledByUser"].is_null()), (Some("running"), true));
+        let missing = ListenerBody { enable: Some(true) };
+        assert_eq!(set_listener(State(core.clone()), Path("nope".into()), Json(missing)).await.err().unwrap().0, StatusCode::NOT_FOUND);
         core.shutdown().await;
     }
 }

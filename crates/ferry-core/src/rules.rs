@@ -6,12 +6,82 @@
 //! hash indexes that return the *lowest rule number* that matches, and all
 //! DOMAIN-KEYWORD rules are compiled into one Aho-Corasick automaton that
 //! finds every keyword in a single pass over the name. Everything else
-//! (regex, GeoIP, ports, rule sets, MATCH) stays in an ordered "slow" list
-//! that is scanned only up to the best indexed hit. The result is identical
-//! to a linear scan.
+//! (regex, GeoIP, GEOSITE, ports, programs, rule sets, logical rules,
+//! SUB-RULE, MATCH) stays in an ordered "slow" list that is scanned only up
+//! to the best indexed hit. The result is identical to a linear scan.
+//!
+//! Logical rules (`AND`, `OR`, `NOT`, nested to any depth, mihomo syntax
+//! `AND,((DOMAIN,a.com),(NETWORK,UDP)),PROXY`) and `SUB-RULE` go to the slow
+//! list, with one refinement: an `AND` with a DOMAIN, DOMAIN-SUFFIX or
+//! DOMAIN-KEYWORD condition, an `OR` made only of such conditions, and a
+//! SUB-RULE whose condition is one of those, can only match names that the
+//! domain condition matches. They are filed under that domain in a second
+//! set of indexes ("gates") and evaluated only for names that hit the gate,
+//! so a profile full of `AND,((DOMAIN-SUFFIX,x),(NETWORK,UDP)),...` does not
+//! turn every lookup into a scan of all of them.
+//!
+//! `SUB-RULE,(condition),name`: when the condition matches, the rules of
+//! `sub-rules: name:` are tried in order; the first that matches decides
+//! (it may be a SUB-RULE itself). When none does, matching goes on after the
+//! SUB-RULE line, as in mihomo. Lists that refer back to themselves are
+//! refused when the profile is loaded.
+//!
+//! ## `no-resolve` and lazy resolution
+//!
+//! A rule that needs the destination IP and does not say `no-resolve` makes
+//! the router resolve a domain, but only when no earlier rule decided the
+//! connection (`wants_ip`). After resolving, rules placed before the first
+//! such rule do not see the IP if they say `no-resolve` (Clash semantics).
+//! Inside a logical rule each condition carries its own `no-resolve`; a
+//! `no-resolve` written after the whole logical rule applies to all of its
+//! conditions. A logical rule that needs the IP is not decided from the
+//! domain alone in the first pass: its IP conditions count as unknown, and
+//! if that leaves the rule undecided it is evaluated again once the IP is
+//! known. (If resolving fails, such a rule does not match; mihomo would
+//! evaluate a `NOT` of an IP condition as true there.)
+//!
+//! ## Programs that are not known (fail closed)
+//!
+//! The router names the program behind a connection only when the
+//! kernel's tables point at one program without doubt (a socket owned by
+//! another user's process gives the name, not the path). A program
+//! condition (PROCESS-NAME, -PATH, their -REGEX and -WILDCARD forms) about
+//! a connection whose program (or, for the path forms, path) is not known
+//! is *undecided*: it does not match, and `NOT` of it does not match
+//! either, so `NOT,((PROCESS-NAME,x))` never sends an unidentified
+//! connection anywhere by guessing that it is not `x`. In `AND`, a false
+//! condition still makes the whole false; in `OR`, a true one makes it
+//! true; otherwise undecided wins over true/false. An undecided rule is
+//! passed over like one that does not match.
+//!
+//! The values combine as: `AND` is false if any part is false, else the
+//! "most unknown" of its parts (true < undecided < pending < needs-IP);
+//! `OR` is true if any part is true, else the most unknown; `NOT` swaps
+//! true and false and keeps the rest.
+//!
+//! ## Rule data that is not there yet (fail closed)
+//!
+//! A RULE-SET whose content has not been loaded (first download pending or
+//! failed, file unreadable, content that could not be parsed) and a GEOSITE
+//! rule while the GEOSITE database is missing cannot say whether they match.
+//! Treating them as "no match", as before, let a connection that the
+//! profile meant for a proxy fall through to a later DIRECT rule. Treating
+//! them as "refuse" would stop everything after them, including the
+//! download fallback that goes through the proxy. So matching is
+//! three-valued: such a condition is *pending*, `AND`/`OR`/`NOT` combine
+//! pending in the obvious way, and a pending rule is passed over, with this
+//! one exception: when the rule that finally decides a connection leads to
+//! DIRECT (its policy is DIRECT or a group that may end on DIRECT: a member
+//! path or a direct failure policy, as the loader works out), and a pending
+//! rule before it leads elsewhere, the connection is refused instead, with
+//! the reason. Connections a pending rule would only have sent to a proxy
+//! or refused anyway are not affected. There is no waiting: the loader
+//! downloads missing rule sets before a configuration is swapped in (see
+//! `providers::prefetch`), so this only applies when that download failed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
@@ -21,37 +91,106 @@ use ipnet::IpNet;
 use regex::Regex;
 
 use crate::geoip::GeoIp;
+use crate::geosite::GeoSiteSet;
 
 const NONE: u32 = u32::MAX;
 
+/// Logical rules nested deeper than this are refused.
+const MAX_NESTING: usize = 32;
+
+/// The policy a connection is sent to when a pending rule set stops it from
+/// falling through to DIRECT. The loader registers it as a refusal.
+pub const HOLD_TARGET: &str = "（规则数据未就绪）";
+
 // ---------------------------------------------------------------- domain set
+
+/// A wildcard pattern of labels: `*` is one label, a leading `+` any number
+/// of labels including none, a leading `.` (stored as `Many1`) at least one.
+#[derive(Debug, Clone, PartialEq)]
+enum Label {
+    Lit(String),
+    One,
+    Many0,
+    Many1,
+}
+
+fn labels_match(pattern: &[Label], labels: &[&str]) -> bool {
+    match pattern.first() {
+        None => labels.is_empty(),
+        Some(Label::Lit(l)) => labels.first().is_some_and(|x| x == l) && labels_match(&pattern[1..], &labels[1..]),
+        Some(Label::One) => !labels.is_empty() && labels_match(&pattern[1..], &labels[1..]),
+        Some(Label::Many0) => (0..=labels.len()).any(|k| labels_match(&pattern[1..], &labels[k..])),
+        Some(Label::Many1) => (1..=labels.len()).any(|k| labels_match(&pattern[1..], &labels[k..])),
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct DomainSet {
     exact: HashSet<String>,
     /// Matches the name itself and every subdomain.
     suffix: HashSet<String>,
-    /// Matches subdomains only.
+    /// Matches subdomains only, at any depth.
     sub_only: HashSet<String>,
+    /// Matches names exactly one label longer.
+    one_level: HashSet<String>,
+    /// Anything else with wildcards; rare, matched label by label.
+    patterns: Vec<Vec<Label>>,
+}
+
+fn plain(s: &str) -> bool {
+    !s.contains('*') && !s.contains('+')
 }
 
 impl DomainSet {
     /// Accepts the rule-provider "domain" syntax: `example.com` (exact),
-    /// `+.example.com` (name and subdomains), `.example.com` / `*.example.com`
-    /// (subdomains only).
+    /// `+.example.com` (name and subdomains), `.example.com` (subdomains
+    /// only), `*.example.com` (exactly one more label; mihomo's meaning,
+    /// changed from "any subdomain" in this version), and `*` labels
+    /// elsewhere (`www.*.example.com`).
     pub fn insert_pattern(&mut self, pattern: &str) {
         let p = pattern.trim().trim_matches(|c| c == '\'' || c == '"').to_ascii_lowercase();
+        let p = p.trim_end_matches('.');
         if p.is_empty() {
             return;
         }
-        if let Some(rest) = p.strip_prefix("+.") {
+        if let Some(rest) = p.strip_prefix("+.").filter(|r| plain(r)) {
             self.suffix.insert(rest.to_string());
-        } else if let Some(rest) = p.strip_prefix("*.") {
+        } else if let Some(rest) = p.strip_prefix("*.").filter(|r| plain(r)) {
+            self.one_level.insert(rest.to_string());
+        } else if let Some(rest) = p.strip_prefix('.').filter(|r| plain(r)) {
             self.sub_only.insert(rest.to_string());
-        } else if let Some(rest) = p.strip_prefix('.') {
-            self.sub_only.insert(rest.to_string());
+        } else if plain(p) {
+            self.exact.insert(p.to_string());
         } else {
-            self.exact.insert(p);
+            self.insert_glob(p);
+        }
+    }
+
+    fn insert_glob(&mut self, p: &str) {
+        let (first, rest) = match p.strip_prefix('.') {
+            Some(rest) => (Some(Label::Many1), rest),
+            None => (None, p),
+        };
+        let mut labels: Vec<Label> = first.into_iter().collect();
+        for (i, l) in rest.split('.').enumerate() {
+            labels.push(match l {
+                "*" => Label::One,
+                "+" if i == 0 => Label::Many0,
+                other => Label::Lit(other.to_string()),
+            });
+        }
+        self.patterns.push(labels);
+    }
+
+    /// A key of an MRS domain set (see `mrs`): `+.x` there means
+    /// subdomains only.
+    pub fn insert_mrs_key(&mut self, key: &str) {
+        match key.strip_prefix("+.") {
+            Some(rest) if plain(rest) => {
+                self.sub_only.insert(rest.to_string());
+            }
+            Some(rest) => self.insert_glob(&format!(".{rest}")),
+            None => self.insert_pattern(key),
         }
     }
 
@@ -63,22 +202,29 @@ impl DomainSet {
         self.suffix.insert(d.trim_start_matches('.').to_ascii_lowercase());
     }
 
+    /// `domain` must be lower case.
     pub fn contains(&self, domain: &str) -> bool {
         if self.exact.contains(domain) || self.suffix.contains(domain) {
             return true;
         }
         let mut rest = domain;
+        let mut first = true;
         while let Some(pos) = rest.find('.') {
             rest = &rest[pos + 1..];
-            if self.suffix.contains(rest) || self.sub_only.contains(rest) {
+            if self.suffix.contains(rest) || self.sub_only.contains(rest) || (first && self.one_level.contains(rest)) {
                 return true;
             }
+            first = false;
         }
-        false
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let labels: Vec<&str> = domain.split('.').collect();
+        self.patterns.iter().any(|p| labels_match(p, &labels))
     }
 
     pub fn len(&self) -> usize {
-        self.exact.len() + self.suffix.len() + self.sub_only.len()
+        self.exact.len() + self.suffix.len() + self.sub_only.len() + self.one_level.len() + self.patterns.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -172,6 +318,43 @@ impl CidrIndex {
     }
 }
 
+/// An address as one number: IPv6 as it is, IPv4 mapped into
+/// `::ffff:0:0/96` (the MRS convention).
+pub fn ip_key(ip: IpAddr) -> u128 {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => (0xffffu128 << 32) | u32::from(a) as u128,
+        IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// Sorted, merged inclusive address ranges (from MRS ipcidr sets).
+#[derive(Default, Debug)]
+pub struct IpRanges(Vec<(u128, u128)>);
+
+impl IpRanges {
+    pub fn new(mut ranges: Vec<(u128, u128)>) -> IpRanges {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges {
+            match merged.last_mut() {
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        IpRanges(merged)
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let key = ip_key(ip);
+        let at = self.0.partition_point(|(a, _)| *a <= key);
+        at > 0 && self.0[at - 1].1 >= key
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 // ---------------------------------------------------------------- port set
 
 #[derive(Debug, Clone, Default)]
@@ -199,13 +382,54 @@ impl PortSet {
     }
 }
 
+// ---------------------------------------------------------------- wildcards
+
+/// `*` any run of characters (including none and `/`), `?` one character.
+#[derive(Debug, Clone)]
+pub struct Wildcard(Vec<char>);
+
+impl Wildcard {
+    pub fn new(pattern: &str) -> Wildcard {
+        Wildcard(pattern.chars().collect())
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().collect();
+        let p = &self.0;
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star: Option<usize> = None;
+        let mut mark = 0usize;
+        while ti < text.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == text[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+}
+
 // ---------------------------------------------------------------- rule sets
 
 #[derive(Default, Debug)]
 pub struct RuleSetData {
     pub domains: DomainSet,
     pub cidrs: CidrIndex,
-    others: Vec<Matcher>,
+    pub ranges: IpRanges,
+    others: Vec<Cond>,
     pub entries: usize,
 }
 
@@ -216,6 +440,9 @@ pub struct RuleSet {
     pub name: String,
     pub behavior: String,
     data: ArcSwap<RuleSetData>,
+    /// Content has been loaded at least once. Until then the set is
+    /// pending: see the module documentation.
+    ready: AtomicBool,
 }
 
 impl RuleSet {
@@ -224,6 +451,7 @@ impl RuleSet {
             name: name.to_string(),
             behavior: behavior.to_ascii_lowercase(),
             data: ArcSwap::from_pointee(RuleSetData::default()),
+            ready: AtomicBool::new(false),
         }
     }
 
@@ -231,9 +459,21 @@ impl RuleSet {
         self.data.load().entries
     }
 
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    fn store(&self, data: RuleSetData) {
+        self.data.store(Arc::new(data));
+        self.ready.store(true, Ordering::Release);
+    }
+
     /// Replaces the contents from the provider's payload lines.
     pub fn load_lines<'a>(&self, lines: impl Iterator<Item = &'a str>, geoip: Option<&Arc<GeoIp>>) {
         let mut data = RuleSetData::default();
+        let none = no_geosite;
+        let empty = HashMap::new();
+        let ctx = ParseCtx { sets: &empty, geoip, geosite: &none };
         for raw in lines {
             let line = raw.trim().trim_matches(|c| c == '\'' || c == '"');
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -248,9 +488,10 @@ impl RuleSet {
                     }
                 }
                 _ => {
-                    let mut parts = line.split(',').map(str::trim);
-                    let (Some(kind), Some(payload)) = (parts.next(), parts.next()) else { continue };
-                    match kind.to_ascii_uppercase().as_str() {
+                    let parts = split_top(line);
+                    let kind = parts[0].to_ascii_uppercase();
+                    let payload = parts.get(1).copied().unwrap_or("");
+                    match kind.as_str() {
                         "DOMAIN" => data.domains.insert_exact(payload),
                         "DOMAIN-SUFFIX" => data.domains.insert_suffix(payload),
                         "IP-CIDR" | "IP-CIDR6" => {
@@ -258,31 +499,56 @@ impl RuleSet {
                                 data.cidrs.insert(net, 0);
                             }
                         }
-                        other => {
-                            if let Ok(m) = parse_matcher(other, payload, &HashMap::new(), geoip) {
-                                data.others.push(m);
+                        _ => {
+                            if let Ok(c) = parse_cond(line, &ctx, 0) {
+                                data.others.push(c);
                             }
                         }
                     }
                 }
             }
         }
-        self.data.store(Arc::new(data));
+        self.store(data);
     }
 
-    fn matches(&self, input: &MatchInput<'_>) -> bool {
+    /// Replaces the contents from a decoded MRS file.
+    pub fn load_mrs(&self, content: crate::mrs::Content, count: usize) {
+        let mut data = RuleSetData { entries: count, ..Default::default() };
+        match content {
+            crate::mrs::Content::Domain(keys) => {
+                for key in &keys {
+                    data.domains.insert_mrs_key(key);
+                }
+            }
+            crate::mrs::Content::IpCidr(ranges) => data.ranges = IpRanges::new(ranges),
+        }
+        self.store(data);
+    }
+
+    /// Whether `domain` (lower case) is in the set by its domain entries;
+    /// `None` while the set is not loaded. For the DNS layer.
+    pub fn contains_domain(&self, domain: &str) -> Option<bool> {
+        self.ready().then(|| self.data.load().domains.contains(domain))
+    }
+
+    fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
         let data = self.data.load();
         if let Some(d) = input.domain {
             if !data.domains.is_empty() && data.domains.contains(d) {
                 return true;
             }
         }
-        if let Some(ip) = input.ip {
+        if let Some(ip) = ip {
             if !data.cidrs.is_empty() && data.cidrs.lookup(ip).is_some() {
                 return true;
             }
+            if !data.ranges.is_empty() && data.ranges.contains(ip) {
+                return true;
+            }
         }
-        data.others.iter().any(|m| m.matches(input))
+        // Classical entries see the IP the set itself sees.
+        let view = Visible { ip, hidden: false };
+        data.others.iter().any(|c| eval_cond(c, input, view) == Tri::Yes)
     }
 }
 
@@ -290,12 +556,17 @@ impl RuleSet {
 
 #[derive(Debug)]
 enum Matcher {
-    /// DOMAIN, DOMAIN-SUFFIX and IP-CIDR live in the engine's indexes.
-    Indexed,
+    Domain(String),
+    DomainSuffix(String),
     DomainKeyword(String),
     DomainRegex(Regex),
+    DomainWildcard(Wildcard),
+    IpCidr(IpNet),
     SrcIpCidr(IpNet),
     GeoIp { code: String, db: Option<Arc<GeoIp>> },
+    GeoSite(Arc<GeoSiteSet>),
+    /// A GEOSITE rule while the database is missing: pending.
+    GeoSitePending,
     DstPort(PortSet),
     SrcPort(PortSet),
     Network(Network),
@@ -304,6 +575,9 @@ enum Matcher {
     ProcessPath(String),
     ProcessNameRegex(Regex),
     ProcessPathRegex(Regex),
+    /// Name compared without regard to case.
+    ProcessNameWildcard(Wildcard),
+    ProcessPathWildcard(Wildcard),
     RuleSet(Arc<RuleSet>),
     Match,
 }
@@ -315,7 +589,9 @@ impl Matcher {
             Matcher::ProcessName(_)
             | Matcher::ProcessPath(_)
             | Matcher::ProcessNameRegex(_)
-            | Matcher::ProcessPathRegex(_) => true,
+            | Matcher::ProcessPathRegex(_)
+            | Matcher::ProcessNameWildcard(_)
+            | Matcher::ProcessPathWildcard(_) => true,
             // A classical rule set may gain process rules on any refresh.
             Matcher::RuleSet(set) => set.behavior != "domain" && set.behavior != "ipcidr",
             _ => false,
@@ -325,23 +601,47 @@ impl Matcher {
     /// Whether the rule looks at the destination IP.
     fn needs_ip(&self) -> bool {
         match self {
-            Matcher::GeoIp { .. } => true,
+            Matcher::IpCidr(_) | Matcher::GeoIp { .. } => true,
             Matcher::RuleSet(set) => set.behavior != "domain",
             _ => false,
         }
     }
 
-    fn matches(&self, input: &MatchInput<'_>) -> bool {
+    /// For a program matcher: whether what it looks at is unknown for this
+    /// connection (no program identified; for a path matcher, no path).
+    fn program_unknown(&self, input: &MatchInput<'_>) -> bool {
         match self {
-            Matcher::Indexed => false,
+            Matcher::ProcessName(_) | Matcher::ProcessNameRegex(_) | Matcher::ProcessNameWildcard(_) => input.process.is_none(),
+            Matcher::ProcessPath(_) | Matcher::ProcessPathRegex(_) | Matcher::ProcessPathWildcard(_) => {
+                input.process.is_none() || input.process_path.is_none_or(str::is_empty)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the condition can be pending (see the module documentation).
+    fn may_pend(&self) -> bool {
+        matches!(self, Matcher::RuleSet(_) | Matcher::GeoSitePending)
+    }
+
+    fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
+        match self {
+            Matcher::Domain(d) => input.domain == Some(d.as_str()),
+            Matcher::DomainSuffix(s) => input.domain.is_some_and(|d| {
+                d == s || (d.len() > s.len() && d.ends_with(s.as_str()) && d.as_bytes()[d.len() - s.len() - 1] == b'.')
+            }),
             Matcher::DomainKeyword(k) => input.domain.is_some_and(|d| d.contains(k.as_str())),
             Matcher::DomainRegex(r) => input.domain.is_some_and(|d| r.is_match(d)),
+            Matcher::DomainWildcard(w) => input.domain.is_some_and(|d| w.matches(d)),
+            Matcher::IpCidr(net) => ip.is_some_and(|ip| net.contains(&ip.to_canonical())),
             Matcher::SrcIpCidr(net) => net.contains(&input.src.ip().to_canonical()),
-            Matcher::GeoIp { code, db } => match input.ip {
+            Matcher::GeoIp { code, db } => match ip {
                 None => false,
                 Some(ip) if code == "LAN" => crate::geoip::is_lan(ip),
                 Some(ip) => db.as_ref().is_some_and(|db| db.country_is(ip, code)),
             },
+            Matcher::GeoSite(site) => input.domain.is_some_and(|d| site.contains(d)),
+            Matcher::GeoSitePending => false,
             Matcher::DstPort(ports) => ports.contains(input.dst_port),
             Matcher::SrcPort(ports) => ports.contains(input.src.port()),
             Matcher::Network(n) => *n == input.network,
@@ -349,9 +649,155 @@ impl Matcher {
             Matcher::ProcessPath(path) => input.programs().any(|(_, p)| p == path),
             Matcher::ProcessNameRegex(r) => input.programs().any(|(n, _)| r.is_match(n)),
             Matcher::ProcessPathRegex(r) => input.programs().any(|(_, p)| !p.is_empty() && r.is_match(p)),
-            Matcher::RuleSet(set) => set.matches(input),
+            Matcher::ProcessNameWildcard(w) => input.programs().any(|(n, _)| w.matches(&n.to_lowercase())),
+            Matcher::ProcessPathWildcard(w) => input.programs().any(|(_, p)| !p.is_empty() && w.matches(p)),
+            Matcher::RuleSet(set) => set.matches(input, ip),
             Matcher::Match => true,
         }
+    }
+}
+
+/// Three-valued match result, plus "needs the IP" for the first pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tri {
+    No,
+    Yes,
+    /// Asks about the program behind the connection, which is not known
+    /// for certain (not found, several candidates, another user's process,
+    /// or not looked up). Never matches, and `NOT` of it does not either.
+    Undecided,
+    /// Depends on rule data that is not loaded.
+    Pending,
+    /// Depends on the destination IP, which is not known yet but can be.
+    NeedIp,
+}
+
+/// What IP a condition sees.
+#[derive(Clone, Copy)]
+struct Visible {
+    ip: Option<IpAddr>,
+    /// The IP was resolved lazily and the rule is before the first
+    /// resolving rule: `no-resolve` conditions must not see it.
+    hidden: bool,
+}
+
+/// A rule's condition: one matcher, or a logical combination.
+#[derive(Debug)]
+enum Cond {
+    Leaf { m: Matcher, no_resolve: bool },
+    And(Vec<Cond>),
+    Or(Vec<Cond>),
+    Not(Box<Cond>),
+}
+
+/// A domain an `AND`/`OR`/SUB-RULE can only match through.
+#[derive(Debug, Clone)]
+enum Gate {
+    Exact(String),
+    Suffix(String),
+    Keyword(String),
+}
+
+impl Cond {
+    fn any_leaf(&self, f: &dyn Fn(&Matcher, bool) -> bool) -> bool {
+        match self {
+            Cond::Leaf { m, no_resolve } => f(m, *no_resolve),
+            Cond::And(cs) | Cond::Or(cs) => cs.iter().any(|c| c.any_leaf(f)),
+            Cond::Not(c) => c.any_leaf(f),
+        }
+    }
+
+    /// Needs the IP and will ask for it.
+    fn resolving(&self) -> bool {
+        self.any_leaf(&|m, nr| m.needs_ip() && !nr)
+    }
+
+    fn needs_process(&self) -> bool {
+        self.any_leaf(&|m, _| m.needs_process())
+    }
+
+    fn may_pend(&self) -> bool {
+        self.any_leaf(&|m, _| m.may_pend())
+    }
+
+    fn set_no_resolve(&mut self) {
+        match self {
+            Cond::Leaf { no_resolve, .. } => *no_resolve = true,
+            Cond::And(cs) | Cond::Or(cs) => cs.iter_mut().for_each(Cond::set_no_resolve),
+            Cond::Not(c) => c.set_no_resolve(),
+        }
+    }
+
+    /// Domains this condition can only be true through, if there are such.
+    fn gate(&self) -> Option<Vec<Gate>> {
+        match self {
+            Cond::Leaf { m: Matcher::Domain(d), .. } => Some(vec![Gate::Exact(d.clone())]),
+            Cond::Leaf { m: Matcher::DomainSuffix(s), .. } => Some(vec![Gate::Suffix(s.clone())]),
+            Cond::Leaf { m: Matcher::DomainKeyword(k), .. } if !k.is_empty() => Some(vec![Gate::Keyword(k.clone())]),
+            Cond::Leaf { .. } | Cond::Not(_) => None,
+            // The narrowest gate of any condition will do.
+            Cond::And(cs) => cs.iter().filter_map(Cond::gate).min_by_key(Vec::len),
+            Cond::Or(cs) => {
+                let mut all = Vec::new();
+                for c in cs {
+                    all.extend(c.gate()?);
+                }
+                (!all.is_empty()).then_some(all)
+            }
+        }
+    }
+}
+
+fn eval_leaf(m: &Matcher, no_resolve: bool, input: &MatchInput<'_>, view: Visible) -> Tri {
+    match m {
+        Matcher::RuleSet(set) if !set.ready() => return Tri::Pending,
+        Matcher::GeoSitePending => return Tri::Pending,
+        _ => {}
+    }
+    let ip = if no_resolve && view.hidden { None } else { view.ip };
+    if m.matches(input, ip) {
+        return Tri::Yes;
+    }
+    // A program rule that did not match only says "no" when the program is
+    // known; the router names a program only when it is certain.
+    if m.program_unknown(input) {
+        return Tri::Undecided;
+    }
+    // Not known yet, but the router can find out: ask instead of saying no.
+    if m.needs_ip() && !no_resolve && view.ip.is_none() && input.domain.is_some() {
+        return Tri::NeedIp;
+    }
+    Tri::No
+}
+
+fn eval_cond(cond: &Cond, input: &MatchInput<'_>, view: Visible) -> Tri {
+    match cond {
+        Cond::Leaf { m, no_resolve } => eval_leaf(m, *no_resolve, input, view),
+        Cond::And(cs) => {
+            let mut acc = Tri::Yes;
+            for c in cs {
+                match eval_cond(c, input, view) {
+                    Tri::No => return Tri::No,
+                    t => acc = acc.max(t),
+                }
+            }
+            acc
+        }
+        Cond::Or(cs) => {
+            let mut acc = Tri::No;
+            for c in cs {
+                match eval_cond(c, input, view) {
+                    Tri::Yes => return Tri::Yes,
+                    t => acc = acc.max(t),
+                }
+            }
+            acc
+        }
+        Cond::Not(c) => match eval_cond(c, input, view) {
+            Tri::Yes => Tri::No,
+            Tri::No => Tri::Yes,
+            other => other,
+        },
     }
 }
 
@@ -360,18 +806,46 @@ fn parse_net(s: &str) -> Option<IpNet> {
     s.parse::<IpNet>().ok().or_else(|| s.parse::<IpAddr>().ok().map(IpNet::from))
 }
 
-fn parse_matcher(
-    kind: &str,
-    payload: &str,
-    sets: &HashMap<String, Arc<RuleSet>>,
-    geoip: Option<&Arc<GeoIp>>,
-) -> Result<Matcher, String> {
+/// How GEOSITE rules find their data: `Ok(Some)` the category,
+/// `Ok(None)` the database is not there yet, `Err` the reason the rule
+/// cannot be used (no such category).
+pub type GeoSiteLookup<'a> = &'a dyn Fn(&str) -> Result<Option<Arc<GeoSiteSet>>, String>;
+
+fn no_geosite(_: &str) -> Result<Option<Arc<GeoSiteSet>>, String> {
+    Err("没有 GEOSITE 数据".into())
+}
+
+struct ParseCtx<'a> {
+    sets: &'a HashMap<String, Arc<RuleSet>>,
+    geoip: Option<&'a Arc<GeoIp>>,
+    geosite: GeoSiteLookup<'a>,
+}
+
+fn regex(payload: &str) -> Result<Regex, String> {
+    Regex::new(payload).map_err(|e| format!("正则无效：{e}"))
+}
+
+fn parse_matcher(kind: &str, payload: &str, ctx: &ParseCtx<'_>) -> Result<Matcher, String> {
+    let nonempty = |what: &str| if payload.is_empty() { Err(format!("{what} 没有写内容")) } else { Ok(()) };
     Ok(match kind {
-        "DOMAIN" | "DOMAIN-SUFFIX" | "IP-CIDR" | "IP-CIDR6" => Matcher::Indexed,
+        "DOMAIN" => Matcher::Domain(payload.to_ascii_lowercase()),
+        "DOMAIN-SUFFIX" => Matcher::DomainSuffix(payload.trim_start_matches('.').to_ascii_lowercase()),
         "DOMAIN-KEYWORD" => Matcher::DomainKeyword(payload.to_ascii_lowercase()),
-        "DOMAIN-REGEX" => Matcher::DomainRegex(Regex::new(payload).map_err(|e| format!("正则无效：{e}"))?),
+        "DOMAIN-REGEX" => Matcher::DomainRegex(regex(payload)?),
+        "DOMAIN-WILDCARD" => {
+            nonempty(kind)?;
+            Matcher::DomainWildcard(Wildcard::new(&payload.to_ascii_lowercase()))
+        }
+        "IP-CIDR" | "IP-CIDR6" => Matcher::IpCidr(parse_net(payload).ok_or("网段格式无效")?),
         "SRC-IP-CIDR" => Matcher::SrcIpCidr(parse_net(payload).ok_or("网段格式无效")?),
-        "GEOIP" => Matcher::GeoIp { code: payload.to_ascii_uppercase(), db: geoip.cloned() },
+        "GEOIP" => Matcher::GeoIp { code: payload.to_ascii_uppercase(), db: ctx.geoip.cloned() },
+        "GEOSITE" => {
+            nonempty(kind)?;
+            match (ctx.geosite)(payload)? {
+                Some(site) => Matcher::GeoSite(site),
+                None => Matcher::GeoSitePending,
+            }
+        }
         "DST-PORT" => Matcher::DstPort(PortSet::parse(payload).ok_or("端口格式无效")?),
         "SRC-PORT" => Matcher::SrcPort(PortSet::parse(payload).ok_or("端口格式无效")?),
         "NETWORK" => Matcher::Network(match payload.to_ascii_lowercase().as_str() {
@@ -381,16 +855,102 @@ fn parse_matcher(
         }),
         "PROCESS-NAME" if !payload.is_empty() => Matcher::ProcessName(payload.to_string()),
         "PROCESS-PATH" if !payload.is_empty() => Matcher::ProcessPath(payload.to_string()),
-        "PROCESS-NAME-REGEX" => {
-            Matcher::ProcessNameRegex(Regex::new(payload).map_err(|e| format!("正则无效：{e}"))?)
+        "PROCESS-NAME-REGEX" => Matcher::ProcessNameRegex(regex(payload)?),
+        "PROCESS-PATH-REGEX" => Matcher::ProcessPathRegex(regex(payload)?),
+        "PROCESS-NAME-WILDCARD" => {
+            nonempty(kind)?;
+            Matcher::ProcessNameWildcard(Wildcard::new(&payload.to_lowercase()))
         }
-        "PROCESS-PATH-REGEX" => {
-            Matcher::ProcessPathRegex(Regex::new(payload).map_err(|e| format!("正则无效：{e}"))?)
+        "PROCESS-PATH-WILDCARD" => {
+            nonempty(kind)?;
+            Matcher::ProcessPathWildcard(Wildcard::new(payload))
         }
-        "RULE-SET" => Matcher::RuleSet(sets.get(payload).cloned().ok_or("引用了不存在的规则集")?),
+        "RULE-SET" => Matcher::RuleSet(ctx.sets.get(payload).cloned().ok_or("引用了不存在的规则集")?),
         "MATCH" | "FINAL" => Matcher::Match,
         _ => return Err("当前版本不支持这种规则类型".into()),
     })
+}
+
+/// Splits at commas that are not inside parentheses.
+fn split_top(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+/// The text inside one pair of parentheses that encloses all of `s`.
+fn strip_parens(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if !s.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i == s.len() - 1).then(|| s[1..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_logical(kind: &str) -> bool {
+    matches!(kind, "AND" | "OR" | "NOT")
+}
+
+/// Parses a condition: `DOMAIN,a.com`, `IP-CIDR,1.0.0.0/8,no-resolve`, or
+/// `AND,((...),(...))`, `NOT,((...))` to any depth.
+fn parse_cond(text: &str, ctx: &ParseCtx<'_>, depth: usize) -> Result<Cond, String> {
+    if depth > MAX_NESTING {
+        return Err("逻辑规则嵌套太深".into());
+    }
+    let parts = split_top(text);
+    let kind = parts[0].to_ascii_uppercase();
+    if is_logical(&kind) {
+        let body = parts.get(1).filter(|b| !b.is_empty()).ok_or("逻辑规则缺少条件")?;
+        let inner = strip_parens(body).ok_or("逻辑规则的条件要写成 ((条件),(条件))")?;
+        let mut children = Vec::new();
+        for piece in split_top(inner).into_iter().filter(|p| !p.is_empty()) {
+            let sub = strip_parens(piece).ok_or_else(|| format!("条件 {piece} 要写在括号里"))?;
+            children.push(parse_cond(sub, ctx, depth + 1)?);
+        }
+        let mut cond = match kind.as_str() {
+            "NOT" if children.len() == 1 => Cond::Not(Box::new(children.pop().expect("one"))),
+            "NOT" => return Err("NOT 只能有一个条件".into()),
+            _ if children.is_empty() => return Err("逻辑规则缺少条件".into()),
+            "AND" => Cond::And(children),
+            _ => Cond::Or(children),
+        };
+        if parts[2..].iter().any(|f| f.eq_ignore_ascii_case("no-resolve")) {
+            cond.set_no_resolve();
+        }
+        return Ok(cond);
+    }
+    if matches!(kind.as_str(), "MATCH" | "FINAL" | "SUB-RULE") {
+        return Err(format!("条件里不能用 {kind}"));
+    }
+    let payload = parts.get(1).ok_or("格式不完整")?;
+    let no_resolve = parts[2..].iter().any(|f| f.eq_ignore_ascii_case("no-resolve"));
+    Ok(Cond::Leaf { m: parse_matcher(&kind, payload, ctx)?, no_resolve })
 }
 
 // ---------------------------------------------------------------- engine
@@ -400,10 +960,29 @@ pub struct Rule {
     /// One of a dozen type names, shared by every rule of that type.
     pub kind: Arc<str>,
     pub payload: String,
-    /// A policy name, shared by every rule that points at it.
+    /// A policy name, shared by every rule that points at it. For SUB-RULE
+    /// the name of the sub-rule list.
     pub target: Arc<str>,
-    matcher: Matcher,
-    no_resolve: bool,
+    cond: Cond,
+    /// SUB-RULE: the list tried when the condition matches.
+    sub: Option<usize>,
+    /// The refusal returned when this rule is pending in front of a DIRECT
+    /// decision; `NONE` for rules that cannot be pending.
+    hold: u32,
+    resolving: bool,
+    /// The main rule this one is reached from (itself for main rules); the
+    /// position that decides lazy resolution.
+    pos: u32,
+    /// A rule or condition that needs the IP comes before this one on the
+    /// way through SUB-RULE lists.
+    ip_before: bool,
+}
+
+impl Rule {
+    /// Whether this is a SUB-RULE line, whose `target` names a list.
+    pub fn is_sub_rule(&self) -> bool {
+        self.sub.is_some()
+    }
 }
 
 pub struct MatchInput<'a> {
@@ -443,9 +1022,22 @@ pub struct BuildReport {
     pub refusing: Vec<(String, String)>,
 }
 
+/// What rules can refer to besides policies.
+pub struct Inputs<'a> {
+    pub sets: &'a HashMap<String, Arc<RuleSet>>,
+    pub geoip: Option<&'a Arc<GeoIp>>,
+    pub geosite: GeoSiteLookup<'a>,
+    /// The profile's `sub-rules:` lists.
+    pub sub_rules: &'a BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Default)]
 pub struct RuleEngine {
+    /// The profile's rules, then the rules of the sub-rule lists, then the
+    /// refusals that stand in for pending rules.
     rules: Vec<Rule>,
+    /// How many of `rules` are the main list.
+    main: usize,
     domain_exact: HashMap<String, u32>,
     domain_suffix: HashMap<String, u32>,
     /// Every IP-CIDR rule.
@@ -456,11 +1048,145 @@ pub struct RuleEngine {
     keywords: Option<AhoCorasick>,
     keyword_rules: Vec<u32>,
     slow: Vec<u32>,
+    /// Logical rules and SUB-RULEs that can only match through a domain.
+    gate_exact: HashMap<String, Vec<u32>>,
+    gate_suffix: HashMap<String, Vec<u32>>,
+    gate_keywords: Option<AhoCorasick>,
+    gate_keyword_rules: Vec<Vec<u32>>,
+    /// Sub-rule lists, as indexes into `rules`.
+    sub_lists: Vec<Vec<u32>>,
     /// Number of the first rule that needs the destination IP and does not say
     /// `no-resolve`; `NONE` when there is none.
     first_resolve: u32,
     /// Whether any rule asks which program opened the connection.
     uses_process: bool,
+    /// Policies, besides DIRECT, that may end in a direct connection.
+    direct_like: HashSet<String>,
+}
+
+/// One line taken apart.
+struct Line<'l> {
+    kind: String,
+    payload: &'l str,
+    target: &'l str,
+    flags: Vec<&'l str>,
+}
+
+fn split_line(line: &str) -> Result<Line<'_>, String> {
+    let kind = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
+    // Logical rules and SUB-RULE carry commas inside parentheses; everything
+    // else is split plainly, as before (a regex may contain parentheses).
+    let parts: Vec<&str> =
+        if is_logical(&kind) || kind == "SUB-RULE" { split_top(line) } else { line.split(',').map(str::trim).collect() };
+    match kind.as_str() {
+        "MATCH" | "FINAL" if parts.len() >= 2 => Ok(Line { kind, payload: "", target: parts[1], flags: parts[2..].to_vec() }),
+        _ if parts.len() >= 3 => Ok(Line { kind, payload: parts[1], target: parts[2], flags: parts[3..].to_vec() }),
+        _ => Err("格式不完整".into()),
+    }
+}
+
+/// Builds rules, main and sub-rule lists.
+struct Compiler<'a, 'c> {
+    ctx: ParseCtx<'a>,
+    sub_rules: &'a BTreeMap<String, Vec<String>>,
+    usable_target: &'c dyn Fn(&str) -> bool,
+    shared: HashMap<String, Arc<str>>,
+    /// Rules of the sub-rule lists, numbered from 0 here.
+    subs: Vec<Rule>,
+    sub_lists: Vec<Vec<u32>>,
+    /// Lists being compiled, to refuse circles.
+    open: Vec<String>,
+    report: BuildReport,
+}
+
+impl Compiler<'_, '_> {
+    fn share(&mut self, s: &str) -> Arc<str> {
+        if let Some(a) = self.shared.get(s) {
+            return a.clone();
+        }
+        let a: Arc<str> = Arc::from(s);
+        self.shared.insert(s.to_string(), a.clone());
+        a
+    }
+
+    /// Turns one line into a rule, or says why it cannot be one. `where_`
+    /// prefixes reports for lines of a sub-rule list; `pos` and `ip_before`
+    /// say where it is reached from.
+    fn rule(&mut self, line: &str, where_: &str, pos: u32, ip_before: bool) -> Result<Rule, String> {
+        let l = split_line(line)?;
+        if l.target.is_empty() {
+            return Err("没有写策略".into());
+        }
+        let no_resolve = l.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve"));
+        let (cond, sub) = if is_logical(&l.kind) {
+            let mut cond = parse_cond(&format!("{},{}", l.kind, l.payload), &self.ctx, 0)?;
+            if no_resolve {
+                cond.set_no_resolve();
+            }
+            (cond, None)
+        } else if l.kind == "SUB-RULE" {
+            let inner = strip_parens(l.payload).ok_or("SUB-RULE 的条件要写在括号里")?;
+            let mut cond = parse_cond(inner, &self.ctx, 0)?;
+            if no_resolve {
+                cond.set_no_resolve();
+            }
+            let list = self.list(l.target, pos, ip_before || cond.resolving())?;
+            (cond, Some(list))
+        } else {
+            let m = parse_matcher(&l.kind, l.payload, &self.ctx)?;
+            (Cond::Leaf { m, no_resolve }, None)
+        };
+        if sub.is_none() && !(self.usable_target)(l.target) {
+            self.report.refusing.push((format!("{where_}{line}"), l.target.to_string()));
+        }
+        let mut resolving = cond.resolving();
+        if let Some(list) = sub {
+            resolving |= self.sub_lists[list].iter().any(|&r| self.subs[r as usize].resolving);
+        }
+        let kind = if l.kind == "FINAL" { "MATCH".to_string() } else { l.kind };
+        Ok(Rule {
+            kind: self.share(&kind),
+            payload: l.payload.to_string(),
+            target: self.share(l.target),
+            cond,
+            sub,
+            hold: NONE,
+            resolving,
+            pos,
+            ip_before,
+        })
+    }
+
+    /// Compiles the sub-rule list `name` for one SUB-RULE that refers to
+    /// it (each reference gets its own copy, so that every rule knows the
+    /// way it is reached); returns its number.
+    fn list(&mut self, name: &str, pos: u32, mut ip_before: bool) -> Result<usize, String> {
+        if self.open.iter().any(|n| n == name) {
+            return Err(format!("sub-rules 里的 {name} 引用了自己（{} → {name}）", self.open.join(" → ")));
+        }
+        let lines = self.sub_rules.get(name).ok_or_else(|| format!("没有名为 {name} 的 sub-rules"))?;
+        self.open.push(name.to_string());
+        let mut members = Vec::new();
+        let where_ = format!("sub-rules {name}：");
+        for line in lines.clone() {
+            match self.rule(&line, &where_, pos, ip_before) {
+                Ok(rule) => {
+                    ip_before |= rule.resolving;
+                    members.push(self.subs.len() as u32);
+                    self.subs.push(rule);
+                }
+                Err(why) => self.report.skipped.push(format!("{where_}{line}（{why}）")),
+            }
+        }
+        self.open.pop();
+        self.sub_lists.push(members);
+        Ok(self.sub_lists.len() - 1)
+    }
+}
+
+/// Where a lookup is: the first pending rule that leads elsewhere than DIRECT.
+struct Scan {
+    uncertain: u32,
 }
 
 impl RuleEngine {
@@ -476,96 +1202,83 @@ impl RuleEngine {
         geoip: Option<&Arc<GeoIp>>,
         usable_target: impl Fn(&str) -> bool,
     ) -> (RuleEngine, BuildReport) {
-        let mut engine = RuleEngine { first_resolve: NONE, ..Default::default() };
-        let mut skipped = Vec::new();
-        let mut refusing = Vec::new();
-        let mut pending_cidrs: Vec<(IpNet, u32)> = Vec::new();
-        let mut keyword_first: HashMap<String, u32> = HashMap::new();
-        // Tens of thousands of rules use a handful of distinct type and
-        // policy names; keep one copy of each.
-        let mut shared: HashMap<String, Arc<str>> = HashMap::new();
-        let mut share = |s: &str| -> Arc<str> {
-            match shared.get(s) {
-                Some(a) => a.clone(),
-                None => {
-                    let a: Arc<str> = Arc::from(s);
-                    shared.insert(s.to_string(), a.clone());
-                    a
-                }
-            }
+        let none = BTreeMap::new();
+        let inputs = Inputs { sets, geoip, geosite: &no_geosite, sub_rules: &none };
+        Self::build_with(lines, &inputs, usable_target)
+    }
+
+    /// [`build`] with GEOSITE data and sub-rule lists.
+    ///
+    /// [`build`]: RuleEngine::build
+    pub fn build_with<'a>(
+        lines: impl IntoIterator<Item = &'a String>,
+        inputs: &Inputs<'_>,
+        usable_target: impl Fn(&str) -> bool,
+    ) -> (RuleEngine, BuildReport) {
+        let mut c = Compiler {
+            ctx: ParseCtx { sets: inputs.sets, geoip: inputs.geoip, geosite: inputs.geosite },
+            sub_rules: inputs.sub_rules,
+            usable_target: &usable_target,
+            shared: HashMap::new(),
+            subs: Vec::new(),
+            sub_lists: Vec::new(),
+            open: Vec::new(),
+            report: BuildReport::default(),
         };
-
+        let mut main = Vec::new();
         for line in lines {
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-            let kind = parts.first().map(|k| k.to_ascii_uppercase()).unwrap_or_default();
-            let (payload, target, flags) = match kind.as_str() {
-                "MATCH" | "FINAL" if parts.len() >= 2 => ("", parts[1], &parts[2..]),
-                "AND" | "OR" | "NOT" | "SUB-RULE" => {
-                    skipped.push(format!("{line}（当前版本不支持逻辑规则）"));
-                    continue;
-                }
-                _ if parts.len() >= 3 => (parts[1], parts[2], &parts[3..]),
-                _ => {
-                    skipped.push(format!("{line}（格式不完整）"));
-                    continue;
-                }
-            };
-            if target.is_empty() {
-                skipped.push(format!("{line}（没有写策略）"));
-                continue;
+            match c.rule(line, "", main.len() as u32, false) {
+                Ok(rule) => main.push(rule),
+                Err(why) => c.report.skipped.push(format!("{line}（{why}）")),
             }
-            let matcher = match parse_matcher(&kind, payload, sets, geoip) {
-                Ok(m) => m,
-                Err(why) => {
-                    skipped.push(format!("{line}（{why}）"));
-                    continue;
-                }
-            };
-            if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6") && parse_net(payload).is_none() {
-                skipped.push(format!("{line}（网段格式无效）"));
-                continue;
-            }
-            if !usable_target(target) {
-                refusing.push((line.to_string(), target.to_string()));
-            }
-            let no_resolve = flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve"));
-            let idx = engine.rules.len() as u32;
-
-            let mut needs_ip = matcher.needs_ip();
-            engine.uses_process |= matcher.needs_process();
-            match kind.as_str() {
-                "DOMAIN" => {
-                    engine.domain_exact.entry(payload.to_ascii_lowercase()).or_insert(idx);
-                }
-                "DOMAIN-SUFFIX" => {
-                    let key = payload.trim_start_matches('.').to_ascii_lowercase();
-                    engine.domain_suffix.entry(key).or_insert(idx);
-                }
-                "DOMAIN-KEYWORD" => {
-                    keyword_first.entry(payload.to_ascii_lowercase()).or_insert(idx);
-                }
-                "IP-CIDR" | "IP-CIDR6" => {
-                    // Checked above, before the rule was counted.
-                    if let Some(net) = parse_net(payload) {
-                        needs_ip = true;
-                        engine.cidr_all.insert(net, idx);
-                        pending_cidrs.push((net, idx));
-                    }
-                }
-                _ => engine.slow.push(idx),
-            }
-            if needs_ip && !no_resolve && engine.first_resolve == NONE {
-                engine.first_resolve = idx;
-            }
-            engine.rules.push(Rule {
-                kind: share(if kind == "FINAL" { "MATCH" } else { &kind }),
-                payload: payload.to_string(),
-                target: share(target),
-                matcher,
-                no_resolve,
-            });
         }
 
+        let mut engine = RuleEngine { first_resolve: NONE, main: main.len(), ..Default::default() };
+        let offset = main.len() as u32;
+        engine.sub_lists = c.sub_lists.iter().map(|l| l.iter().map(|r| r + offset).collect()).collect();
+        let mut pending_cidrs: Vec<(IpNet, u32)> = Vec::new();
+        let mut keyword_first: HashMap<String, u32> = HashMap::new();
+        let mut gate_keyword: HashMap<String, Vec<u32>> = HashMap::new();
+        for (idx, rule) in main.iter().enumerate() {
+            let idx = idx as u32;
+            engine.uses_process |= rule.cond.needs_process();
+            match (&*rule.kind, &rule.cond) {
+                ("DOMAIN", Cond::Leaf { m: Matcher::Domain(d), .. }) => {
+                    engine.domain_exact.entry(d.clone()).or_insert(idx);
+                }
+                ("DOMAIN-SUFFIX", Cond::Leaf { m: Matcher::DomainSuffix(s), .. }) => {
+                    engine.domain_suffix.entry(s.clone()).or_insert(idx);
+                }
+                ("DOMAIN-KEYWORD", Cond::Leaf { m: Matcher::DomainKeyword(k), .. }) => {
+                    keyword_first.entry(k.clone()).or_insert(idx);
+                }
+                ("IP-CIDR" | "IP-CIDR6", Cond::Leaf { m: Matcher::IpCidr(net), .. }) => {
+                    engine.cidr_all.insert(*net, idx);
+                    pending_cidrs.push((*net, idx));
+                }
+                (kind, cond) => match cond.gate().filter(|_| is_logical(kind) || kind == "SUB-RULE") {
+                    Some(gates) => {
+                        for gate in gates {
+                            let list = match gate {
+                                Gate::Exact(d) => engine.gate_exact.entry(d).or_default(),
+                                Gate::Suffix(s) => engine.gate_suffix.entry(s).or_default(),
+                                Gate::Keyword(k) => gate_keyword.entry(k).or_default(),
+                            };
+                            if list.last() != Some(&idx) {
+                                list.push(idx);
+                            }
+                        }
+                    }
+                    None => engine.slow.push(idx),
+                },
+            }
+            if rule.resolving && engine.first_resolve == NONE {
+                engine.first_resolve = idx;
+            }
+        }
+        for rule in &c.subs {
+            engine.uses_process |= rule.cond.needs_process();
+        }
         for (net, idx) in pending_cidrs {
             if idx >= engine.first_resolve {
                 engine.cidr_late.insert(net, idx);
@@ -585,13 +1298,64 @@ impl RuleEngine {
                 }
             }
         }
-        (engine, BuildReport { skipped, refusing })
+        if !gate_keyword.is_empty() {
+            let (patterns, rules): (Vec<String>, Vec<Vec<u32>>) = gate_keyword.into_iter().unzip();
+            match AhoCorasick::new(&patterns) {
+                Ok(automaton) => {
+                    engine.gate_keywords = Some(automaton);
+                    engine.gate_keyword_rules = rules;
+                }
+                Err(_) => {
+                    engine.slow.extend(rules.into_iter().flatten());
+                    engine.slow.sort_unstable();
+                    engine.slow.dedup();
+                }
+            }
+        }
+
+        engine.rules = main;
+        engine.rules.append(&mut c.subs);
+        // A refusal for every rule that can be pending.
+        let count = engine.rules.len();
+        for i in 0..count {
+            if !engine.rules[i].cond.may_pend() {
+                continue;
+            }
+            let hold = Rule {
+                kind: engine.rules[i].kind.clone(),
+                payload: engine.rules[i].payload.clone(),
+                target: Arc::from(HOLD_TARGET),
+                cond: Cond::Leaf { m: Matcher::Match, no_resolve: false },
+                sub: None,
+                hold: NONE,
+                resolving: false,
+                // Which rule a held connection would have reached depends
+                // on the connection; resolve whenever anything could need it.
+                pos: NONE,
+                ip_before: false,
+            };
+            engine.rules[i].hold = engine.rules.len() as u32;
+            engine.rules.push(hold);
+        }
+        (engine, c.report)
     }
 
+    /// The profile's rules (and the user's own before them), in order.
     pub fn rules(&self) -> &[Rule] {
-        &self.rules
+        &self.rules[..self.main]
     }
 
+    /// The rules of the sub-rule list `name`.
+    pub fn sub_rules(&self, rule: &Rule) -> Vec<&Rule> {
+        rule.sub.map(|l| self.sub_lists[l].iter().map(|&r| &self.rules[r as usize]).collect()).unwrap_or_default()
+    }
+
+    /// Any rule [`find`] returned: one of [`rules`], a rule of a sub-rule
+    /// list, or a refusal standing in for a pending rule (its target is
+    /// [`HOLD_TARGET`], its kind and payload those of the pending rule).
+    ///
+    /// [`find`]: RuleEngine::find
+    /// [`rules`]: RuleEngine::rules
     pub fn rule(&self, index: usize) -> &Rule {
         &self.rules[index]
     }
@@ -604,27 +1368,112 @@ impl RuleEngine {
         self.uses_process
     }
 
+    /// Whether a GEOIP rule (other than `GEOIP,LAN`) anywhere has no database.
+    pub fn wants_geoip(&self) -> bool {
+        self.rules.iter().any(|r| {
+            r.cond.any_leaf(&|m, _| matches!(m, Matcher::GeoIp { code, db } if code != "LAN" && db.is_none()))
+        })
+    }
+
+    /// Whether a GEOSITE rule is waiting for the database.
+    pub fn wants_geosite(&self) -> bool {
+        self.rules.iter().any(|r| r.cond.any_leaf(&|m, _| matches!(m, Matcher::GeoSitePending)))
+    }
+
+    /// Every policy a rule (or a sub-rule) can send a connection to.
+    pub fn targets(&self) -> Vec<&str> {
+        let mut t: Vec<&str> = self.rules.iter().filter(|r| r.sub.is_none()).map(|r| &*r.target).collect();
+        t.retain(|t| *t != HOLD_TARGET);
+        t.sort_unstable();
+        t.dedup();
+        t
+    }
+
+    /// Tells the engine which policies, besides DIRECT, may end in a direct
+    /// connection; for the pending-rule refusal.
+    pub fn set_direct_like(&mut self, direct: impl Fn(&str) -> bool) {
+        let names: Vec<String> = self.targets().into_iter().filter(|t| direct(t)).map(str::to_string).collect();
+        self.direct_like = names.into_iter().collect();
+    }
+
+    fn is_direct_like(&self, target: &str) -> bool {
+        target == "DIRECT" || self.direct_like.contains(target)
+    }
+
+    /// Whether rule `i` may send a connection somewhere other than DIRECT.
+    fn leads_elsewhere(&self, i: u32) -> bool {
+        let rule = &self.rules[i as usize];
+        match rule.sub {
+            None => !self.is_direct_like(&rule.target),
+            Some(list) => self.sub_lists[list].iter().any(|&r| self.leads_elsewhere(r)),
+        }
+    }
+
     /// True when a rule before `best` needs the destination IP, so the caller
     /// should resolve the domain and call [`find`] again with `ip_lazy`.
     ///
     /// [`find`]: RuleEngine::find
     pub fn wants_ip(&self, best: Option<usize>) -> bool {
-        self.first_resolve < best.map(|b| b as u32).unwrap_or(NONE)
+        match best.and_then(|b| self.rules.get(b)) {
+            Some(rule) => self.first_resolve < rule.pos || rule.ip_before,
+            None => self.first_resolve != NONE,
+        }
     }
 
-    /// Number of the first matching rule.
+    /// Evaluates rule `i`, sitting at main position `pos`. Returns the rule
+    /// that decides (itself, or one of its sub-rules).
+    fn eval_rule(&self, i: u32, pos: u32, input: &MatchInput<'_>, scan: &mut Scan) -> Option<u32> {
+        let rule = &self.rules[i as usize];
+        let view = Visible { ip: input.ip, hidden: input.ip_lazy && pos < self.first_resolve };
+        match eval_cond(&rule.cond, input, view) {
+            Tri::Yes => match rule.sub {
+                None => Some(i),
+                Some(list) => self.sub_lists[list].iter().find_map(|&r| self.eval_rule(r, pos, input, scan)),
+            },
+            Tri::Pending => {
+                if scan.uncertain == NONE && self.leads_elsewhere(i) {
+                    scan.uncertain = i;
+                }
+                None
+            }
+            Tri::No | Tri::Undecided | Tri::NeedIp => None,
+        }
+    }
+
+    /// The decision, with the pending-rule refusal applied.
+    fn decide(&self, decided: Option<u32>, scan: &Scan) -> Option<usize> {
+        let decided = decided?;
+        if scan.uncertain != NONE && self.is_direct_like(&self.rules[decided as usize].target) {
+            let hold = self.rules[scan.uncertain as usize].hold;
+            if hold != NONE {
+                return Some(hold as usize);
+            }
+        }
+        Some(decided as usize)
+    }
+
+    /// Number of the rule that decides the connection: the first matching
+    /// rule (or the sub-rule a matching SUB-RULE leads to), or a refusal in
+    /// place of a pending rule (see the module documentation).
     pub fn find(&self, input: &MatchInput<'_>) -> Option<usize> {
         let mut best = NONE;
+        let mut candidates: Vec<u32> = Vec::new();
 
         if let Some(domain) = input.domain {
             if let Some(i) = self.domain_exact.get(domain) {
                 best = best.min(*i);
             }
-            if !self.domain_suffix.is_empty() {
+            if let Some(list) = self.gate_exact.get(domain) {
+                candidates.extend(list);
+            }
+            if !self.domain_suffix.is_empty() || !self.gate_suffix.is_empty() {
                 let mut rest = domain;
                 loop {
                     if let Some(i) = self.domain_suffix.get(rest) {
                         best = best.min(*i);
+                    }
+                    if let Some(list) = self.gate_suffix.get(rest) {
+                        candidates.extend(list);
                     }
                     match rest.find('.') {
                         Some(pos) => rest = &rest[pos + 1..],
@@ -637,6 +1486,11 @@ impl RuleEngine {
                     best = best.min(self.keyword_rules[hit.pattern().as_usize()]);
                 }
             }
+            if let Some(automaton) = &self.gate_keywords {
+                for hit in automaton.find_overlapping_iter(domain) {
+                    candidates.extend(&self.gate_keyword_rules[hit.pattern().as_usize()]);
+                }
+            }
         }
 
         if let Some(ip) = input.ip {
@@ -646,288 +1500,51 @@ impl RuleEngine {
             }
         }
 
-        for &i in &self.slow {
-            if i >= best {
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        let mut scan = Scan { uncertain: NONE };
+        let mut decided = (best != NONE).then_some(best);
+        // The slow list and the gated candidates, merged in rule order, up
+        // to the best indexed hit.
+        let (mut s, mut g) = (0usize, 0usize);
+        loop {
+            let next = match (self.slow.get(s), candidates.get(g)) {
+                (Some(&a), Some(&b)) if a <= b => {
+                    s += 1;
+                    a
+                }
+                (_, Some(&b)) => {
+                    g += 1;
+                    b
+                }
+                (Some(&a), None) => {
+                    s += 1;
+                    a
+                }
+                (None, None) => break,
+            };
+            if next >= best {
                 break;
             }
-            let rule = &self.rules[i as usize];
-            if input.ip_lazy && rule.no_resolve && i < self.first_resolve && rule.matcher.needs_ip() {
-                continue;
-            }
-            if rule.matcher.matches(input) {
-                best = i;
+            if let Some(hit) = self.eval_rule(next, next, input, &mut scan) {
+                decided = Some(hit);
                 break;
             }
         }
+        self.decide(decided, &scan)
+    }
 
-        (best != NONE).then_some(best as usize)
+    /// Reference implementation for tests: every rule in order, no index.
+    #[cfg(test)]
+    fn linear(&self, input: &MatchInput<'_>) -> Option<usize> {
+        let mut scan = Scan { uncertain: NONE };
+        let decided = (0..self.main as u32).find_map(|i| self.eval_rule(i, i, input, &mut scan));
+        self.decide(decided, &scan)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn engine(lines: &[&str]) -> RuleEngine {
-        let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let (e, report) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
-        assert!(report.skipped.is_empty() && report.refusing.is_empty(), "{report:?}");
-        e
-    }
-
-    fn input<'a>(domain: Option<&'a str>, ip: Option<&str>, port: u16) -> MatchInput<'a> {
-        MatchInput {
-            domain,
-            ip: ip.map(|s| s.parse().unwrap()),
-            ip_lazy: false,
-            src: "127.0.0.1:50000".parse().unwrap(),
-            dst_port: port,
-            network: Network::Tcp,
-            process: None,
-            process_path: None,
-            process_origin: None,
-        }
-    }
-
-    #[test]
-    fn routes_by_program() {
-        let e = engine(&[
-            "PROCESS-PATH,/Applications/Exact.app/Contents/MacOS/Exact,PATH",
-            "PROCESS-NAME,Skydive,NAME",
-            "PROCESS-NAME-REGEX,(?i)^codex,NAME-RE",
-            "PROCESS-PATH-REGEX,^/opt/tools/,PATH-RE",
-            "DOMAIN-SUFFIX,example.com,DOMAIN",
-            "MATCH,FINAL",
-        ]);
-        assert!(e.uses_process());
-        let by = |name: Option<&str>, path: Option<&str>, domain: Option<&str>| {
-            let mut i = input(domain, Some("203.0.113.9"), 443);
-            i.process = name;
-            i.process_path = path;
-            e.rule(e.find(&i).unwrap()).target.to_string()
-        };
-        assert_eq!(by(Some("Skydive"), Some("/Users/a/.codex/skydive/Skydive.app/Contents/MacOS/Skydive"), None), "NAME");
-        assert_eq!(by(Some("skydive"), None, None), "NAME", "case does not matter for names");
-        assert_eq!(by(Some("Skydive Helper"), None, None), "FINAL", "the whole name must match");
-        assert_eq!(by(Some("Exact"), Some("/Applications/Exact.app/Contents/MacOS/Exact"), None), "PATH");
-        assert_eq!(by(Some("Exact"), Some("/tmp/Exact"), None), "FINAL");
-        assert_eq!(by(Some("Codex (Aperitif)"), None, None), "NAME-RE");
-        assert_eq!(by(Some("x"), Some("/opt/tools/bin/x"), None), "PATH-RE");
-        // A program rule placed first wins over a later domain rule, and an
-        // unknown program falls through to the rules after it.
-        assert_eq!(by(Some("Skydive"), None, Some("www.example.com")), "NAME");
-        assert_eq!(by(None, None, Some("www.example.com")), "DOMAIN");
-        assert_eq!(by(None, None, None), "FINAL");
-
-        // A system helper working for an app is matched as the app too.
-        let mut i = input(None, Some("203.0.113.9"), 443);
-        i.process = Some("com.apple.WebKit.Networking");
-        i.process_origin = Some(("Skydive", "/Users/a/.codex/skydive/Skydive.app/Contents/MacOS/Skydive"));
-        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "NAME");
-        i.process_origin = Some(("x", "/opt/tools/bin/x"));
-        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "PATH-RE");
-        i.process_origin = None;
-        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "FINAL");
-
-        assert!(!engine(&["DOMAIN,a.test,X", "MATCH,Y"]).uses_process());
-        let (_, report) = RuleEngine::build(
-            &["PROCESS-NAME,,X".to_string(), "PROCESS-NAME-REGEX,(,X".to_string()],
-            &HashMap::new(),
-            None,
-            |_| true,
-        );
-        assert_eq!(report.skipped.len(), 2, "{report:?}");
-    }
-
-    /// Reference implementation: plain first-match scan.
-    fn linear(e: &RuleEngine, i: &MatchInput<'_>) -> Option<usize> {
-        e.rules.iter().position(|r| match &*r.kind {
-            "DOMAIN" => i.domain == Some(r.payload.as_str()),
-            "DOMAIN-SUFFIX" => i.domain.is_some_and(|d| {
-                d == r.payload || d.ends_with(&format!(".{}", r.payload))
-            }),
-            "IP-CIDR" | "IP-CIDR6" => {
-                i.ip.is_some_and(|ip| parse_net(&r.payload).unwrap().contains(&ip.to_canonical()))
-            }
-            _ => r.matcher.matches(i),
-        })
-    }
-
-    #[test]
-    fn first_match_wins_across_indexes() {
-        let e = engine(&[
-            "DOMAIN,api.example.com,A",
-            "DOMAIN-KEYWORD,track,B",
-            "DOMAIN-SUFFIX,example.com,C",
-            "IP-CIDR,10.0.0.0/8,D,no-resolve",
-            "DST-PORT,22/8000-8100,E",
-            "IP-CIDR,10.1.0.0/16,F",
-            "DOMAIN-SUFFIX,com,G",
-            "MATCH,H",
-        ]);
-        let cases = [
-            (Some("api.example.com"), None, 443, "A"),
-            (Some("track.example.com"), None, 443, "B"),
-            (Some("www.example.com"), None, 443, "C"),
-            (Some("example.com"), None, 443, "C"),
-            (Some("notexample.com"), None, 443, "G"),
-            (None, Some("10.1.2.3"), 443, "D"),
-            (None, Some("192.168.1.1"), 8050, "E"),
-            (Some("foo.org"), None, 22, "E"),
-            (Some("foo.org"), None, 443, "H"),
-            (None, Some("::ffff:10.1.2.3"), 443, "D"),
-        ];
-        for (domain, ip, port, want) in cases {
-            let i = input(domain, ip, port);
-            let got = e.find(&i).unwrap();
-            assert_eq!(&*e.rule(got).target, want, "{domain:?} {ip:?} {port}");
-            assert_eq!(Some(got), linear(&e, &i), "differs from linear scan: {domain:?} {ip:?}");
-        }
-    }
-
-    #[test]
-    fn keyword_automaton_matches_like_substring_search() {
-        let e = engine(&[
-            "DOMAIN-KEYWORD,google,A",
-            "DOMAIN-KEYWORD,oogle,B",
-            "DOMAIN-KEYWORD,GooGle,C",
-            "DOMAIN-SUFFIX,example.com,D",
-            "DOMAIN-KEYWORD,ample,E",
-            "DOMAIN-KEYWORD,le.c,F",
-            "MATCH,Z",
-        ]);
-        for domain in ["www.google.com", "oogle.net", "example.com", "sample.org", "apple.cn", "none.test", "x.ample.example.com"] {
-            let i = input(Some(domain), None, 443);
-            assert_eq!(e.find(&i), linear(&e, &i), "{domain}");
-        }
-        let target = |d| e.rule(e.find(&input(Some(d), None, 443)).unwrap()).target.to_string();
-        assert_eq!(target("www.google.com"), "A");
-        assert_eq!(target("oogle.net"), "B", "a longer keyword must not hide a shorter overlapping one");
-        assert_eq!(target("sample.org"), "E");
-        assert_eq!(target("apple.cn"), "F", "keywords may span a dot");
-    }
-
-    #[test]
-    fn lazy_resolution_follows_clash_semantics() {
-        let e = engine(&[
-            "IP-CIDR,1.1.1.0/24,EARLY,no-resolve",
-            "DOMAIN-SUFFIX,direct.test,DOMAIN",
-            "IP-CIDR,1.1.0.0/16,LATE",
-            "MATCH,FINAL",
-        ]);
-        // Matched by a domain rule placed before the first resolving rule: no DNS.
-        let hit = e.find(&input(Some("a.direct.test"), None, 443));
-        assert_eq!(&*e.rule(hit.unwrap()).target, "DOMAIN");
-        assert!(!e.wants_ip(hit));
-
-        // Falls through to MATCH, but a resolving IP rule sits before it.
-        let hit = e.find(&input(Some("other.test"), None, 443));
-        assert_eq!(&*e.rule(hit.unwrap()).target, "FINAL");
-        assert!(e.wants_ip(hit));
-
-        // After resolving, the no-resolve rule that came first must stay blind.
-        let mut i = input(Some("other.test"), Some("1.1.1.1"), 443);
-        i.ip_lazy = true;
-        assert_eq!(&*e.rule(e.find(&i).unwrap()).target, "LATE");
-        // A connection made straight to the IP sees every IP rule.
-        assert_eq!(&*e.rule(e.find(&input(None, Some("1.1.1.1"), 443)).unwrap()).target, "EARLY");
-    }
-
-    #[test]
-    fn rule_sets_and_skips() {
-        let ads = Arc::new(RuleSet::new("ads", "domain"));
-        ads.load_lines(["+.ads.test", "exact.test", ".sub.test", "# comment"].into_iter(), None);
-        let lan = Arc::new(RuleSet::new("lan", "classical"));
-        lan.load_lines(["IP-CIDR,192.168.0.0/16", "DOMAIN-SUFFIX,lan", "DST-PORT,5353"].into_iter(), None);
-        assert_eq!(ads.entries(), 3);
-        let sets: HashMap<String, Arc<RuleSet>> =
-            [("ads".to_string(), ads), ("lan".to_string(), lan)].into_iter().collect();
-        let lines: Vec<String> = [
-            "RULE-SET,ads,REJECT",
-            "RULE-SET,lan,DIRECT",
-            "RULE-SET,missing,DIRECT",
-            "GEOSITE,cn,DIRECT",
-            "AND,((DOMAIN,a.com),(NETWORK,UDP)),REJECT",
-            "DOMAIN,x.test,NOPE",
-            "MATCH,PROXY",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let (e, report) = RuleEngine::build(&lines, &sets, None, |t| t != "NOPE");
-        // Three lines cannot be understood and match nothing.
-        assert_eq!(report.skipped.len(), 3, "{report:?}");
-        // The rule to a policy that is not there stays in force, so that
-        // what it matches is refused instead of falling through to MATCH.
-        assert_eq!(report.refusing, [("DOMAIN,x.test,NOPE".to_string(), "NOPE".to_string())]);
-        let target = |d: Option<&str>, ip: Option<&str>, port| {
-            e.rule(e.find(&input(d, ip, port)).unwrap()).target.to_string()
-        };
-        assert_eq!(target(Some("x.test"), None, 80), "NOPE");
-        assert_eq!(target(Some("x.ads.test"), None, 80), "REJECT");
-        assert_eq!(target(Some("ads.test"), None, 80), "REJECT");
-        assert_eq!(target(Some("sub.test"), None, 80), "PROXY");
-        assert_eq!(target(Some("a.sub.test"), None, 80), "REJECT");
-        assert_eq!(target(Some("printer.lan"), None, 80), "DIRECT");
-        assert_eq!(target(None, Some("192.168.3.4"), 80), "DIRECT");
-        assert_eq!(target(Some("foo.test"), None, 5353), "DIRECT");
-        assert_eq!(target(Some("foo.test"), None, 80), "PROXY");
-    }
-
-    /// Not a correctness test: prints how long one lookup takes with a large
-    /// rule list, against the plain scan. Run with
-    /// `cargo test --release -p ferry-core --no-default-features -- --ignored --nocapture bench`.
-    #[test]
-    #[ignore]
-    fn bench_lookup_against_linear_scan() {
-        let mut lines = Vec::new();
-        for i in 0..30_000u32 {
-            lines.push(match i % 10 {
-                0..=5 => format!("DOMAIN-SUFFIX,site{i}.example,T"),
-                6 | 7 => format!("DOMAIN,www.host{i}.example,T"),
-                8 => format!("IP-CIDR,{}.{}.{}.0/24,T,no-resolve", 11 + i % 200, i % 250, i % 199),
-                _ => format!("DOMAIN-KEYWORD,kw{i}zz,T"),
-            });
-        }
-        lines.push("MATCH,END".into());
-        let (e, _) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
-        let queries: Vec<String> = (0..2000u32).map(|n| format!("cdn{n}.unlisted{}.example", n % 37)).collect();
-        let time = |f: &dyn Fn(&MatchInput<'_>) -> Option<usize>| {
-            let start = std::time::Instant::now();
-            let mut hits = 0usize;
-            for q in &queries {
-                hits += f(&input(Some(q), None, 443)).unwrap();
-            }
-            (start.elapsed().as_nanos() as f64 / queries.len() as f64, hits)
-        };
-        let (indexed, a) = time(&|i| e.find(i));
-        let (scan, b) = time(&|i| linear(&e, i));
-        assert_eq!(a, b);
-        println!("30001 rules, domain that only matches MATCH: indexed {indexed:.0} ns, linear scan {scan:.0} ns per lookup");
-    }
-
-    #[test]
-    fn indexed_lookup_matches_linear_scan_on_many_rules() {
-        let mut lines = Vec::new();
-        for i in 0..3000u32 {
-            lines.push(match i % 5 {
-                0 => format!("DOMAIN-SUFFIX,s{}.test,T{i}", i % 700),
-                1 => format!("DOMAIN,h{}.s{}.test,T{i}", i % 13, i % 300),
-                2 => format!("IP-CIDR,10.{}.{}.0/24,T{i},no-resolve", i % 200, i % 7),
-                3 => format!("DOMAIN-KEYWORD,kw{}x,T{i}", i % 97),
-                _ => format!("IP-CIDR,10.{}.0.0/16,T{i}", i % 150),
-            });
-        }
-        lines.push("MATCH,END".into());
-        let (e, report) = RuleEngine::build(&lines, &HashMap::new(), None, |_| true);
-        assert!(report.skipped.is_empty());
-        for n in 0..2000u32 {
-            let domain = format!("h{}.s{}.test", n % 17, n % 900);
-            let kw = format!("a.kw{}x.org", n % 120);
-            let ip = format!("10.{}.{}.9", n % 256, n % 9);
-            for i in [input(Some(&domain), None, 443), input(Some(&kw), None, 443), input(None, Some(&ip), 443)] {
-                assert_eq!(e.find(&i), linear(&e, &i));
-            }
-        }
-    }
-}
+#[path = "rules_tests.rs"]
+mod tests;

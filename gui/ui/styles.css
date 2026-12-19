@@ -438,3 +438,27 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* Settings: listeners */
+.listener-intro { margin: -2px 2px 8px; }
+.listener .setting-label { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.listener .setting-label .muted { font-size: 12px; }
+.listener .service-state { margin-top: 4px; font-size: 12.5px; }
+.listener-warn { margin-top: 3px; font-size: 12px; color: #7d6432; }
+.listener-reset { margin-top: 3px; font-size: 12px; color: var(--text-2); }
+.listener-reset .link { font-size: 12px; }
+
+/* Connections: a program that could not be told */
+.conn-table .who-unknown { color: var(--text-3); }
+.conn-table .who-bad { color: #7d6432; }
+
+/* ---- proxy providers (profiles page) ---------------------------------------- */
+
+.providers { margin-top: 18px; }
+.providers .profile-meta { flex-wrap: wrap; row-gap: 2px; }
+.providers .profile-meta > span { white-space: nowrap; }
+.providers .section-title { margin: 0 2px 6px; font-size: 12px; font-weight: 500; color: var(--text-2); }
+.provider-bad { margin-top: 5px; font-size: 12px; color: var(--text-2); }
+.provider-bad summary { cursor: pointer; color: var(--warn); }
+.provider-bad-row { display: flex; gap: 10px; padding: 2px 0 0 14px; }
+.provider-bad-row .name { flex: none; min-width: 120px; color: var(--text); }

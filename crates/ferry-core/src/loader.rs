@@ -1,12 +1,13 @@
-//! Turns a parsed profile into a running configuration: nodes, groups, rule
-//! sets and the rule engine.
+//! Turns a parsed profile into a running configuration: nodes (the
+//! profile's own and its proxy providers'), groups, rule sets and the rule
+//! engine.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Result};
@@ -15,11 +16,12 @@ use ferry_common::{BoxDatagram, BoxStream, Dialer, Outbound, ProxyConfig, Target
 use regex::Regex;
 use serde_json::Value;
 
-use crate::config::{yaml_to_json, GroupConfig, Profile};
+use crate::config::{yaml_to_json, GroupConfig, Profile, ProxyProviderConfig};
 use crate::dispatcher::{Runtime, RuntimeState};
 use crate::geoip::GeoIp;
-use crate::proxies::{Group, GroupKind, OnFailure, PolicySource, Registry, GLOBAL};
-use crate::rules::{RuleEngine, RuleSet};
+use crate::providers::{self, Fetched, HealthCheck, NodeFilter, Plan, ProviderEntry};
+use crate::proxies::{Group, GroupKind, OnFailure, PolicySource, Registry, DEFAULT_TEST_URL, GLOBAL};
+use crate::rules::{Inputs, PortSet, RuleEngine, RuleSet, HOLD_TARGET};
 
 pub struct LoadContext<'a> {
     /// The data directory; rule-set caches and relative paths live under it.
@@ -35,6 +37,14 @@ pub struct LoadContext<'a> {
     /// The user's failure policy per group: group name -> `reject` or
     /// `direct`. It wins over the profile's `on-failure` key.
     pub on_failure: &'a HashMap<String, String>,
+    /// Provider and rule-set content downloaded for this load and not
+    /// stored yet (see `providers::prefetch`). It wins over the cache, and
+    /// is written to the cache only when the configuration is swapped in.
+    pub fetched: Option<&'a Fetched>,
+    /// The running configuration of the same profile, when this load
+    /// replaces it: test results, automatic groups' choices, unsaved
+    /// selections and providers' update history carry over.
+    pub previous: Option<&'a Registry>,
 }
 
 /// A remote rule set that still has to be downloaded or refreshed.
@@ -58,6 +68,11 @@ pub struct Loaded {
     /// Set when this runtime must not replace a working one: it could carry
     /// nothing at all. The reason is for the user.
     pub blocking: Option<String>,
+    /// Downloaded content this configuration was built from, to be written
+    /// to the cache once it is running: (path, content).
+    pub cache_writes: Vec<(PathBuf, Vec<u8>)>,
+    /// Background work for the providers and GEOSITE (`providers::spawn`).
+    pub plan: Plan,
 }
 
 #[cfg(feature = "full")]
@@ -78,6 +93,11 @@ fn build_node(cfg: &ProxyConfig, _dialer: &Dialer) -> io::Result<Arc<dyn Outboun
 #[cfg(not(feature = "full"))]
 fn builtins(dialer: &Dialer) -> (Arc<dyn Outbound>, Arc<dyn Outbound>) {
     (Arc::new(crate::builtin::Direct(dialer.clone())), Arc::new(crate::builtin::Reject))
+}
+
+/// Whether a node configuration can be built, and if not, why (for the user).
+pub fn buildable(cfg: &ProxyConfig) -> Result<(), String> {
+    build_node(cfg, &Dialer::system()).map(|_| ()).map_err(|e| unusable_reason(cfg, &e))
 }
 
 /// Gives an outbound a second name (`REJECT-DROP` for `REJECT`).
@@ -136,9 +156,217 @@ fn unusable_reason(cfg: &ProxyConfig, error: &io::Error) -> String {
     }
 }
 
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// What a provider's content turned out to be.
+struct Content {
+    items: Vec<Value>,
+    source: &'static str,
+    loaded_at: Option<SystemTime>,
+    hash: Option<u64>,
+}
+
+/// Finds a provider's content: inline, its file, or (for `http`) what was
+/// just downloaded, else the cache. Returns the content (if any), the path
+/// involved, and why there is none or it is not the newest.
+fn provider_content(
+    name: &str,
+    cfg: &ProxyProviderConfig,
+    ctx: &LoadContext<'_>,
+    cache_writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> (Option<Content>, Option<PathBuf>, Option<String>) {
+    let parsed = |bytes: &[u8], source, loaded_at| {
+        providers::parse_content(bytes).map(|items| Content {
+            items,
+            source,
+            loaded_at,
+            hash: Some(providers::stable_hash(bytes)),
+        })
+    };
+    match cfg.kind.to_ascii_lowercase().as_str() {
+        "inline" => (Some(Content { items: cfg.payload.clone(), source: "inline", loaded_at: None, hash: None }), None, None),
+        "file" => match cfg.path.as_deref().map(|p| inside(ctx.dir, p)) {
+            Some(Some(path)) => match std::fs::read(&path) {
+                Ok(bytes) => match parsed(&bytes, "file", modified(&path)) {
+                    Ok(c) => (Some(c), Some(path), None),
+                    Err(e) => (None, Some(path), Some(format!("文件内容无法使用：{e}"))),
+                },
+                Err(e) => (None, Some(path), Some(format!("文件读不到：{e}"))),
+            },
+            Some(None) => (None, None, Some("路径指向数据目录之外（只能用数据目录里的相对路径）".into())),
+            None => (None, None, Some("没有写文件路径".into())),
+        },
+        "http" => {
+            let Some(url) = cfg.url.as_ref().filter(|u| !u.is_empty()) else {
+                return (None, None, Some("没有下载地址".into()));
+            };
+            let path = providers::cache_path(ctx.dir, name, url);
+            let mut problem = None;
+            if let Some(body) = ctx.fetched.and_then(|f| f.bodies.get(&path)) {
+                match parsed(body, "download", Some(SystemTime::now())) {
+                    Ok(c) => {
+                        cache_writes.push((path.clone(), body.clone()));
+                        return (Some(c), Some(path), None);
+                    }
+                    Err(e) => problem = Some(format!("下载到的内容无法使用：{e}")),
+                }
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => match parsed(&bytes, "cache", modified(&path)) {
+                    Ok(c) => (Some(c), Some(path), problem),
+                    Err(e) => (None, Some(path), Some(problem.unwrap_or(format!("缓存无法使用：{e}")))),
+                },
+                Err(_) => {
+                    let why = problem.unwrap_or_else(|| match ctx.fetched.and_then(|f| f.errors.get(&path)) {
+                        Some(e) => format!("首次下载失败：{e}"),
+                        None => "还没有下载".to_string(),
+                    });
+                    (None, Some(path), Some(why))
+                }
+            }
+        }
+        other => (None, None, Some(format!("节点集类型 {other} 不认识（只支持 http、file、inline）"))),
+    }
+}
+
+fn health_check(name: &str, cfg: &ProxyProviderConfig, warnings: &mut Vec<String>) -> Option<HealthCheck> {
+    let hc = cfg.health_check.as_ref().filter(|h| h.enable)?;
+    let expected = match hc.expected_status.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+        None => None,
+        Some(text) => match PortSet::parse(text) {
+            Some(set) => Some((set, text.to_string())),
+            None => {
+                warnings.push(format!("节点集 {name} 的 expected-status 写法不认识（{text}），已忽略"));
+                None
+            }
+        },
+    };
+    Some(HealthCheck {
+        url: hc.url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| DEFAULT_TEST_URL.to_string()),
+        interval: Duration::from_secs(hc.interval.unwrap_or(300).max(10)),
+        timeout: Duration::from_millis(hc.timeout.unwrap_or(5000).clamp(100, 60_000)),
+        lazy: hc.lazy.unwrap_or(true),
+        expected_text: expected.as_ref().map(|(_, t)| t.clone()),
+        expected: expected.map(|(s, _)| s),
+    })
+}
+
+/// Loads one provider's nodes into the registry. `reserved` holds the
+/// names that are not nodes yet but are taken (groups, GLOBAL).
+fn load_provider(
+    name: &str,
+    cfg: &ProxyProviderConfig,
+    ctx: &LoadContext<'_>,
+    registry: &mut Registry,
+    reserved: &HashSet<String>,
+    node_types: &mut HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    cache_writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> ProviderEntry {
+    let (content, path, load_error) = provider_content(name, cfg, ctx, cache_writes);
+    let status: Arc<parking_lot::Mutex<providers::ProviderStatus>> =
+        ctx.previous.and_then(|r| r.provider(name)).map(|p| p.status.clone()).unwrap_or_default();
+    // A first download that failed just now counts as an attempt, so that
+    // the update task does not try again at once.
+    if let Some(error) = path.as_ref().and_then(|p| ctx.fetched.and_then(|f| f.errors.get(p))) {
+        let mut st = status.lock();
+        st.last_attempt = Some(SystemTime::now());
+        st.last_error = Some(format!("下载失败：{error}"));
+        st.failures = st.failures.saturating_add(1);
+    }
+    let mut nodes = Vec::new();
+    let mut renamed = Vec::new();
+    let mut first_unusable = None;
+    let declared = content.as_ref().map_or(0, |c| c.items.len());
+    if let Some(content) = &content {
+        let (configs, broken) = providers::node_configs(&content.items, cfg, name, warnings);
+        let mut take = |base: &str, registry: &Registry| {
+            let unique = providers::unique_name(base, name, |n| registry.declares(n) || reserved.contains(n));
+            if unique != base {
+                renamed.push(format!("{base} → {unique}"));
+            }
+            unique
+        };
+        for mut node in configs {
+            node.name = take(&node.name, registry);
+            match build_node(&node, &ctx.dialer) {
+                Ok(outbound) => {
+                    registry.add_proxy_node(outbound, &node.server, &ctx.dialer);
+                }
+                Err(e) => {
+                    let reason = unusable_reason(&node, &e);
+                    first_unusable.get_or_insert(reason.clone());
+                    registry.add_unavailable(&node.name, &reason);
+                }
+            }
+            node_types.insert(node.name.clone(), node.kind.clone());
+            nodes.push(node.name);
+        }
+        for (base, reason) in broken {
+            let unique = take(&base, registry);
+            first_unusable.get_or_insert(reason.clone());
+            registry.add_unavailable(&unique, &reason);
+            nodes.push(unique);
+        }
+    }
+    let usable = nodes.iter().filter(|n| registry.contains(n)).count();
+    if !renamed.is_empty() {
+        warnings.push(format!(
+            "节点集 {name} 里有 {} 个节点和已有的名字重复，已改名：{}",
+            renamed.len(),
+            renamed.iter().take(3).cloned().collect::<Vec<_>>().join("，")
+        ));
+    }
+    match (&content, &load_error) {
+        (None, Some(why)) => warnings.push(format!("节点集 {name} 没有节点：{why}")),
+        (Some(_), Some(why)) => warnings.push(format!("节点集 {name} 用的是之前的内容：{why}")),
+        _ => {}
+    }
+    if content.is_some() && usable == 0 {
+        let why = first_unusable.map(|r| format!("，例如：{r}")).unwrap_or_default();
+        warnings.push(match declared {
+            0 => format!("节点集 {name} 是空的"),
+            n => format!("节点集 {name} 的 {n} 个节点一个都用不了{why}"),
+        });
+    }
+    let kind = cfg.kind.to_ascii_lowercase();
+    ProviderEntry {
+        name: name.to_string(),
+        url: cfg.url.clone().filter(|_| kind == "http"),
+        interval: cfg.interval.unwrap_or(0),
+        health: health_check(name, cfg, warnings),
+        kind,
+        path,
+        nodes,
+        usable,
+        source: content.as_ref().map_or("none", |c| c.source),
+        loaded_at: content.as_ref().and_then(|c| c.loaded_at),
+        content_hash: content.as_ref().and_then(|c| c.hash),
+        load_error,
+        config: cfg.clone(),
+        status,
+    }
+}
+
+static GEOSITE_RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)GEOSITE\s*,\s*([^,()\s]+)").expect("valid regex"));
+
+/// The GEOSITE categories some rule names.
+fn geosite_requests<'a>(lines: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut out: Vec<String> = lines
+        .flat_map(|l| GEOSITE_RULE.captures_iter(l).map(|c| c[1].to_ascii_lowercase()).collect::<Vec<_>>())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loaded {
     let mut warnings = profile.warnings.clone();
     let mut registry = Registry::default();
+    let mut cache_writes = Vec::new();
 
     // ---- nodes
     let (direct, reject) = builtins(&ctx.dialer);
@@ -151,11 +379,13 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     let mut skipped_nodes = Vec::new();
     let mut profile_nodes = Vec::new();
     let mut first_unusable: Option<String> = None;
+    let mut node_types: HashMap<String, String> = HashMap::new();
     for cfg in &profile.proxies {
         match build_node(cfg, &ctx.dialer) {
             Ok(node) => {
                 if registry.add_proxy_node(node, &cfg.server, &ctx.dialer) {
                     profile_nodes.push(cfg.name.clone());
+                    node_types.insert(cfg.name.clone(), cfg.kind.clone());
                 } else {
                     skipped_nodes.push(format!("节点 {} 重名，只保留第一个", cfg.name));
                 }
@@ -187,26 +417,40 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     let mut planned: Vec<(&GroupConfig, GroupKind)> = Vec::new();
     for cfg in &profile.groups {
         let Some(kind) = GroupKind::parse(&cfg.kind) else { continue };
-        if registry.declares(&cfg.name) || planned.iter().any(|(other, _)| other.name == cfg.name) {
+        if registry.declares(&cfg.name) || cfg.name == GLOBAL || planned.iter().any(|(other, _)| other.name == cfg.name) {
             warnings.push(format!("代理组 {} 与已有名字重复，已跳过", cfg.name));
             continue;
         }
         planned.push((cfg, kind));
     }
     let group_names: Vec<&str> = planned.iter().map(|(cfg, _)| cfg.name.as_str()).collect();
+
+    // ---- proxy providers, after the groups have their names
+    let reserved: HashSet<String> = group_names.iter().map(|n| n.to_string()).chain([GLOBAL.to_string()]).collect();
+    for (name, cfg) in &profile.proxy_providers {
+        let entry =
+            load_provider(name, cfg, ctx, &mut registry, &reserved, &mut node_types, &mut warnings, &mut cache_writes);
+        registry.providers.push(Arc::new(entry));
+    }
+    let provider_usable: usize = registry.providers.iter().map(|p| p.usable).sum();
+
     let mut lists: Vec<Members> = planned
         .iter()
-        .map(|(cfg, _)| {
-            if !cfg.providers.is_empty() {
-                warnings.push(format!("代理组 {} 引用了节点集（use），当前版本不支持，这部分成员缺失", cfg.name));
-            }
-            group_members(cfg, &profile_nodes, &group_names, &registry, &mut warnings)
-        })
+        .map(|(cfg, _)| group_members(cfg, &profile_nodes, &group_names, &registry, &node_types, &mut warnings))
         .collect();
     // Groups that refer to each other in a circle would never reach a node.
     for (at, member) in break_cycles(&group_names, &mut lists) {
         warnings.push(format!("代理组 {} 和 {member} 互相引用，已把 {member} 从 {} 的成员里去掉", group_names[at], group_names[at]));
         lists[at].unavailable.push((member, "和这个代理组互相引用".to_string()));
+    }
+
+    // Test results carry over from the configuration this one replaces.
+    if let Some(previous) = ctx.previous {
+        for name in &registry.node_order {
+            if let (Some(new), Some(old)) = (registry.node(name), previous.node(name)) {
+                new.inherit(old);
+            }
+        }
     }
 
     for ((cfg, kind), list) in planned.iter().zip(lists) {
@@ -227,6 +471,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         if let Some(tolerance) = cfg.tolerance {
             group.tolerance = tolerance.min(u16::MAX as u64) as u16;
         }
+        let before = ctx.previous.and_then(|r| r.group(&cfg.name)).filter(|g| g.kind == *kind).map(|g| g.now());
         if *kind == GroupKind::Selector {
             // A selector starts on its first member. When that one cannot be
             // used it starts on the next that can, but not if that is DIRECT:
@@ -234,18 +479,30 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
             // direct connection because the proxy turned out unusable. The
             // group then stays on the unusable member and refuses until the
             // user chooses. DIRECT listed first is the profile's own default.
-            let slid_to_direct = group.members.first().is_some_and(|first| {
-                cfg.proxies.first() != Some(first)
-                    && registry.node(first).is_some_and(|node| node.outbound.kind() == "Direct")
-            });
+            let lands_on_direct =
+                |group: &Group| registry.node(&group.now()).is_some_and(|node| node.outbound.kind() == "Direct");
+            let slid_to_direct = group.members.first().is_some_and(|first| cfg.proxies.first() != Some(first))
+                && lands_on_direct(&group);
             if slid_to_direct {
                 if let Some(first) = cfg.proxies.first() {
                     group.hold_on_unusable(first);
                 }
             }
-            if let Some(saved) = ctx.selected.get(&cfg.name) {
-                group.select(saved);
+            // What it was on before this reload, unless the user saved a choice.
+            if let Some(before) = &before {
+                group.select(before);
             }
+            if let Some(saved) = ctx.selected.get(&cfg.name) {
+                // A saved choice that is gone (a provider update removed the
+                // node) does not leave the group on DIRECT by default: it
+                // stays on the missing node and refuses until the user picks.
+                if !group.select(saved) && lands_on_direct(&group) {
+                    group.hold_on_unusable(saved);
+                    group.unavailable.push((saved.clone(), "上次选中的节点已经不在配置里（可能被节点集更新移除了）".into()));
+                }
+            }
+        } else if let Some(before) = &before {
+            group.restore_now(before);
         }
         if let Some(written) = cfg.on_failure.as_deref() {
             match OnFailure::parse(written) {
@@ -267,7 +524,13 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     // must not start out there by itself: its first group, else its first
     // node, else REJECT. Going direct in global mode is the user's to choose.
     if state == RuntimeState::Profile && registry.group_order.is_empty() {
-        global.select(profile_nodes.first().map(String::as_str).unwrap_or("REJECT"));
+        let first_node = profile_nodes.first().or_else(|| {
+            registry.providers.iter().flat_map(|p| p.nodes.iter()).find(|n| registry.contains(n))
+        });
+        global.select(first_node.map(String::as_str).unwrap_or("REJECT"));
+    }
+    if let Some(before) = ctx.previous.and_then(|r| r.group(GLOBAL)).map(|g| g.now()) {
+        global.select(&before);
     }
     if let Some(saved) = ctx.selected.get(GLOBAL) {
         global.select(saved);
@@ -278,66 +541,120 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     // ---- rule sets
     let mut sets = HashMap::new();
     let mut pending_sets = Vec::new();
+    let mut retry_sets = Vec::new();
     for (name, cfg) in &profile.rule_providers {
         let set = Arc::new(RuleSet::new(name, &cfg.behavior));
         let format = cfg.format.clone();
-        if format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("mrs")) {
-            warnings.push(format!("规则集 {name} 是 mrs 二进制格式，当前版本不支持，它不会匹配任何连接"));
-            sets.insert(name.clone(), set);
-            continue;
-        }
+        let mut problem: Option<String> = None;
         match cfg.kind.to_ascii_lowercase().as_str() {
+            "inline" if is_mrs(format.as_deref()) => problem = Some("inline 规则集不能是 mrs 格式".into()),
             "inline" => set.load_lines(cfg.payload.iter().map(String::as_str), ctx.geoip.as_ref()),
             "file" => match cfg.path.as_deref().map(|p| inside(ctx.dir, p)) {
-                Some(Some(path)) => match std::fs::read_to_string(&path) {
-                    Ok(text) => fill_set(&set, &text, format.as_deref(), ctx.geoip.as_ref(), &mut warnings),
-                    Err(_) => warnings.push(format!("规则集 {name} 的本地文件读不到")),
+                Some(Some(path)) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        if let Err(e) = fill_from_bytes(&set, &bytes, format.as_deref(), ctx.geoip.as_ref()) {
+                            problem = Some(format!("内容无法解析：{e:#}"));
+                        }
+                    }
+                    Err(_) => problem = Some("本地文件读不到".into()),
                 },
-                Some(None) => warnings.push(format!(
-                    "规则集 {name} 的路径指向数据目录之外，已忽略（只能用数据目录里的相对路径）"
-                )),
-                None => warnings.push(format!("规则集 {name} 没有写文件路径")),
+                Some(None) => problem = Some("路径指向数据目录之外，已忽略（只能用数据目录里的相对路径）".into()),
+                None => problem = Some("没有写文件路径".into()),
             },
             "http" => match cfg.url.as_ref().filter(|u| !u.is_empty()) {
                 Some(url) => {
-                    let cache = set_cache_path(ctx.dir, name, url);
+                    let cache = set_cache_path(ctx.dir, name, url, format.as_deref());
                     let max_age = Duration::from_secs(cfg.interval.filter(|i| *i > 0).unwrap_or(86_400));
                     let mut fresh = false;
-                    if let Ok(text) = std::fs::read_to_string(&cache) {
-                        fill_set(&set, &text, format.as_deref(), ctx.geoip.as_ref(), &mut warnings);
-                        fresh = std::fs::metadata(&cache)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| SystemTime::now().duration_since(t).ok())
-                            .is_some_and(|age| age < max_age);
+                    if let Some(body) = ctx.fetched.and_then(|f| f.bodies.get(&cache)) {
+                        match fill_from_bytes(&set, body, format.as_deref(), ctx.geoip.as_ref()) {
+                            Ok(()) => {
+                                cache_writes.push((cache.clone(), body.clone()));
+                                fresh = true;
+                            }
+                            Err(e) => problem = Some(format!("下载到的内容无法解析：{e:#}")),
+                        }
+                    }
+                    if !fresh {
+                        if let Ok(bytes) = std::fs::read(&cache) {
+                            match fill_from_bytes(&set, &bytes, format.as_deref(), ctx.geoip.as_ref()) {
+                                Ok(()) => {
+                                    fresh = modified(&cache)
+                                        .and_then(|t| SystemTime::now().duration_since(t).ok())
+                                        .is_some_and(|age| age < max_age);
+                                }
+                                Err(e) => problem = problem.or(Some(format!("缓存无法解析：{e:#}"))),
+                            }
+                        } else if problem.is_none() {
+                            problem = Some(match ctx.fetched.and_then(|f| f.errors.get(&cache)) {
+                                Some(e) => format!("首次下载失败：{e}"),
+                                None => "还没有下载".into(),
+                            });
+                        }
+                    }
+                    if !set.ready() {
+                        retry_sets.push((set.clone(), url.clone(), cache.clone(), format.clone()));
                     }
                     if !fresh {
                         pending_sets.push(PendingSet { set: set.clone(), url: url.clone(), cache, format });
                     }
                 }
-                None => warnings.push(format!("规则集 {name} 没有下载地址")),
+                None => problem = Some("没有下载地址".into()),
             },
-            other => warnings.push(format!("规则集 {name} 的来源类型 {other} 不认识")),
+            other => problem = Some(format!("来源类型 {other} 不认识")),
+        }
+        if let Some(why) = problem {
+            if set.ready() {
+                warnings.push(format!("规则集 {name} 用的是之前的内容：{why}"));
+            } else {
+                warnings.push(format!(
+                    "规则集 {name} 还没有内容（{why}）：在它载入之前，经过它、按后面的规则本该直连的连接会被拒绝"
+                ));
+            }
         }
         sets.insert(name.clone(), set);
     }
+
+    // ---- GEOSITE
+    let all_lines = || ctx.extra_rules.iter().chain(profile.rules.iter()).chain(profile.sub_rules.values().flatten());
+    let requests = geosite_requests(all_lines());
+    let geosite = if requests.is_empty() {
+        crate::geosite::Data::Missing
+    } else {
+        let (data, problem) = crate::geosite::open(ctx.dir, &requests);
+        if let Some(problem) = problem {
+            warnings.push(problem);
+        }
+        data
+    };
+    let lookup = |code: &str| -> Result<Option<Arc<crate::geosite::GeoSiteSet>>, String> {
+        match &geosite {
+            crate::geosite::Data::Missing => Ok(None),
+            crate::geosite::Data::Loaded(map) => map
+                .get(&code.trim().to_ascii_lowercase())
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("GEOSITE 数据里没有 {code} 这个分类")),
+        }
+    };
+    let inputs = Inputs { sets: &sets, geoip: ctx.geoip.as_ref(), geosite: &lookup, sub_rules: &profile.sub_rules };
 
     // ---- rules
     // A rule whose policy cannot be used stays in force and refuses; only a
     // line that cannot be understood is left out, and then the rules after
     // it decide (with nothing falling to direct at the end: see the router).
     let lines = ctx.extra_rules.iter().chain(profile.rules.iter());
-    let (rules, report) = RuleEngine::build(lines, &sets, ctx.geoip.as_ref(), |t| registry.contains(t));
+    let (mut rules, report) = RuleEngine::build_with(lines, &inputs, |t| registry.contains(t));
     // Problems are reported in order, the user's own first. Counting those
     // needs a second pass over just those few lines.
-    let (_, own) = RuleEngine::build(ctx.extra_rules, &sets, ctx.geoip.as_ref(), |t| registry.contains(t));
+    let (_, own) = RuleEngine::build_with(ctx.extra_rules, &inputs, |t| registry.contains(t));
     let refusal = |(line, target): &(String, String)| {
         let problem = registry.target_problem(target).unwrap_or_else(|| format!("策略 {target} 不可用"));
         format!("{line}（{problem}，命中的连接会被拒绝）")
     };
     let (own_skipped, their_skipped) = report.skipped.split_at(own.skipped.len().min(report.skipped.len()));
     let (own_refusing, their_refusing) = report.refusing.split_at(own.refusing.len().min(report.refusing.len()));
-    let custom_rules = ctx.extra_rules.len() - own_skipped.len();
+    let custom_rules = ctx.extra_rules.len() - own_skipped.iter().filter(|s| !s.starts_with("sub-rules ")).count();
     let custom_skipped: Vec<String> = own_skipped.iter().cloned().chain(own_refusing.iter().map(refusal)).collect();
     if !own_skipped.is_empty() {
         warnings.push(format!("自定义规则里有 {} 条没有生效：", own_skipped.len()));
@@ -355,49 +672,80 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         warnings.push(format!("有 {} 条规则指向用不了的策略：", their_refusing.len()));
         warnings.extend(summarize(their_refusing.iter().map(refusal).collect(), 8));
     }
-    let uses_geoip = rules.rules().iter().any(|r| &*r.kind == "GEOIP" && !r.payload.eq_ignore_ascii_case("LAN"));
     if state == RuntimeState::Profile && !rules.rules().iter().any(|r| &*r.kind == "MATCH") {
         warnings.push("配置里没有兜底的 MATCH 规则：没有任何规则匹配的连接会被拒绝".to_string());
+    }
+    // For rules whose data is not loaded yet (see `rules`).
+    rules.set_direct_like(|t| registry.may_go_direct(t));
+    registry.add_refusal(
+        HOLD_TARGET,
+        "前面有规则集或 GEOSITE 数据还没有载入，这个连接本来可能该走代理；按后面的规则它会直连，所以先拒绝，数据载入后自动恢复",
+    );
+    let wants_geosite = rules.wants_geosite();
+    if wants_geosite {
+        warnings.push(
+            "GEOSITE 数据还没有下载：在它就绪之前，经过 GEOSITE 规则、按后面的规则本该直连的连接会被拒绝".to_string(),
+        );
     }
 
     // ---- can this configuration carry anything at all?
     // Deliberately narrow: the profile says where its nodes come from (a
-    // `proxies:` list, or groups that take theirs from proxy providers), not
-    // one node can be used, and no rule leads anywhere but to a refusal.
-    // Such a runtime would refuse every connection, so it must not replace
-    // one that works: this is what a subscription looks like after its
-    // provider switched every node to a protocol Ferry does not speak.
-    // Anything less than that is reported and left to the user, because
-    // refusing what cannot be routed is already the safe outcome, and a
-    // profile without nodes (only rules, say `MATCH,REJECT`) is the user's
-    // own business.
+    // `proxies:` list, or proxy providers), not one node can be used (after
+    // the providers were loaded from their cache or first download), and
+    // no rule leads anywhere but to a refusal. Such a runtime would refuse
+    // every connection, so it must not replace one that works: this is
+    // what a subscription looks like after its provider switched every
+    // node to a protocol Ferry does not speak, or when its node list cannot
+    // be downloaded. Anything less than that is reported and left to the
+    // user, because refusing what cannot be routed is already the safe
+    // outcome, and a profile without nodes (only rules, say `MATCH,REJECT`)
+    // is the user's own business.
     let mut blocking = None;
-    let from_providers = profile.groups.iter().any(|g| !g.providers.is_empty());
-    if state == RuntimeState::Profile && (profile.declared_proxies > 0 || from_providers) && profile_nodes.is_empty() {
-        let mut targets: Vec<&str> = rules.rules().iter().map(|r| &*r.target).collect();
-        targets.sort_unstable();
-        targets.dedup();
-        let carries = targets
-            .iter()
-            .any(|t| registry.route(t).is_ok_and(|r| r.node.outbound.kind() != "Reject"));
+    let from_providers = !profile.proxy_providers.is_empty()
+        || profile.groups.iter().any(|g| !g.providers.is_empty() || g.include_all_providers);
+    let declares_nodes = profile.declared_proxies > 0 || from_providers;
+    if state == RuntimeState::Profile && declares_nodes && profile_nodes.is_empty() && provider_usable == 0 {
+        let targets = rules.targets();
+        let carries = targets.iter().any(|t| registry.route(t).is_ok_and(|r| r.node.outbound.kind() != "Reject"));
         if !carries {
-            let nodes = if profile.declared_proxies > 0 {
+            let mut parts = Vec::new();
+            if profile.declared_proxies > 0 {
                 let why = first_unusable.map(|r| format!("，例如：{r}")).unwrap_or_default();
-                format!("配置里的 {} 个节点一个都用不了{why}", profile.declared_proxies)
-            } else {
-                "配置里的节点都来自节点集（proxy-providers），当前版本还不支持".to_string()
-            };
-            blocking = Some(format!("{nodes}；也没有任何规则能让连接出去，启用它只会让所有连接被拒绝"));
+                parts.push(format!("配置里的 {} 个节点一个都用不了{why}", profile.declared_proxies));
+            }
+            if from_providers {
+                let why: Vec<String> = registry
+                    .providers
+                    .iter()
+                    .map(|p| match &p.load_error {
+                        Some(e) if p.nodes.is_empty() => format!("{}：{e}", p.name),
+                        _ if p.nodes.is_empty() => format!("{}：没有节点", p.name),
+                        _ => format!("{}：{} 个节点都用不了", p.name, p.nodes.len()),
+                    })
+                    .collect();
+                parts.push(if why.is_empty() {
+                    "代理组引用的节点集（proxy-providers）在配置里不存在".to_string()
+                } else {
+                    format!("节点集里没有可用的节点（{}）", why.join("；"))
+                });
+            }
+            blocking = Some(format!("{}；也没有任何规则能让连接出去，启用它只会让所有连接被拒绝", parts.join("，")));
         }
     }
 
     Loaded {
+        wants_geoip: rules.wants_geoip(),
         runtime: Runtime { registry, rules, custom_rules, state },
         pending_sets,
-        wants_geoip: uses_geoip && ctx.geoip.is_none(),
         warnings,
         custom_skipped,
         blocking,
+        cache_writes,
+        plan: Plan {
+            wants_geosite,
+            geosite_url: profile.geox_url.geosite.clone().filter(|u| !u.is_empty()),
+            retry_sets,
+        },
     }
 }
 
@@ -452,25 +800,28 @@ fn break_cycles(names: &[&str], lists: &mut [Members]) -> Vec<(usize, String)> {
     removed
 }
 
+/// A group's members: the ones it lists (`proxies`), then the ones it
+/// gathers: every profile node (`include-all`, `include-all-proxies`) and
+/// the nodes of its providers (`use`, or every provider with `include-all`
+/// or `include-all-providers`). `filter`, `exclude-filter` and
+/// `exclude-type` apply to the gathered ones, as in mihomo.
 fn group_members(
     cfg: &GroupConfig,
     profile_nodes: &[String],
     group_names: &[&str],
     registry: &Registry,
+    node_types: &HashMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Members {
-    let compile = |pattern: &Option<String>, what: &str, warnings: &mut Vec<String>| {
-        let pattern = pattern.as_ref().filter(|p| !p.is_empty())?;
-        match Regex::new(pattern) {
-            Ok(re) => Some(re),
-            Err(_) => {
-                warnings.push(format!("代理组 {} 的{what}正则无法编译，已忽略：{pattern}", cfg.name));
-                None
-            }
-        }
+    let filter =
+        NodeFilter::new(&cfg.filter, &cfg.exclude_filter, &cfg.exclude_type, &format!("代理组 {} ", cfg.name), warnings);
+    let keeps = |name: &str| {
+        let kinds = [
+            node_types.get(name).map(String::as_str).unwrap_or(""),
+            registry.node(name).map(|n| n.outbound.kind()).unwrap_or(""),
+        ];
+        filter.keeps(name, kinds[0]) && (kinds[1].is_empty() || filter.keeps(name, kinds[1]))
     };
-    let filter = compile(&cfg.filter, "筛选", warnings);
-    let exclude = compile(&cfg.exclude_filter, "排除", warnings);
 
     let mut members: Vec<String> = Vec::new();
     let mut unavailable: Vec<(String, String)> = Vec::new();
@@ -489,10 +840,37 @@ fn group_members(
     }
     if cfg.include_all || cfg.include_all_proxies {
         for name in profile_nodes {
-            let wanted = filter.as_ref().is_none_or(|re| re.is_match(name))
-                && !exclude.as_ref().is_some_and(|re| re.is_match(name));
-            if wanted && !members.contains(name) {
+            if keeps(name) && !members.contains(name) {
                 members.push(name.clone());
+            }
+        }
+    }
+    let mut wanted: Vec<&str> = cfg.providers.iter().map(String::as_str).collect();
+    if cfg.include_all || cfg.include_all_providers {
+        wanted.extend(registry.providers.iter().map(|p| p.name.as_str()));
+    }
+    let mut seen = HashSet::new();
+    for provider in wanted {
+        if !seen.insert(provider) {
+            continue;
+        }
+        let Some(entry) = registry.provider(provider) else {
+            unavailable.push((provider.to_string(), "配置里没有这个节点集（proxy-providers）".to_string()));
+            continue;
+        };
+        if entry.nodes.is_empty() {
+            let why = entry.load_error.clone().unwrap_or_else(|| "节点集是空的".into());
+            unavailable.push((format!("节点集 {provider}"), why));
+            continue;
+        }
+        for name in &entry.nodes {
+            if !keeps(name) || members.contains(name) || unavailable.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            match registry.unavailable(name) {
+                Some(reason) => unavailable.push((name.clone(), reason.to_string())),
+                None if registry.contains(name) => members.push(name.clone()),
+                None => {}
             }
         }
     }
@@ -519,18 +897,31 @@ fn inside(dir: &Path, relative: &str) -> Option<PathBuf> {
     (stays && !relative.is_empty()).then(|| dir.join(path))
 }
 
-fn set_cache_path(dir: &Path, name: &str, url: &str) -> PathBuf {
+fn is_mrs(format: Option<&str>) -> bool {
+    format.is_some_and(|f| f.eq_ignore_ascii_case("mrs"))
+}
+
+/// Where a remote rule set is cached.
+pub fn set_cache_path(dir: &Path, name: &str, url: &str, format: Option<&str>) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    dir.join("rules").join(format!("{safe}-{:016x}.txt", hasher.finish()))
+    let ext = if is_mrs(format) { "mrs" } else { "txt" };
+    dir.join("rules").join(format!("{safe}-{:016x}.{ext}", hasher.finish()))
 }
 
-fn fill_set(set: &RuleSet, text: &str, format: Option<&str>, geoip: Option<&Arc<GeoIp>>, warnings: &mut Vec<String>) {
-    match provider_lines(text, format) {
-        Ok(lines) => set.load_lines(lines.iter().map(String::as_str), geoip),
-        Err(e) => warnings.push(format!("规则集 {} 的内容无法解析：{e}", set.name)),
+/// Replaces a rule set's content from a file or a download: MRS (binary),
+/// YAML with `payload:`, or plain text lines.
+pub fn fill_from_bytes(set: &RuleSet, bytes: &[u8], format: Option<&str>, geoip: Option<&Arc<GeoIp>>) -> Result<()> {
+    if is_mrs(format) {
+        let (content, count) = crate::mrs::parse(bytes, &set.behavior)?;
+        set.load_mrs(content, count);
+        return Ok(());
     }
+    let text = String::from_utf8_lossy(bytes);
+    let lines = provider_lines(&text, format)?;
+    set.load_lines(lines.iter().map(String::as_str), geoip);
+    Ok(())
 }
 
 /// Extracts the entries of a rule-provider file. YAML files hold them under
@@ -538,7 +929,7 @@ fn fill_set(set: &RuleSet, text: &str, format: Option<&str>, geoip: Option<&Arc<
 pub fn provider_lines(text: &str, format: Option<&str>) -> Result<Vec<String>> {
     let format = format.map(str::to_ascii_lowercase);
     if format.as_deref() == Some("mrs") {
-        bail!("不支持 mrs 格式");
+        bail!("mrs 是二进制格式，不能按文本读");
     }
     let looks_yaml = text.lines().any(|l| l.trim_end() == "payload:" || l.starts_with("payload:"));
     if format.as_deref() == Some("yaml") || (format.is_none() && looks_yaml) {
@@ -566,7 +957,7 @@ mod tests {
     use super::*;
 
     fn ctx<'a>(dir: &'a Path, selected: &'a HashMap<String, String>) -> LoadContext<'a> {
-        LoadContext { dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure: selected }
+        LoadContext { dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure: selected, fetched: None, previous: None }
     }
 
     #[test]
@@ -625,6 +1016,8 @@ rules:
                 selected: &selected,
                 extra_rules: &[],
                 on_failure: &HashMap::new(),
+                fetched: None,
+                previous: None,
             },
         );
         let reg = &loaded.runtime.registry;
@@ -754,6 +1147,8 @@ rules:
                 selected: &selected,
                 extra_rules: &extra,
                 on_failure: &selected,
+                fetched: None,
+                previous: None,
             },
         );
         let rules: Vec<String> =
@@ -802,7 +1197,7 @@ rules:
         let dir = std::env::temp_dir();
         load(
             &profile,
-            &LoadContext { dir: &dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure },
+            &LoadContext { dir: &dir, dialer: Dialer::system(), geoip: None, selected, extra_rules: &[], on_failure, fetched: None, previous: None },
         )
     }
 

@@ -50,3 +50,5 @@ tracing-subscriber = "0.3.24"
 uuid = { version = "1.29.3", features = ["v4"] }
 webpki-roots = "1.0.12"
 aho-corasick = "1.1.5"
+# MRS rule sets (mihomo's binary format) are zstd streams.
+zstd = { version = "0.13.3", default-features = false }

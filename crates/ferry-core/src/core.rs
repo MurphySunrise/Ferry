@@ -131,6 +131,8 @@ struct Prepared {
     /// Where the profile wants its GeoIP database from.
     geox: Option<String>,
     node_count: usize,
+    /// The profile's `listeners:`.
+    listeners: crate::listeners::Section,
 }
 
 #[derive(Debug)]
@@ -174,6 +176,8 @@ pub struct Core {
     pub stats: Arc<Stats>,
     pub logs: Arc<LogBus>,
     pub profiles: ProfileStore,
+    /// The profile's extra ports (`listeners:`).
+    pub listeners: Arc<crate::listeners::Listeners>,
     settings: Mutex<Settings>,
     /// One dialer for the whole run: it remembers which address of each
     /// proxy server works best, and that must survive profile reloads.
@@ -375,6 +379,7 @@ impl Core {
         let want_sysproxy = settings.sys_proxy;
         let want_tun = settings.tun;
         let active = settings.active_profile.clone();
+        let listeners = Arc::new(crate::listeners::Listeners::new(&dir));
         let core = Arc::new(Core {
             dir,
             secret,
@@ -383,6 +388,7 @@ impl Core {
             dispatcher,
             stats,
             logs,
+            listeners,
             profiles,
             custom_skipped: Mutex::new(Vec::new()),
             load_error: Mutex::new(None),
@@ -603,6 +609,8 @@ impl Core {
     }
 
     pub async fn restart_listener(self: &Arc<Self>) {
+        // First the listeners: one on the mixed port's new number gives it up.
+        self.sync_listeners().await;
         let (port, allow_lan) = {
             let s = self.settings.lock();
             (s.mixed_port, s.allow_lan)
@@ -678,6 +686,19 @@ impl Core {
     /// carry nothing at all (see `Loaded::blocking`). Everything short of
     /// that loads, with what cannot be routed refused and reported.
     fn prepare(&self, source: Source<'_>, rules: Option<&[String]>) -> CoreResult<Prepared> {
+        self.prepare_with(source, rules, None)
+    }
+
+    /// [`prepare`] with provider and rule-set content downloaded for this
+    /// load (`providers::prefetch`), written to the cache only by `commit`.
+    ///
+    /// [`prepare`]: Core::prepare
+    fn prepare_with(
+        &self,
+        source: Source<'_>,
+        rules: Option<&[String]>,
+        fetched: Option<&crate::providers::Fetched>,
+    ) -> CoreResult<Prepared> {
         let (id, text) = match source {
             Source::None => (None, None),
             Source::Stored(id) => {
@@ -694,6 +715,7 @@ impl Core {
             let rules = if rules.is_some() { Vec::new() } else { settings.custom_rules.clone() };
             (of(&settings.selected), of(&settings.on_failure), rules)
         };
+        let running = self.dispatcher.runtime.load_full();
         let ctx = LoadContext {
             dir: &self.dir,
             dialer: self.dialer(),
@@ -701,9 +723,13 @@ impl Core {
             selected: &selected,
             extra_rules: rules.unwrap_or(&saved_rules),
             on_failure: &on_failure,
+            fetched,
+            // Reloading the profile that is running: test results, choices
+            // and provider history carry over.
+            previous: (id.is_some() && self.active_profile().as_deref() == id).then_some(&running.registry),
         };
         let Some(text) = text else {
-            return Ok(Prepared { loaded: loader::passthrough(&ctx), geox: None, node_count: 0 });
+            return Ok(Prepared { loaded: loader::passthrough(&ctx), geox: None, node_count: 0, listeners: Default::default() });
         };
         let profile = crate::profiles::validate(&text)
             .map_err(|e| CoreError::BadRequest(explain_profile_error(&text, &e)))?;
@@ -711,7 +737,8 @@ impl Core {
         if let Some(why) = &loaded.blocking {
             return Err(CoreError::BadRequest(why.clone()));
         }
-        Ok(Prepared { loaded, geox: profile.geox_url.mmdb.clone(), node_count: profile.proxies.len() })
+        let listeners = crate::listeners::parse(&text);
+        Ok(Prepared { loaded, geox: profile.geox_url.mmdb.clone(), node_count: profile.proxies.len(), listeners })
     }
 
     /// Makes a prepared configuration the running one. The router sees the
@@ -719,7 +746,14 @@ impl Core {
     /// single pointer store. Nothing in here can fail. The caller holds
     /// `reload_lock`.
     fn commit(self: &Arc<Self>, id: Option<String>, prepared: Prepared, close_connections: bool) {
-        let Prepared { loaded, geox, .. } = prepared;
+        let Prepared { loaded, geox, listeners, .. } = prepared;
+        // Listeners follow the new profile: changed ones restart, the rest
+        // keep their ports and connections.
+        self.listeners.set_profile(listeners);
+        {
+            let core = self.clone();
+            tokio::spawn(async move { core.sync_listeners().await });
+        }
         *self.custom_skipped.lock() = loaded.custom_skipped;
         for warning in &loaded.warnings {
             warn!("{warning}");
@@ -758,7 +792,12 @@ impl Core {
             release_free_memory();
         });
 
+        // Proxy providers: what this configuration was built from is cached
+        // now that it runs; updates and health checks start (see providers).
+        crate::providers::persist(&loaded.cache_writes);
+        let provider_tasks = crate::providers::spawn(self, &runtime, loaded.plan);
         let mut tasks = vec![tokio::spawn(health_checks(self.clone(), runtime))];
+        tasks.extend(provider_tasks);
         if !loaded.pending_sets.is_empty() || loaded.wants_geoip {
             tasks.push(tokio::spawn(fetch_assets(self.clone(), loaded.pending_sets, loaded.wants_geoip, geox)));
         }
@@ -841,7 +880,8 @@ impl Core {
             Some(id) => Source::Stored(id),
             None => Source::None,
         };
-        match self.prepare(source, None) {
+        let fetched = self.prefetch_stored(id.as_deref()).await;
+        match self.prepare_with(source, None, Some(&fetched)) {
             Ok(prepared) => {
                 self.commit(id, prepared, close_connections);
                 Ok(())
@@ -864,6 +904,31 @@ impl Core {
         Box::pin(async move { self.apply_profile(id, close_connections).await })
     }
 
+    /// The port downloads may fall back to going through, if it is up.
+    fn download_port(&self) -> Option<u16> {
+        self.listener_error().is_none().then(|| self.mixed_port())
+    }
+
+    /// Downloads what the stored profile `id` needs and has never had
+    /// (`providers::prefetch`).
+    async fn prefetch_stored(&self, id: Option<&str>) -> crate::providers::Fetched {
+        match id.map(|id| self.profiles.read(id)) {
+            Some(Ok(text)) => crate::providers::prefetch(&self.dir, &text, self.download_port()).await,
+            _ => Default::default(),
+        }
+    }
+
+    /// Builds the active profile again with proxy-provider content that was
+    /// just downloaded and checked, and swaps it in; or, if the result does
+    /// not pass, changes nothing (see `providers`).
+    pub(crate) async fn reload_staged(self: &Arc<Self>, fetched: crate::providers::Fetched) -> CoreResult<()> {
+        let _guard = self.reload_lock.lock().await;
+        let id = self.active_profile().ok_or_else(|| CoreError::BadRequest("当前没有在用的订阅".into()))?;
+        let prepared = self.prepare_with(Source::Stored(&id), None, Some(&fetched))?;
+        self.commit(Some(id), prepared, false);
+        Ok(())
+    }
+
     pub fn active_profile(&self) -> Option<String> {
         self.settings.lock().active_profile.clone()
     }
@@ -882,8 +947,9 @@ impl Core {
         };
         // Checked before it is stored: text that is not a profile, or a
         // profile that could carry nothing, leaves no file behind.
+        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
         let _guard = self.reload_lock.lock().await;
-        let prepared = self.prepare(Source::Text { id: None, text: &content }, None)?;
+        let prepared = self.prepare_with(Source::Text { id: None, text: &content }, None, Some(&fetched))?;
         let meta = self
             .profiles
             .add_checked(name, url, &content, &info, prepared.node_count)
@@ -916,8 +982,9 @@ impl Core {
         // build and check the new configuration, replace the file (one
         // rename), swap the configuration in (cannot fail).
         let (content, info) = self.download_profile(&url).await?;
+        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
         let _guard = self.reload_lock.lock().await;
-        let prepared = match self.prepare(Source::Text { id: Some(id), text: &content }, None) {
+        let prepared = match self.prepare_with(Source::Text { id: Some(id), text: &content }, None, Some(&fetched)) {
             Ok(prepared) => prepared,
             Err(e) => {
                 if self.active_profile().as_deref() == Some(id) {
@@ -1621,6 +1688,7 @@ impl Core {
         };
         tokio::join!(tun, sysproxy);
         *self.listener.lock().await = None;
+        self.listeners.stop_all().await;
         self.stats.close_all();
         self.save_addresses();
     }
@@ -1848,7 +1916,7 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
     if groups.is_empty() {
         return;
     }
-    let mut rule_targets: Vec<&str> = runtime.rules.rules().iter().map(|r| &*r.target).collect();
+    let mut rule_targets: Vec<&str> = runtime.rules.targets();
     rule_targets.sort_unstable();
     rule_targets.dedup();
 
@@ -1913,10 +1981,9 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
             async move {
                 match download_any(&p.url, via, Duration::from_secs(30)).await {
                     Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        match loader::provider_lines(&text, p.format.as_deref()) {
-                            Ok(lines) => {
-                                p.set.load_lines(lines.iter().map(String::as_str), core.geoip().as_ref());
+                        // Text, YAML or MRS.
+                        match loader::fill_from_bytes(&p.set, &bytes, p.format.as_deref(), core.geoip().as_ref()) {
+                            Ok(()) => {
                                 if let Err(e) = fsutil::write(&p.cache, &bytes) {
                                     warn!("规则集 {} 的缓存没能写入：{e}", p.set.name);
                                 }
@@ -1925,7 +1992,8 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
                             Err(e) => warn!("规则集 {} 下载到的内容无法解析：{e:#}", p.set.name),
                         }
                     }
-                    Err(e) => warn!("规则集 {} 下载失败，暂时不会匹配任何连接：{e:#}", p.set.name),
+                    Err(e) if p.set.ready() => warn!("规则集 {} 下载失败，继续使用缓存的内容：{e:#}", p.set.name),
+                    Err(e) => warn!("规则集 {} 下载失败，在它载入之前按“未就绪”处理：{e:#}", p.set.name),
                 }
             }
         })
@@ -2237,7 +2305,7 @@ mod fail_closed_tests {
         },
         Degraded {
             name: "rules that cannot be read, and no catch-all",
-            yaml: "rules:\n  - MADE-UP,x,DIRECT\n  - AND,((DST-PORT,{B}),(NETWORK,tcp)),DIRECT\n  - DST-PORT,{B}\n  - DST-PORT,{A},DIRECT\n",
+            yaml: "rules:\n  - MADE-UP,x,DIRECT\n  - AND,((DST-PORT,{B}),(MADE-UP,x)),DIRECT\n  - DST-PORT,{B}\n  - DST-PORT,{A},DIRECT\n",
             a_direct: true,
             global_direct: false,
         },

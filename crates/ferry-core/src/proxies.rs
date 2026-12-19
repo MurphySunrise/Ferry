@@ -104,11 +104,17 @@ impl Node {
 
     /// Runs the URL test through every address at once, records the results
     /// and makes the fastest working address the one new connections use.
-    async fn test_each_address(&self, ips: Vec<IpAddr>, url: &str, timeout: Duration) -> io::Result<u16> {
+    async fn test_each_address(
+        &self,
+        ips: Vec<IpAddr>,
+        url: &str,
+        timeout: Duration,
+        expected: Option<&crate::rules::PortSet>,
+    ) -> io::Result<u16> {
         let endpoint = self.endpoint.as_ref().expect("candidates imply an endpoint");
         let outbound = self.outbound.as_ref();
         let results = futures_util::future::join_all(ips.iter().map(|&ip| async move {
-            (ip, bounded(timeout, with_pinned_ip(ip, url_test(outbound, url))).await)
+            (ip, bounded(timeout, with_pinned_ip(ip, url_test_expecting(outbound, url, expected))).await)
         }))
         .await;
 
@@ -138,6 +144,18 @@ impl Node {
         self.history.lock().iter().copied().collect()
     }
 
+    /// Takes over the test results of the node of the same name in the
+    /// configuration this one replaces, when it is the same server: a
+    /// reload (a provider update, say) must not make every automatic group
+    /// start over as if nothing had been tested.
+    pub fn inherit(&self, old: &Node) {
+        if self.outbound.kind() != old.outbound.kind() || self.server() != old.server() {
+            return;
+        }
+        *self.history.lock() = old.history.lock().clone();
+        *self.addresses.lock() = old.addresses.lock().clone();
+    }
+
     /// The latest result if it is younger than `max_age`.
     pub fn recent(&self, max_age: Duration) -> Option<u16> {
         let last = *self.history.lock().back()?;
@@ -149,7 +167,7 @@ impl Node {
         self.history.lock().back().map(|r| r.delay)
     }
 
-    fn record(&self, delay: u16) {
+    pub(crate) fn record(&self, delay: u16) {
         let mut h = self.history.lock();
         if h.len() >= HISTORY {
             h.pop_front();
@@ -161,11 +179,24 @@ impl Node {
     /// When the node's server name has several addresses, each one is tested
     /// and the node's delay is that of the best.
     pub async fn test(&self, url: &str, timeout: Duration) -> io::Result<u16> {
+        self.test_expecting(url, timeout, None).await
+    }
+
+    /// [`test`] that also requires the answer's status code to be in
+    /// `expected` (a provider's `expected-status`).
+    ///
+    /// [`test`]: Node::test
+    pub async fn test_expecting(
+        &self,
+        url: &str,
+        timeout: Duration,
+        expected: Option<&crate::rules::PortSet>,
+    ) -> io::Result<u16> {
         let result = match self.candidate_addresses().await {
-            Some(ips) => self.test_each_address(ips, url, timeout).await,
+            Some(ips) => self.test_each_address(ips, url, timeout, expected).await,
             None => {
                 self.addresses.lock().clear();
-                bounded(timeout, url_test(self.outbound.as_ref(), url)).await
+                bounded(timeout, url_test_expecting(self.outbound.as_ref(), url, expected)).await
             }
         };
         self.record(*result.as_ref().unwrap_or(&0));
@@ -306,6 +337,16 @@ impl Group {
         true
     }
 
+    /// Puts an automatic group back on the member it was on before a
+    /// reload, if that is still a member.
+    pub fn restore_now(&self, member: &str) -> bool {
+        if !self.members.iter().any(|m| m == member) {
+            return false;
+        }
+        *self.selected.lock() = member.to_string();
+        true
+    }
+
     /// Leaves a selector on a member that cannot be used, so that it refuses
     /// until the user picks another. For the loader, when the member the
     /// profile lists first is unusable and the only thing left to slide to
@@ -417,6 +458,11 @@ pub struct Registry {
     pub unavailable_order: Vec<String>,
     /// Group names in profile order, without GLOBAL.
     pub group_order: Vec<String>,
+    /// The profile's proxy providers, in the order they were loaded.
+    pub providers: Vec<Arc<crate::providers::ProviderEntry>>,
+    /// Names that refuse with a reason without being a node or a group (the
+    /// stand-in for a rule whose data is not loaded yet).
+    refusals: HashMap<String, String>,
 }
 
 pub const GLOBAL: &str = "GLOBAL";
@@ -440,6 +486,38 @@ impl Registry {
         self.unavailable_order.push(name.to_string());
         self.unavailable.insert(name.to_string(), reason.to_string());
         true
+    }
+
+    /// Makes `name` a policy that refuses every connection with `reason`.
+    pub fn add_refusal(&mut self, name: &str, reason: &str) {
+        self.refusals.insert(name.to_string(), reason.to_string());
+    }
+
+    pub fn provider(&self, name: &str) -> Option<&Arc<crate::providers::ProviderEntry>> {
+        self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// Whether a connection sent to `name` may end on DIRECT: it is DIRECT,
+    /// or a group with a way to DIRECT through its members or by its
+    /// failure policy as it is set now.
+    pub fn may_go_direct(&self, name: &str) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![name.to_string()];
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if self.nodes.get(&n).is_some_and(|node| node.outbound.kind() == "Direct") {
+                return true;
+            }
+            if let Some(group) = self.groups.get(&n) {
+                if group.on_failure() == OnFailure::Direct {
+                    return true;
+                }
+                stack.extend(group.members.iter().cloned());
+            }
+        }
+        false
     }
 
     /// Adds a proxy node together with its server host name, so that a test
@@ -531,6 +609,9 @@ impl Registry {
             return Ok(Resolved { node: node.clone(), chain: vec![name.to_string()], fallback: None });
         }
         let Some(group) = self.groups.get(name) else {
+            if let Some(why) = self.refusals.get(name) {
+                return Err(Failure { kind: FailureKind::Unavailable, at: name.to_string(), reason: why.clone() });
+            }
             let (kind, reason) = match self.unavailable.get(name) {
                 Some(why) => (FailureKind::Unavailable, format!("{name} 不可用：{why}")),
                 None => (FailureKind::Missing, format!("策略 {name} 不存在")),
@@ -803,6 +884,15 @@ fn parse_url(url: &str) -> io::Result<TestUrl> {
 /// Opens a connection to the URL's host through `outbound`, sends one GET and
 /// waits for the status line. Returns the elapsed time in ms (at least 1).
 pub async fn url_test(outbound: &dyn Outbound, url: &str) -> io::Result<u16> {
+    url_test_expecting(outbound, url, None).await
+}
+
+/// [`url_test`] that also checks the status code against `expected`.
+pub async fn url_test_expecting(
+    outbound: &dyn Outbound,
+    url: &str,
+    expected: Option<&crate::rules::PortSet>,
+) -> io::Result<u16> {
     let u = parse_url(url)?;
     let started = Instant::now();
     let stream = outbound.connect_tcp(&Target::from_host_port(&u.host, u.port)).await?;
@@ -814,23 +904,32 @@ pub async fn url_test(outbound: &dyn Outbound, url: &str) -> io::Result<u16> {
         let name = rustls_pki_types::ServerName::try_from(u.host.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "测速地址的主机名无效"))?;
         let mut tls = tokio_rustls::TlsConnector::from(tls_config()).connect(name, stream).await?;
-        exchange(&mut tls, &request).await?;
+        exchange(&mut tls, &request, expected).await?;
     } else {
         let mut stream = stream;
-        exchange(&mut stream, &request).await?;
+        exchange(&mut stream, &request, expected).await?;
     }
     Ok(started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16)
 }
 
-async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(s: &mut S, request: &str) -> io::Result<()> {
+async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    s: &mut S,
+    request: &str,
+    expected: Option<&crate::rules::PortSet>,
+) -> io::Result<()> {
     s.write_all(request.as_bytes()).await?;
     s.flush().await?;
     let mut head = [0u8; 12];
     s.read_exact(&mut head).await?;
-    if head.starts_with(b"HTTP/1.") {
-        Ok(())
-    } else {
-        Err(io::Error::new(io::ErrorKind::InvalidData, "测速目标返回的不是 HTTP 响应"))
+    if !head.starts_with(b"HTTP/1.") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "测速目标返回的不是 HTTP 响应"));
+    }
+    let Some(expected) = expected else { return Ok(()) };
+    let status = std::str::from_utf8(&head[9..12]).ok().and_then(|s| s.parse::<u16>().ok());
+    match status {
+        Some(code) if expected.contains(code) => Ok(()),
+        Some(code) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("测速目标返回 {code}，不是期望的状态码"))),
+        None => Err(io::Error::new(io::ErrorKind::InvalidData, "测速目标的状态行无法识别")),
     }
 }
 

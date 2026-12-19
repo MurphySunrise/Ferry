@@ -1,5 +1,8 @@
 //! The mixed port: HTTP proxy and SOCKS5 on one listener, told apart by the
-//! first byte of each connection.
+//! first byte of each connection. The same code serves the profile's
+//! `listeners:` ([`crate::listeners`]), each with its own [`InboundOptions`]:
+//! which protocols, which users, whether UDP, and the proxy it sends
+//! everything to.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -8,6 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use ferry_common::{InboundHandler, InboundKind, Network, Session, Target, UdpAssociation};
@@ -21,18 +25,106 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEAD: usize = 32 * 1024;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 
+/// One user name and password a listener accepts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Credential({}, ***)", self.username)
+    }
+}
+
+/// What one listener accepts, and how it labels what it accepts. Read for
+/// each new connection, so a change applies to the next one without the
+/// port being closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboundOptions {
+    /// The listener's name; `None` for the mixed port.
+    pub name: Option<String>,
+    pub http: bool,
+    pub socks: bool,
+    /// SOCKS5 UDP ASSOCIATE.
+    pub udp: bool,
+    /// Empty: no authentication.
+    pub users: Vec<Credential>,
+    /// Everything goes to this proxy or group, bypassing the rules.
+    pub proxy: Option<String>,
+}
+
+impl InboundOptions {
+    /// The mixed port: both protocols, UDP, no users, routed by the rules.
+    pub fn mixed() -> InboundOptions {
+        InboundOptions { name: None, http: true, socks: true, udp: true, users: Vec::new(), proxy: None }
+    }
+
+    fn session(&self, network: Network, kind: InboundKind, peer: SocketAddr, local: Option<SocketAddr>, target: Target) -> Session {
+        let mut session = Session::new(network, kind, peer, target);
+        session.inbound_addr = local;
+        session.inbound_name = self.name.clone();
+        session.special_proxy = self.proxy.clone();
+        session
+    }
+
+    /// Whether `user` and `password` are one of the accepted pairs. Every
+    /// pair is compared in full, in time that does not depend on where the
+    /// first difference is.
+    pub fn accepts(&self, user: &[u8], password: &[u8]) -> bool {
+        let mut ok = 0u8;
+        for c in &self.users {
+            ok |= ct_eq(c.username.as_bytes(), user) & ct_eq(c.password.as_bytes(), password);
+        }
+        ok == 1
+    }
+}
+
+/// 1 when equal, 0 when not, without stopping at the first difference.
+fn ct_eq(a: &[u8], b: &[u8]) -> u8 {
+    let n = a.len().max(b.len());
+    let mut diff = (a.len() != b.len()) as u8;
+    for i in 0..n {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    std::hint::black_box(diff == 0) as u8
+}
+
 pub struct MixedListener {
     pub addr: SocketAddr,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl MixedListener {
+    /// Stops accepting and returns once the port is released. Connections
+    /// already accepted are not affected.
+    pub async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 impl Drop for MixedListener {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
 pub async fn start(addr: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Result<MixedListener> {
+    start_with(addr, handler, Arc::new(ArcSwap::from_pointee(InboundOptions::mixed()))).await
+}
+
+/// A listener with its own options; see [`InboundOptions`].
+pub async fn start_with(
+    addr: SocketAddr,
+    handler: Arc<dyn InboundHandler>,
+    options: Arc<ArcSwap<InboundOptions>>,
+) -> io::Result<MixedListener> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -40,9 +132,10 @@ pub async fn start(addr: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Re
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     let handler = handler.clone();
+                    let options = options.load_full();
                     tokio::spawn(async move {
                         let _ = stream.set_nodelay(true);
-                        if let Err(e) = serve(stream, peer, handler).await {
+                        if let Err(e) = serve(stream, peer, handler, options).await {
                             debug!("入站连接 {peer} 握手失败：{e}");
                         }
                     });
@@ -55,10 +148,10 @@ pub async fn start(addr: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Re
             }
         }
     });
-    Ok(MixedListener { addr, task })
+    Ok(MixedListener { addr, task: Some(task) })
 }
 
-async fn serve(stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Result<()> {
+async fn serve(stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>, options: Arc<InboundOptions>) -> io::Result<()> {
     let mut first = [0u8; 1];
     let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first))
         .await
@@ -67,9 +160,15 @@ async fn serve(stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHand
         return Ok(());
     }
     if first[0] == 5 {
-        socks5(stream, peer, handler).await
+        if !options.socks {
+            return Err(invalid("这个端口不接受 SOCKS5"));
+        }
+        socks5(stream, peer, handler, options).await
     } else {
-        http(stream, peer, handler).await
+        if !options.http {
+            return Err(invalid("这个端口只接受 SOCKS5"));
+        }
+        http(stream, peer, handler, options).await
     }
 }
 
@@ -77,19 +176,46 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+fn denied(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg.to_string())
+}
+
 // ---------------------------------------------------------------- SOCKS5
 
-async fn socks5(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Result<()> {
+async fn socks5(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>, options: Arc<InboundOptions>) -> io::Result<()> {
+    let need_auth = !options.users.is_empty();
     let request = async {
         let mut head = [0u8; 2];
         stream.read_exact(&mut head).await?;
         let mut methods = vec![0u8; head[1] as usize];
         stream.read_exact(&mut methods).await?;
-        if !methods.contains(&0) {
-            stream.write_all(&[5, 0xFF]).await?;
-            return Err(invalid("客户端要求认证，本端口不设认证"));
+        if need_auth {
+            if !methods.contains(&2) {
+                stream.write_all(&[5, 0xFF]).await?;
+                return Err(denied("这个端口要求用户名和密码，客户端没有提供"));
+            }
+            stream.write_all(&[5, 2]).await?;
+            // RFC 1929: VER ULEN UNAME PLEN PASSWD
+            let mut ver = [0u8; 2];
+            stream.read_exact(&mut ver).await?;
+            let mut user = vec![0u8; ver[1] as usize];
+            stream.read_exact(&mut user).await?;
+            let mut plen = [0u8; 1];
+            stream.read_exact(&mut plen).await?;
+            let mut password = vec![0u8; plen[0] as usize];
+            stream.read_exact(&mut password).await?;
+            if ver[0] != 1 || !options.accepts(&user, &password) {
+                stream.write_all(&[1, 1]).await?;
+                return Err(denied("SOCKS5 用户名或密码不对"));
+            }
+            stream.write_all(&[1, 0]).await?;
+        } else {
+            if !methods.contains(&0) {
+                stream.write_all(&[5, 0xFF]).await?;
+                return Err(invalid("客户端要求认证，本端口不设认证"));
+            }
+            stream.write_all(&[5, 0]).await?;
         }
-        stream.write_all(&[5, 0]).await?;
 
         let mut req = [0u8; 3];
         stream.read_exact(&mut req).await?;
@@ -102,15 +228,16 @@ async fn socks5(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn Inboun
     let (command, target) = tokio::time::timeout(HANDSHAKE_TIMEOUT, request)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 握手超时"))??;
+    let local = stream.local_addr().ok();
 
     match command {
         1 => {
             stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            let session = Session::new(Network::Tcp, InboundKind::Socks5, peer, target);
+            let session = options.session(Network::Tcp, InboundKind::Socks5, peer, local, target);
             handler.handle_tcp(Box::new(stream), session).await;
             Ok(())
         }
-        3 => {
+        3 if options.udp => {
             let local_ip = stream.local_addr()?.ip();
             let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
             let bound = socket.local_addr()?;
@@ -118,9 +245,13 @@ async fn socks5(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn Inboun
             Target::from(bound).write_socks(&mut reply);
             stream.write_all(&reply).await?;
 
+            // The request names the port the client will send from, when it
+            // knows it already (RFC 1928 lets the relay hold it to that).
+            let expect_port = (target.port != 0).then_some(target.port);
             let assoc = SocksUdp {
                 socket,
                 client_ip: peer.ip(),
+                expect_port,
                 client: Mutex::new(None),
                 first: Mutex::new(None),
                 inner: tokio::sync::Mutex::new(SocksUdpInner { control: stream, buf: vec![0u8; 65_535] }),
@@ -129,13 +260,14 @@ async fn socks5(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn Inboun
             let (data, target) = assoc.recv().await?;
             *assoc.first.lock() = Some((data, target.clone()));
             let source = assoc.client.lock().unwrap_or(peer);
-            let session = Session::new(Network::Udp, InboundKind::Socks5, source, target);
+            let mut session = options.session(Network::Udp, InboundKind::Socks5, source, local, target);
+            session.control_source = Some(peer);
             handler.handle_udp(Box::new(assoc), session).await;
             Ok(())
         }
         _ => {
             stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            Err(invalid("不支持的 SOCKS5 命令"))
+            Err(invalid(if command == 3 { "这个端口不接受 UDP" } else { "不支持的 SOCKS5 命令" }))
         }
     }
 }
@@ -149,6 +281,7 @@ struct SocksUdpInner {
 struct SocksUdp {
     socket: UdpSocket,
     client_ip: IpAddr,
+    expect_port: Option<u16>,
     client: Mutex<Option<SocketAddr>>,
     first: Mutex<Option<(Bytes, Target)>>,
     inner: tokio::sync::Mutex<SocksUdpInner>,
@@ -167,7 +300,7 @@ impl UdpAssociation for SocksUdp {
             tokio::select! {
                 r = self.socket.recv_from(buf) => {
                     let (n, from) = r?;
-                    if from.ip() != self.client_ip || n < 4 || buf[2] != 0 {
+                    if from.ip() != self.client_ip || self.expect_port.is_some_and(|p| p != from.port()) || n < 4 || buf[2] != 0 {
                         continue; // foreign sender, runt, or a fragment (not supported)
                     }
                     let Some((target, used)) = Target::parse_socks(&buf[3..n]) else { continue };
@@ -192,11 +325,19 @@ impl UdpAssociation for SocksUdp {
         packet.extend_from_slice(data);
         self.socket.send_to(&packet, client).await.map(|_| ())
     }
+
+    /// The client may send from a new socket on the same association; the
+    /// dispatcher then looks up who owns that one.
+    fn source(&self) -> Option<SocketAddr> {
+        *self.client.lock()
+    }
 }
 
 // ---------------------------------------------------------------- HTTP
 
-async fn http(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>) -> io::Result<()> {
+const PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Ferry\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+async fn http(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>, options: Arc<InboundOptions>) -> io::Result<()> {
     let mut buf = BytesMut::with_capacity(2048);
     let head_len = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
@@ -214,6 +355,14 @@ async fn http(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundH
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "等待 HTTP 请求头超时"))??;
 
+    if !options.users.is_empty() {
+        let ok = proxy_credentials(&buf[..head_len]).is_some_and(|(user, password)| options.accepts(&user, &password));
+        if !ok {
+            let _ = stream.write_all(PROXY_AUTH_REQUIRED).await;
+            return Err(denied("HTTP 代理认证没有通过"));
+        }
+    }
+
     let parsed = match parse_request(&buf[..head_len]) {
         Ok(p) => p,
         Err(e) => {
@@ -222,21 +371,71 @@ async fn http(mut stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundH
         }
     };
     buf.advance(head_len);
+    let local = stream.local_addr().ok();
 
     match parsed {
         Request::Connect(target) => {
             stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
-            let session = Session::new(Network::Tcp, InboundKind::Http, peer, target);
+            let session = options.session(Network::Tcp, InboundKind::Http, peer, local, target);
             handler.handle_tcp(Box::new(Prefixed { prefix: buf.freeze(), inner: stream }), session).await;
         }
         Request::Forward { target, head } => {
             let mut prefix = BytesMut::from(&head[..]);
             prefix.extend_from_slice(&buf);
-            let session = Session::new(Network::Tcp, InboundKind::Http, peer, target);
+            let session = options.session(Network::Tcp, InboundKind::Http, peer, local, target);
             handler.handle_tcp(Box::new(Prefixed { prefix: prefix.freeze(), inner: stream }), session).await;
         }
     }
     Ok(())
+}
+
+/// The user name and password of a `Proxy-Authorization: Basic …` header.
+fn proxy_credentials(head: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut headers = [httparse::EMPTY_HEADER; 96];
+    let mut req = httparse::Request::new(&mut headers);
+    req.parse(head).ok()?;
+    let value = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))?.value;
+    let value = std::str::from_utf8(value).ok()?.trim();
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64_decode(encoded.trim())?;
+    let colon = decoded.iter().position(|&b| b == b':')?;
+    Some((decoded[..colon].to_vec(), decoded[colon + 1..].to_vec()))
+}
+
+/// Standard base64, padding optional.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let bytes = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let mut acc = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            acc |= value(c)? << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
@@ -480,5 +679,62 @@ mod tests {
         let sessions = recorder.0.lock();
         let seen: Vec<String> = sessions.iter().map(|s| format!("{:?} {}", s.inbound, s.target)).collect();
         assert_eq!(seen, ["Http a.test:443", "Http b.test:80", "Socks5 c.test:80", "Socks5 9.9.9.9:53"]);
+    }
+
+    #[test]
+    fn credentials_are_read_and_compared_in_full() {
+        assert_eq!(base64_decode("dTpzM2NyZXQ=").unwrap(), b"u:s3cret");
+        assert_eq!(base64_decode("dTpzM2NyZXQ").unwrap(), b"u:s3cret", "padding optional");
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert!(base64_decode("d").is_none() && base64_decode("d$==").is_none());
+        let head = b"CONNECT a:1 HTTP/1.1\r\nProxy-Authorization: Basic dTpwOnc=\r\n\r\n";
+        assert_eq!(proxy_credentials(head), Some((b"u".to_vec(), b"p:w".to_vec())), "the password may hold a colon");
+        assert_eq!(proxy_credentials(b"CONNECT a:1 HTTP/1.1\r\nProxy-Authorization: Bearer x\r\n\r\n"), None);
+        assert_eq!(proxy_credentials(b"CONNECT a:1 HTTP/1.1\r\n\r\n"), None);
+
+        let options = InboundOptions {
+            users: vec![
+                Credential { username: "u".into(), password: "p".into() },
+                Credential { username: "v".into(), password: "".into() },
+            ],
+            ..InboundOptions::mixed()
+        };
+        assert!(options.accepts(b"u", b"p"));
+        assert!(options.accepts(b"v", b""));
+        assert!(!options.accepts(b"u", b"pp") && !options.accepts(b"u", b"") && !options.accepts(b"", b"") && !options.accepts(b"U", b"p"));
+        assert!(!options.accepts(b"u", b"q"));
+        assert!(!InboundOptions::mixed().accepts(b"", b""), "no users: nothing to accept (and nothing asked)");
+        assert_eq!((ct_eq(b"abc", b"abc"), ct_eq(b"abc", b"abd"), ct_eq(b"abc", b"ab"), ct_eq(b"", b"")), (1, 0, 0, 1));
+        assert_eq!(format!("{:?}", options.users[0]), "Credential(u, ***)", "passwords stay out of logs");
+    }
+
+    #[tokio::test]
+    async fn a_listener_labels_its_sessions_and_can_refuse_udp() {
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let options = InboundOptions { name: Some("work".into()), udp: false, proxy: Some("Office".into()), ..InboundOptions::mixed() };
+        let listener = start_with("127.0.0.1:0".parse().unwrap(), recorder.clone(), Arc::new(ArcSwap::from_pointee(options))).await.unwrap();
+
+        let mut c = TcpStream::connect(listener.addr).await.unwrap();
+        c.write_all(&[5, 1, 0]).await.unwrap();
+        let mut m = [0u8; 2];
+        c.read_exact(&mut m).await.unwrap();
+        c.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut r = [0u8; 10];
+        c.read_exact(&mut r).await.unwrap();
+        assert_eq!(r[1], 7, "UDP ASSOCIATE refused");
+
+        let mut c = TcpStream::connect(listener.addr).await.unwrap();
+        let client = c.local_addr().unwrap();
+        c.write_all(b"CONNECT a.test:443 HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut reply = [0u8; 39];
+        c.read_exact(&mut reply).await.unwrap();
+        let sessions = recorder.0.lock();
+        let s = &sessions[0];
+        assert_eq!((s.inbound_name.as_deref(), s.special_proxy.as_deref()), (Some("work"), Some("Office")));
+        assert_eq!((s.source, s.inbound_addr), (client, Some(listener.addr)), "both ends of the application's socket");
+        drop(sessions);
+        let addr = listener.addr;
+        listener.stop().await;
+        assert!(TcpStream::connect(addr).await.is_err(), "the port is released when stop returns");
     }
 }

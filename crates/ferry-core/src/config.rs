@@ -24,6 +24,10 @@ pub struct Profile {
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<String>,
     pub rule_providers: BTreeMap<String, RuleProviderConfig>,
+    /// `proxy-providers:` by name.
+    pub proxy_providers: BTreeMap<String, ProxyProviderConfig>,
+    /// `sub-rules:` lists by name, for SUB-RULE.
+    pub sub_rules: BTreeMap<String, Vec<String>>,
     pub geox_url: GeoxUrl,
     /// Human-readable notes about things that were skipped while parsing.
     pub warnings: Vec<String>,
@@ -66,6 +70,7 @@ pub struct TunSection {
 #[serde(rename_all = "kebab-case", default)]
 pub struct GeoxUrl {
     pub mmdb: Option<String>,
+    pub geosite: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,7 +81,7 @@ pub struct GroupConfig {
     pub kind: String,
     #[serde(default, deserialize_with = "string_list")]
     pub proxies: Vec<String>,
-    /// Proxy providers; not supported yet, only reported.
+    /// Proxy providers whose nodes are members (`use`).
     #[serde(default, rename = "use", deserialize_with = "string_list")]
     pub providers: Vec<String>,
     #[serde(default)]
@@ -93,6 +98,11 @@ pub struct GroupConfig {
     pub include_all: bool,
     #[serde(default)]
     pub include_all_proxies: bool,
+    #[serde(default)]
+    pub include_all_providers: bool,
+    /// Node types to leave out, `|`-separated (`ss|http`).
+    #[serde(default)]
+    pub exclude_type: Option<String>,
     /// Ferry extension: what the group does when it has no usable member,
     /// `reject` (the default) or `direct`. The user's own setting wins.
     #[serde(default)]
@@ -116,6 +126,70 @@ pub struct RuleProviderConfig {
     pub interval: Option<u64>,
     #[serde(default, deserialize_with = "string_list")]
     pub payload: Vec<String>,
+}
+
+/// One entry of `proxy-providers:`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyProviderConfig {
+    /// `http`, `file` or `inline`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Seconds between updates of an `http` provider; 0 or absent: never.
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub interval: Option<u64>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub exclude_filter: Option<String>,
+    #[serde(default)]
+    pub exclude_type: Option<String>,
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// Fields set on every node: `additional-prefix`, `additional-suffix`,
+    /// and any node field (`udp`, `skip-cert-verify`...).
+    #[serde(default, rename = "override")]
+    pub override_: Option<serde_json::Map<String, Value>>,
+    /// The nodes of an `inline` provider.
+    #[serde(default)]
+    pub payload: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HealthCheckConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Seconds.
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub interval: Option<u64>,
+    /// Milliseconds.
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub timeout: Option<u64>,
+    /// Only test while a group using the provider is in use (default true).
+    #[serde(default)]
+    pub lazy: Option<bool>,
+    /// `204`, `200/204`, `200-299`: answers that count as working.
+    #[serde(default, deserialize_with = "scalar_opt")]
+    pub expected_status: Option<String>,
+}
+
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+fn scalar_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(scalar_to_string(&Value::deserialize(d)?))
 }
 
 fn default_behavior() -> String {
@@ -201,8 +275,35 @@ impl Profile {
                 }
             }
         }
-        if matches!(map.get("proxy-providers"), Some(Value::Object(m)) if !m.is_empty()) {
-            warnings.push("配置里用了 proxy-providers（节点集），当前版本还不支持，这部分节点不会出现".into());
+        match map.get("proxy-providers") {
+            Some(Value::Object(providers)) => {
+                for (name, item) in providers {
+                    match serde_json::from_value::<ProxyProviderConfig>(item.clone()) {
+                        Ok(p) => {
+                            profile.proxy_providers.insert(name.clone(), p);
+                        }
+                        Err(e) => warnings.push(format!("节点集 {name} 无法解析，已跳过：{e}")),
+                    }
+                }
+            }
+            None | Some(Value::Null) => {}
+            Some(_) => warnings.push("proxy-providers 不是键值表，已忽略".into()),
+        }
+        match map.get("sub-rules") {
+            Some(Value::Object(lists)) => {
+                for (name, item) in lists {
+                    let lines = match item {
+                        Value::Array(items) => items.iter().filter_map(scalar_to_string).collect(),
+                        _ => {
+                            warnings.push(format!("sub-rules 里的 {name} 不是列表，已忽略"));
+                            continue;
+                        }
+                    };
+                    profile.sub_rules.insert(name.clone(), lines);
+                }
+            }
+            None | Some(Value::Null) => {}
+            Some(_) => warnings.push("sub-rules 不是键值表，已忽略".into()),
         }
 
         profile.warnings = warnings;
@@ -279,6 +380,45 @@ rules:
         assert_eq!(p.rules.len(), 4);
         assert_eq!(p.rule_providers["ads"].behavior, "domain");
         assert_eq!(p.dns.nameserver.len(), 2);
+        assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn parses_proxy_providers_and_sub_rules() {
+        let p = Profile::parse(
+            r#"
+proxy-providers:
+  remote:
+    type: http
+    url: "http://127.0.0.1:1/p.yaml"
+    interval: "3600"
+    filter: "HK|JP"
+    health-check: {enable: true, url: "http://x.test/gen", interval: 300, lazy: false, expected-status: 204, timeout: 3000}
+    override: {additional-prefix: "[R] ", udp: true}
+  local: {type: inline, payload: [{name: a, type: ss, server: s, port: 1}]}
+  broken: {url: x}
+proxy-groups:
+  - {name: G, type: select, use: [remote, local], include-all-providers: true, exclude-type: "ss|http"}
+sub-rules:
+  s1: ["DOMAIN,a.test,G", "MATCH,DIRECT"]
+  bad: 3
+rules:
+  - SUB-RULE,(NETWORK,tcp),s1
+"#,
+        )
+        .unwrap();
+        let remote = &p.proxy_providers["remote"];
+        assert_eq!((remote.kind.as_str(), remote.interval), ("http", Some(3600)));
+        let hc = remote.health_check.as_ref().unwrap();
+        assert!(hc.enable && hc.lazy == Some(false));
+        assert_eq!((hc.expected_status.as_deref(), hc.timeout, hc.interval), (Some("204"), Some(3000), Some(300)));
+        assert_eq!(remote.override_.as_ref().unwrap()["additional-prefix"], "[R] ");
+        assert_eq!(p.proxy_providers["local"].payload.len(), 1);
+        assert!(!p.proxy_providers.contains_key("broken"));
+        assert_eq!(p.groups[0].providers, ["remote", "local"]);
+        assert!(p.groups[0].include_all_providers);
+        assert_eq!(p.groups[0].exclude_type.as_deref(), Some("ss|http"));
+        assert_eq!(p.sub_rules["s1"], ["DOMAIN,a.test,G", "MATCH,DIRECT"]);
         assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
     }
 

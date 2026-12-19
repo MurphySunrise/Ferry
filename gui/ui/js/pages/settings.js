@@ -31,6 +31,7 @@ export default {
     const patch = async (body) => {
       await attempt(() => api('PATCH', '/configs', body));
       await refreshStatus();
+      loadListeners(true); // the port and allow-LAN decide where listeners run
     };
 
     // ---- port and network
@@ -321,6 +322,89 @@ export default {
       strictStatus.replaceChildren(...parts);
     }
 
+    // ---- listeners: the profile's `listeners:`, each with its own switch
+    const LISTENER_TYPES = { http: 'HTTP', socks: 'SOCKS5', mixed: 'HTTP+SOCKS5' };
+    const LISTENER_STATES = { running: '运行中', disabled: '已停用', conflict: '端口冲突，没有启动', error: '没有启动', unsupported: '不支持，没有启动' };
+    const listenerList = h('div', { class: 'listener-list' });
+    let listenersAt = 0;
+    let listenersShown = '';
+    const listenerStates = new Map(); // name -> updates the state line
+    async function loadListeners(force = false) {
+      if (!force && Date.now() - listenersAt < 2000) return;
+      listenersAt = Date.now();
+      let data;
+      try {
+        data = await api('GET', '/ferry/listeners');
+      } catch {
+        return;
+      }
+      if (alive) renderListeners(data);
+    }
+    async function switchListener(name, enable) {
+      try {
+        renderListeners(await api('PUT', `/ferry/listeners/${encodeURIComponent(name)}`, { enable }));
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    }
+    function renderListeners(data) {
+      // Rebuilt only when something changed, so a click is not lost to a
+      // row that was replaced under the pointer.
+      // Connection counts change all the time; they are updated in place.
+      const key = JSON.stringify(data, (k, v) => (k === 'connections' ? undefined : v));
+      const list = data?.listeners || [];
+      if (key === listenersShown) {
+        for (const l of list) listenerStates.get(l.name)?.(l);
+        return;
+      }
+      listenersShown = key;
+      listenerStates.clear();
+      const rows = list.map(listenerRow);
+      if (!list.length) {
+        rows.push(h('div', { class: 'list-row' }, h('div', { class: 'setting-detail', text: '当前配置没有独立监听端口。在配置文件里写 listeners:（类型 http、socks 或 mixed，各自指定地址、端口、代理和用户名密码）即可添加。' })));
+      }
+      if (data?.warnings?.length) rows.push(h('div', { class: 'list-row' }, h('div', { class: 'setting-detail', text: data.warnings.join('；') })));
+      listenerList.replaceChildren(...rows);
+    }
+    function listenerRow(l) {
+      const unsupported = l.state === 'unsupported';
+      const sw = toggle({ label: `启用监听器 ${l.name}`, onChange: (value) => switchListener(l.name, value) });
+      sw.set(l.enabled && !unsupported);
+      sw.lock(unsupported, unsupported ? '配置文件里的写法不支持，不能启用' : '');
+      const where = l.address || `${l.listen || '127.0.0.1'}:${l.port}`;
+      const how = unsupported ? '' : [
+        l.proxy ? `全部交给「${l.proxy}」，不经过规则` : '按规则分流',
+        l.users ? `需要用户名和密码（${l.users} 个用户）` : '不需要认证',
+        l.type === 'http' ? '' : l.udp ? '含 UDP' : '不含 UDP',
+      ].filter(Boolean).join(' · ');
+      const tone = l.state === 'running' ? (l.proxyProblem ? 'bad' : 'ok') : l.state === 'disabled' ? '' : 'bad';
+      const stateLine = h('span');
+      const describe = (x) => {
+        let text = LISTENER_STATES[x.state] || x.state;
+        if (x.state === 'running' && x.connections) text += `，${x.connections} 个连接`;
+        if (x.error && x.state !== 'disabled') text += `：${x.error}`;
+        stateLine.textContent = text;
+      };
+      describe(l);
+      listenerStates.set(l.name, describe);
+      const lines = [h('div', { class: `service-state ${tone}` }, h('span', { class: `dot ${tone === 'ok' ? 'on' : tone}` }), stateLine)];
+      if (l.proxyProblem && l.state === 'running') {
+        lines.push(h('div', { class: 'status-line bad', text: `「${l.proxy}」现在不能用（${l.proxyProblem}）：这个端口的连接都会被拒绝，不会改为直连` }));
+      }
+      for (const warning of l.warnings || []) lines.push(h('div', { class: 'listener-warn', text: warning }));
+      if (l.enabledByUser != null) {
+        lines.push(h('div', { class: 'listener-reset' },
+          l.enabledByUser ? '已手动启用，' : '已手动停用，',
+          h('button', { class: 'link', type: 'button', text: '恢复为按配置文件', onClick: () => switchListener(l.name, null) })));
+      }
+      return h('div', { class: 'list-row setting listener' },
+        h('div', { class: 'setting-text' },
+          h('div', { class: 'setting-label' }, h('span', { text: l.name }), h('span', { class: 'badge', text: LISTENER_TYPES[l.type] || l.type }), h('span', { class: 'muted num', text: where })),
+          how && h('div', { class: 'setting-detail', text: how }),
+          lines),
+        h('div', { class: 'setting-control' }, sw));
+    }
+
     // ---- about
     const facts = { version: fact('内核版本'), runner: fact('运行方式'), uptime: fact('运行时间'), api: fact('控制接口'), dir: fact('数据目录') };
     facts.dir.value.classList.add('selectable');
@@ -337,6 +421,10 @@ export default {
         row('允许局域网连接', '打开后，同一网络里的其他设备可以把这台电脑当作代理', lan),
         row('日志级别', '内核记录日志的详细程度', logLevel),
       ),
+      h('section', { class: 'settings-group' },
+        h('h2', { text: '独立监听端口' }),
+        h('div', { class: 'setting-detail listener-intro', text: '配置文件 listeners 里的端口，每个有自己的地址、代理和认证。没写地址时只在本机监听；写了局域网地址也要打开「允许局域网连接」才会对外。开关的选择会保存，不随订阅更新改变。' }),
+        h('div', { class: 'panel list' }, listenerList)),
       group('订阅', row('自动更新订阅', '按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
@@ -376,8 +464,9 @@ export default {
       facts.dir.value.textContent = coreInfo?.dataDir || '~/Library/Application Support/Ferry';
     }
 
-    const offs = [on('status', render), on('connections', renderPicker)];
+    const offs = [on('status', render), on('status', () => loadListeners()), on('connections', renderPicker)];
     render();
+    loadListeners(true);
     renderApps();
     loadAutostart();
     loadCore();

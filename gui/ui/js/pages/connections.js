@@ -12,6 +12,26 @@ const SORTABLE = new Set(['process', 'host', 'upload', 'download', 'start']);
 
 const hostOf = (c) => `${c.metadata.host || c.metadata.destinationIP || '?'}:${c.metadata.destinationPort}`;
 const processOf = (c) => c.metadata.process || '';
+/** How the program behind a connection was (not) found, said plainly. */
+function whoOf(c) {
+  const m = c.metadata;
+  const candidates = m.processCandidates || [];
+  switch (m.processState) {
+    case 'ambiguous':
+      return { text: '未识别·多个程序', tone: 'bad', note: `这些程序共用这个端口，分不清是哪一个，按程序的规则都不会匹配：\n${candidates.join('\n')}` };
+    case 'denied':
+      return { text: m.process ? `${m.process}（无权限）` : '未识别·无权限', tone: 'bad', note: '这是其他用户的程序，内核没有管理员权限，看不到它的完整信息；按程序路径的规则不会匹配' };
+    case 'skipped':
+      return { text: '未查询进程', tone: 'unknown', note: '连接太多，又没有按程序分流的规则，没有逐个查询' };
+    case 'unknown':
+      return { text: '进程未识别', tone: 'unknown', note: '系统的连接表里找不到这个连接的来源（程序可能已经关闭了它，或者连接来自别的设备），按程序的规则不会匹配' };
+    default: {
+      const name = processOf(c);
+      if (!name) return { text: '进程未识别', tone: 'unknown', note: '没有查到是哪个程序' };
+      return { text: m.processOrigin ? `${name}（${m.processOrigin}）` : name, tone: '', note: '' };
+    }
+  }
+}
 const chainOf = (c) => [...(c.chains || [])].reverse().join(' → ');
 const ruleOf = (c) => (c.rulePayload ? `${c.rule} · ${c.rulePayload}` : c.rule || '');
 
@@ -87,7 +107,7 @@ export default {
       const all = state.conns.connections;
       let list = all;
       if (filter) {
-        list = all.filter((c) => `${hostOf(c)} ${c.metadata.destinationIP} ${ruleOf(c)} ${chainOf(c)} ${c.metadata.process} ${c.metadata.processOrigin || ''} ${c.metadata.sourcePort} ${c.metadata.network}`.toLowerCase().includes(filter));
+        list = all.filter((c) => `${hostOf(c)} ${c.metadata.destinationIP} ${ruleOf(c)} ${chainOf(c)} ${whoOf(c).text} ${(c.metadata.processCandidates || []).join(' ')} ${c.metadata.processOrigin || ''} ${c.metadata.inboundName || ''} ${c.metadata.sourcePort} ${c.metadata.network}`.toLowerCase().includes(filter));
       }
       const value = (c) => (sort.key === 'host' ? hostOf(c) : sort.key === 'process' ? processOf(c).toLowerCase() : sort.key === 'start' ? -Date.parse(c.start) : c[sort.key]);
       list = [...list].sort((a, b) => {
@@ -112,13 +132,16 @@ export default {
         }
         const host = hostOf(c);
         const m = c.metadata;
-        const whoText = m.processOrigin ? `${processOf(c)}（${m.processOrigin}）` : processOf(c) || '—';
-        if (row.last.process !== whoText) {
-          row.last.process = whoText;
-          row.who.textContent = whoText;
+        const who = whoOf(c);
+        const whoKey = `${who.text}|${who.note}|${m.sourcePort}`;
+        if (row.last.process !== whoKey) {
+          row.last.process = whoKey;
+          row.who.textContent = who.text;
+          row.who.className = who.tone ? `who-${who.tone}` : '';
           row.port.textContent = ` :${m.sourcePort}`;
           row.cells.process.title = [
-            processOf(c) ? `程序：${processOf(c)}` : '没有查到是哪个程序',
+            processOf(c) && m.processState !== 'denied' ? `程序：${processOf(c)}` : '',
+            who.note,
             m.processPath ? `路径：${m.processPath}` : '',
             m.processOrigin ? `创建者或委托方：${m.processOrigin}` : '',
             `本机地址：${m.sourceIP}:${m.sourcePort}`,
@@ -126,7 +149,9 @@ export default {
         }
         const hostTitle = [host, m.host && m.destinationIP ? `地址：${m.destinationIP}` : '', m.sniffHost ? '域名是从连接的开头读出来的' : ''].filter(Boolean).join('\n');
         setText(row, 'host', host, hostTitle);
-        setText(row, 'network', `${(m.network || '').toUpperCase()}`, `入站：${m.type}\n来源：${m.sourceIP}:${m.sourcePort}`);
+        const inbound = m.inboundName ? `${m.type}，监听器「${m.inboundName}」${m.specialProxy ? `（全部交给「${m.specialProxy}」）` : ''}` : m.type;
+        const association = c.association ? '\n同一个 UDP 套接字发往不同目标的数据分行显示，各自记录出口和流量' : '';
+        setText(row, 'network', `${(m.network || '').toUpperCase()}`, `入站：${inbound}\n来源：${m.sourceIP}:${m.sourcePort}${association}`);
         setText(row, 'rule', ruleOf(c), ruleOf(c));
         setText(row, 'chain', chainOf(c), chainOf(c));
         setText(row, 'upload', formatBytes(c.upload));

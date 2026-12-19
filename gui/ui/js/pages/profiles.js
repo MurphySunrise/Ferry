@@ -53,6 +53,82 @@ function usageRow(profile) {
   );
 }
 
+const SOURCES = {
+  download: '刚下载',
+  cache: '来自缓存',
+  inline: '写在订阅里',
+  file: '本地文件',
+  none: '没有内容',
+};
+
+/** One proxy provider of the profile in use: where its nodes came from,
+ * how many work, when it updates, and what went wrong. */
+function providerRow(provider, reload) {
+  const bad = provider.unavailable.length;
+  const meta = [
+    h('span', { text: provider.type === 'http' ? sourceOf(provider) : provider.type === 'file' ? '本地文件' : '写在订阅里' }),
+    h('span', { class: 'num', text: `${provider.usable} 个节点可用${bad ? `，${bad} 个用不了` : ''}` }),
+    // Where an http provider's nodes came from this time (inline and file say it already).
+    provider.type === 'http' ? h('span', { text: SOURCES[provider.source] || provider.source }) : null,
+    provider.updatedAt ? h('span', { text: `更新于 ${relTime(provider.updatedAt)}`, title: fullTime(provider.updatedAt) }) : null,
+    provider.nextUpdate ? h('span', { text: `下次更新 ${fullTime(provider.nextUpdate)}` }) : null,
+    provider.healthCheck
+      ? h('span', { text: `测速每 ${Math.round(provider.healthCheck.interval / 60)} 分钟${provider.healthCheck.expectedStatus ? `，要求状态码 ${provider.healthCheck.expectedStatus}` : ''}${provider.healthCheck.lazy ? '（仅在使用时）' : ''}` })
+      : null,
+  ];
+  const notes = [];
+  // No nodes at all is the serious case: the groups using it have fewer
+  // members, or none, and refuse what they cannot carry.
+  if (provider.loadError) {
+    notes.push(h('div', { class: `profile-usage ${provider.nodes.length ? 'warn' : 'bad'}` },
+      h('span', { text: provider.nodes.length ? `用的是之前的内容：${provider.loadError}` : `没有节点：${provider.loadError}` })));
+  }
+  if (provider.lastError && provider.lastError !== provider.loadError) {
+    notes.push(h('div', { class: 'profile-usage warn', title: provider.lastAttempt ? fullTime(provider.lastAttempt) : '' },
+      h('span', { text: `${provider.lastAttempt ? relTime(provider.lastAttempt) : ''}${provider.lastError}` })));
+  }
+  if (bad) {
+    notes.push(h('details', { class: 'provider-bad' },
+      h('summary', { text: `${bad} 个节点用不了（不会被选用，也不会改成直连）` }),
+      ...provider.unavailable.map((n) => h('div', { class: 'provider-bad-row' }, h('span', { class: 'name', text: n.name }), h('span', { text: n.reason }))),
+    ));
+  }
+  const name = encodeURIComponent(provider.name);
+  const update = h('button', {
+    class: 'btn small quiet', type: 'button', text: '更新',
+    onClick: async () => {
+      await busy(update, '更新中…', () => attempt(async () => {
+        const r = await api('POST', `/ferry/providers/${name}/update`);
+        toast(`${provider.name}：${r.message}`, 'ok');
+      }));
+      reload();
+    },
+  });
+  const test = h('button', {
+    class: 'btn small quiet', type: 'button', text: '测速',
+    onClick: async () => {
+      const ok = await busy(test, '测速中…', () => attempt(async () => {
+        const r = await api('POST', `/ferry/providers/${name}/healthcheck`);
+        toast(`${provider.name}：${Object.keys(r.delays).length} / ${provider.usable} 个节点有响应`);
+        return r;
+      }));
+      if (ok) reload();
+    },
+  });
+  return h('div', { class: 'list-row profile' },
+    h('div', { class: 'profile-main' },
+      h('div', { class: 'profile-name' }, h('span', { text: provider.name }),
+        provider.usable ? null : h('span', { class: 'badge bad', text: '无可用节点' }),
+        provider.updating ? h('span', { class: 'badge warn', text: '更新中' }) : null),
+      h('div', { class: 'profile-meta' }, ...meta),
+      ...notes,
+    ),
+    h('div', { class: 'row-actions' },
+      provider.type === 'http' ? update : h('span', { class: 'btn small slot', text: '更新' }),
+      provider.usable ? test : h('span', { class: 'btn small slot', text: '测速' })),
+  );
+}
+
 export default {
   id: 'profiles',
   title: '订阅',
@@ -98,7 +174,11 @@ export default {
     });
 
     const listEl = h('div', { class: 'panel list' });
-    root.append(form, listEl);
+    // The active profile's proxy providers; hidden when it has none.
+    const providersTitle = h('h2', { class: 'section-title', text: '节点集（当前订阅的 proxy-providers）' });
+    const providersEl = h('div', { class: 'panel list' });
+    const providersBox = h('section', { class: 'providers', hidden: true }, providersTitle, providersEl);
+    root.append(form, listEl, providersBox);
 
     function row(profile) {
       const activate = h('button', {
@@ -176,6 +256,14 @@ export default {
       listEl.append(...list.map(row));
     }
 
+    let providerList = [];
+    function renderProviders() {
+      if (!alive) return;
+      clear(providersEl);
+      providersBox.hidden = !providerList.length;
+      providersEl.append(...providerList.map((p) => providerRow(p, load)));
+    }
+
     async function load() {
       try {
         list = await api('GET', '/ferry/profiles');
@@ -183,6 +271,12 @@ export default {
         return;
       }
       render();
+      try {
+        providerList = (await api('GET', '/ferry/providers'))?.providers || [];
+      } catch {
+        providerList = [];
+      }
+      renderProviders();
     }
     load();
 

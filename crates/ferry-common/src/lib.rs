@@ -16,7 +16,7 @@ pub use config::ProxyConfig;
 pub use inbound::{InboundHandler, UdpAssociation};
 pub use net::{with_pinned_ip, Dialer, Resolver, SystemResolver};
 pub use outbound::{BoxDatagram, Outbound, OutboundDatagram};
-pub use session::{InboundKind, Network, Session};
+pub use session::{InboundKind, Network, ProcessState, Session};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 

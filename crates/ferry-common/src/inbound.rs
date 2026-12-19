@@ -22,6 +22,14 @@ pub trait UdpAssociation: Send + Sync {
     /// application must see as the packet's source, which is the address it
     /// originally sent to (for TUN that may be a fake IP).
     async fn send(&self, data: &[u8], from: &Target) -> io::Result<()>;
+
+    /// The application's address the last packet returned by `recv` came
+    /// from, when that can change during the association (a SOCKS5 client
+    /// may send from a new socket). `None` when it is fixed, as with TUN,
+    /// whose associations are one source address each.
+    fn source(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
 }
 
 /// Implemented by the dispatcher; called by every inbound.
