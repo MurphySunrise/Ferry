@@ -29,6 +29,41 @@ pub fn lookup(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
     imp::lookup(network, local)
 }
 
+/// A socket in the kernel's tables, with the program that owns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedSocket {
+    pub network: Network,
+    /// The address and port it is bound to; the wildcard address when it is
+    /// not bound to one.
+    pub local: SocketAddr,
+    pub pid: u32,
+    /// File name of the executable; empty when the kernel would not tell.
+    pub name: String,
+    /// Full path of the executable; empty when the kernel would not tell.
+    pub path: String,
+    /// The program the socket was created by or for, when that is another
+    /// one (see [`ProcessInfo::origin`]): name and path.
+    pub origin: Option<(String, String)>,
+}
+
+/// Every TCP and UDP socket in the kernel's tables with its owner. See
+/// [`sockets_where`].
+pub fn sockets() -> Vec<OwnedSocket> {
+    sockets_where(|_, _| true)
+}
+
+/// The sockets for which `keep(network, local address)` says yes, with
+/// their owners. The filter runs before the owner is looked up, so sockets
+/// that are of no interest cost nothing beyond the table walk. Each process
+/// is looked up once per call, however many sockets it has.
+///
+/// Without root only the calling user's programs can be named; sockets of
+/// other users' processes come with an empty name when even the short name
+/// is off limits.
+pub fn sockets_where(keep: impl Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
+    imp::sockets_where(&keep)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -217,6 +252,48 @@ mod imp {
         }
         (!info.name.is_empty()).then_some(info)
     }
+
+    /// The local address of a table entry: IPv4 when the socket carries
+    /// IPv4 (a dual-stack socket bound to the wildcard shows as 0.0.0.0).
+    pub(super) fn local_of(entry: &Entry) -> SocketAddr {
+        let ip = match (entry.v4, entry.v6) {
+            (Some(v4), _) => IpAddr::V4(v4),
+            (None, Some(v6)) => IpAddr::V6(v6),
+            (None, None) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        };
+        SocketAddr::new(ip, entry.port)
+    }
+
+    pub fn sockets_where(keep: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
+        use std::collections::HashMap;
+        // One scan: a pid is looked up once, and cannot be reused by another
+        // process within it in any way that matters.
+        let mut known: HashMap<u32, (String, String)> = HashMap::new();
+        let mut describe_once = |pid: u32| -> (String, String) {
+            known
+                .entry(pid)
+                .or_insert_with(|| {
+                    let info = describe(pid);
+                    (info.name, info.path)
+                })
+                .clone()
+        };
+        let mut out = Vec::new();
+        for network in [Network::Tcp, Network::Udp] {
+            for entry in entries(network) {
+                let local = local_of(&entry);
+                if !keep(network, local) {
+                    continue;
+                }
+                let (name, path) = describe_once(entry.pid);
+                let origin = (entry.origin != 0)
+                    .then(|| describe_once(entry.origin))
+                    .filter(|(name, _)| !name.is_empty());
+                out.push(OwnedSocket { network, local, pid: entry.pid, name, path, origin });
+            }
+        }
+        out
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -225,6 +302,10 @@ mod imp {
 
     pub fn lookup(_: Network, _: SocketAddr) -> Option<ProcessInfo> {
         None
+    }
+
+    pub fn sockets_where(_: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
+        Vec::new()
     }
 }
 
@@ -309,6 +390,61 @@ mod tests {
         assert_eq!(at("127.0.0.1:8000"), None, "wrong family");
         assert_eq!(at("[::1]:8000"), Some(6));
         assert_eq!(at("10.0.0.2:9999"), None);
+    }
+
+    #[test]
+    fn lists_sockets_with_their_owners() {
+        let (pid, path) = me();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (u, t) = (udp.local_addr().unwrap(), listener.local_addr().unwrap());
+        let found = sockets_where(|network, local| (network, local) == (Network::Udp, u) || (network, local) == (Network::Tcp, t));
+        assert_eq!(found.len(), 2, "{found:?}");
+        for socket in &found {
+            assert_eq!(socket.pid, pid);
+            assert_eq!(socket.name, path.rsplit('/').next().unwrap());
+            assert_eq!(std::fs::canonicalize(&socket.path).unwrap().display().to_string(), path);
+            assert_eq!(socket.origin, None);
+        }
+        assert!(found.iter().any(|s| s.network == Network::Udp && s.local == u));
+        assert!(found.iter().any(|s| s.network == Network::Tcp && s.local == t));
+        // The filter sees wildcard sockets as such.
+        let any = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = any.local_addr().unwrap().port();
+        let wild = sockets_where(|network, local| network == Network::Udp && local.port() == port);
+        assert_eq!(wild.len(), 1);
+        assert!(wild[0].local.ip().is_unspecified(), "{:?}", wild[0]);
+        assert!(sockets().len() >= 3);
+    }
+
+    /// What strict mode's socket scan costs: the whole table walk, and the
+    /// walk with the owner looked up only for sockets bound to a specific,
+    /// non-loopback IPv4 address (what the core does every second).
+    ///
+    /// `cargo test --release -p ferry-core --lib -- --ignored --nocapture socket_scan_cost`
+    #[test]
+    #[ignore]
+    fn socket_scan_cost() {
+        let steerable = |_: Network, local: SocketAddr| match local.ip() {
+            IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback(),
+            IpAddr::V6(_) => false,
+        };
+        let n = 200;
+        let started = std::time::Instant::now();
+        let mut all = 0;
+        for _ in 0..n {
+            all = sockets().len();
+        }
+        let full = started.elapsed() / n;
+        let started = std::time::Instant::now();
+        let mut kept = 0;
+        for _ in 0..n {
+            kept = sockets_where(steerable).len();
+        }
+        let filtered = started.elapsed() / n;
+        let tcp = super::imp::entries(Network::Tcp).len();
+        let udp = super::imp::entries(Network::Udp).len();
+        println!("{tcp} TCP + {udp} UDP sockets; all with owners: {full:?} per scan ({all} sockets); steerable only: {filtered:?} per scan ({kept} sockets)");
     }
 
     /// `cargo test --release -p ferry-core --lib -- --ignored --nocapture lookup_cost`

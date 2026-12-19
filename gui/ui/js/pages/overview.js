@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { HISTORY, on, refreshStatus, state, use } from '../store.js';
-import { attempt, segmented, toggle } from '../ui.js';
+import { attempt, segmented, toast, toggle } from '../ui.js';
 import { formatBytes, formatSpeed, h, spanText, svg } from '../util.js';
 
 const MODE_NOTES = {
@@ -13,18 +13,22 @@ function switchCard(name, onChange) {
   const stateText = h('span');
   const dot = h('span', { class: 'dot' });
   const note = h('div', { class: 'toggle-note' });
+  // A second line for what the system really does, when that is known.
+  const real = h('div', { class: 'toggle-real', hidden: true });
   const control = toggle({ label: name, large: true, onChange });
   const el = h('div', { class: 'panel toggle-card' },
     h('div', { class: 'toggle-main' },
       h('div', { class: 'toggle-name', text: name }),
       h('div', { class: 'toggle-state' }, dot, stateText),
       note,
+      real,
     ),
     control,
   );
   return {
     el,
     control,
+    real,
     /** tone: 'on' | 'off' | 'bad' */
     set(checked, tone, text, noteContent) {
       control.set(checked);
@@ -58,6 +62,50 @@ function sparkline() {
   };
 }
 
+const SERVICE_STATES = {
+  ours: '指向 Ferry',
+  partial: '部分指向 Ferry',
+  other: '被其他程序占用',
+  off: '未设代理',
+  disabled: '服务已停用',
+  tunnel: '隧道接口，不设代理',
+  unknown: '读不出来',
+};
+
+/**
+ * One line about what the system really does with its proxy settings, from
+ * GET /ferry/sysproxy, and the per-service detail for the tooltip.
+ */
+function describeReal(real) {
+  if (!real) return null;
+  const tip = real.services.map((s) => `${s.service}：${SERVICE_STATES[s.state] || s.state}${s.detail ? `（${s.detail}）` : ''}`);
+  if (real.pending?.length) tip.push(`暂时不在、回来后再恢复：${real.pending.join('、')}`);
+  if (real.error) return { tone: 'bad', text: `读不到系统的代理设置：${real.error}`, tip: tip.join('\n') };
+  const active = real.services.filter((s) => !['disabled', 'tunnel'].includes(s.state));
+  const by = (state) => active.filter((s) => s.state === state);
+  const names = (list) => list.map((s) => s.service).join('、');
+  const [ours, partial, other] = [by('ours'), by('partial'), by('other')];
+  let text;
+  let tone = 'muted';
+  if (!active.length) {
+    text = '系统里没有启用的网络服务';
+  } else if (ours.length === active.length) {
+    text = `实际：${active.length} 个网络服务都指向 Ferry`;
+    tone = 'ok';
+  } else if (ours.length || partial.length) {
+    text = `实际：${ours.length}/${active.length} 个网络服务完全指向 Ferry`;
+    if (partial.length) text += `，${names(partial)} 只有部分指向`;
+    if (other.length) text += `，${names(other)} 被其他程序占用`;
+    tone = 'warn';
+  } else if (other.length) {
+    text = `实际：${names(other)} 的代理被其他程序占用`;
+    tone = 'warn';
+  } else {
+    text = '实际：没有网络服务指向 Ferry';
+  }
+  return { tone, text, tip: tip.join('\n') };
+}
+
 function stat(label) {
   const value = h('div', { class: 'stat-value num', text: '—' });
   return { el: h('div', { class: 'stat' }, h('div', { class: 'stat-label', text: label }), value), value };
@@ -71,10 +119,65 @@ export default {
     let profileNames = null;
     let profilesFor;
 
-    const sys = switchCard('系统代理', async (enable) => {
-      await attempt(() => api('PUT', '/ferry/sysproxy', { enable }));
+    // Set when turning the system proxy on was refused because another
+    // program holds it: the message, until the user forces or dismisses it.
+    let conflict = null;
+    let real = null;
+    let realLoading = false;
+    async function setSysProxy(enable, force = false) {
+      conflict = null;
+      try {
+        await api('PUT', '/ferry/sysproxy', force ? { enable, force } : { enable });
+      } catch (error) {
+        if (error.status === 409) conflict = error.message;
+        else toast(error.message, 'error');
+      }
       await refreshStatus();
+      loadReal();
+    }
+    const sys = switchCard('系统代理', (enable) => setSysProxy(enable));
+    const forceButton = h('button', { class: 'btn small primary', type: 'button', text: '强制接管' });
+    forceButton.addEventListener('click', async () => {
+      forceButton.disabled = true;
+      await setSysProxy(true, true);
+      forceButton.disabled = false;
     });
+    const dismissButton = h('button', { class: 'btn small quiet', type: 'button', text: '不接管' });
+    dismissButton.addEventListener('click', () => {
+      conflict = null;
+      renderStatus();
+    });
+    const recheck = h('button', { class: 'link', type: 'button', text: '重新检查' });
+    recheck.addEventListener('click', () => loadReal());
+
+    /** Reads what the system really does (a few dozen system calls in the core: on demand only). */
+    async function loadReal() {
+      if (realLoading) return;
+      realLoading = true;
+      renderReal();
+      try {
+        real = await api('GET', '/ferry/sysproxy');
+      } catch {
+        real = null;
+      }
+      realLoading = false;
+      renderReal();
+    }
+    function renderReal() {
+      const offline = state.connected === false;
+      const info = describeReal(real);
+      sys.real.hidden = offline || (!info && !realLoading);
+      if (sys.real.hidden) return;
+      if (realLoading && !info) {
+        sys.real.className = 'toggle-real muted';
+        sys.real.replaceChildren('正在读取系统的代理设置…');
+        sys.real.title = '';
+        return;
+      }
+      sys.real.className = `toggle-real ${info.tone}`;
+      sys.real.title = info.tip;
+      sys.real.replaceChildren(h('span', { class: 'real-text', text: info.text }), ' ', recheck);
+    }
     const tun = switchCard('TUN 模式', async (enable) => {
       await attempt(() => api('PUT', '/ferry/tun', { enable }));
       await refreshStatus();
@@ -142,18 +245,27 @@ export default {
 
       if (!status.sysProxy && config.held?.sysProxy) {
         sys.set(true, 'bad', '暂缓开启', '现在没有可用的配置，接管系统代理只会让所有程序断网；配置恢复后自动开启');
+      } else if (!status.sysProxy && conflict) {
+        sys.set(false, 'bad', '被其他程序占用', [
+          h('div', { class: 'conflict-text', text: conflict }),
+          h('div', { class: 'card-actions' }, forceButton, dismissButton),
+        ]);
       } else {
         sys.set(status.sysProxy, status.sysProxy ? 'on' : 'off', status.sysProxy ? '已开启' : '已关闭',
           status.sysProxy ? `系统的 HTTP 和 SOCKS 代理指向 127.0.0.1:${port}` : '只有手动填了代理地址的程序会经过 Ferry');
       }
 
       const t = status.tun || {};
+      const strict = t.strict || {};
       if (config.held?.tun && !t.running) {
         tun.set(true, 'bad', '暂缓开启', '现在没有可用的配置，接管全部流量只会让所有程序断网；配置恢复后自动开启');
       } else if (t.enabled && t.running) {
-        tun.set(true, 'on', '已开启', `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管${t.rulesLoaded ? '，严格模式生效中' : ''}`);
+        tun.set(true, 'on', '已开启', [
+          `全部流量经虚拟网卡${t.device ? ` ${t.device}` : ''} 接管`,
+          strict.enabled && h('div', { class: `strict-line ${strict.inEffect ? 'ok' : 'warn'}`, text: strictLine(strict) }),
+        ]);
       } else if (t.enabled) {
-        tun.set(true, 'bad', '未能启动', `${t.error || '虚拟网卡没有运行'}${t.rulesLoaded ? '。严格模式的防火墙规则还在，部分程序可能连不上网，关闭 TUN 可以移除' : ''}`);
+        tun.set(true, 'bad', '未能启动', `${t.error || '虚拟网卡没有运行'}${strict.leftover ? '。严格模式的防火墙规则还在，部分程序可能连不上网，关闭 TUN 可以移除' : ''}`);
       } else if (!status.privileged) {
         tun.set(false, 'off', '已关闭', ['需要管理员权限，', h('button', { class: 'link', type: 'button', text: '先在设置里安装服务', onClick: () => go('settings') })]);
       } else {
@@ -169,6 +281,14 @@ export default {
       if (status.profile !== profilesFor) loadProfiles(status.profile);
       stats.profile.value.textContent = status.profile ? profileNames?.get(status.profile) ?? '…' : '未选择';
       stats.profile.value.title = stats.profile.value.textContent;
+    }
+    function strictLine(strict) {
+      if (strict.inEffect) {
+        return strict.rules > 0
+          ? `严格模式正在生效（${strict.rules} 条规则）`
+          : '严格模式已开启，系统防火墙已确认；目前没有要导入的流量';
+      }
+      return `严格模式未生效${strict.error ? `：${strict.error}` : ''}`;
     }
     function renderConfigNote(config) {
       const error = config.error;
@@ -200,6 +320,16 @@ export default {
     }
 
     const off = [on('status', renderStatus), on('traffic', renderTraffic), on('connections', renderConns), on('memory', renderMemory)];
+    // What the system really does is read when the card is shown and after
+    // each change from here, not on every status poll.
+    let wasOffline = state.connected === false;
+    off.push(on('status', () => {
+      const offline = state.connected === false;
+      if (wasOffline && !offline) loadReal();
+      wasOffline = offline;
+      renderReal();
+    }));
+    loadReal();
     renderStatus();
     renderTraffic();
     renderConns();

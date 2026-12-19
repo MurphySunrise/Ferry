@@ -25,6 +25,8 @@ use crate::logbus::LogBus;
 use crate::profiles::{download_any, download_any_with_info, ProfileMeta, ProfileStore, SubscriptionInfo};
 use crate::proxies::{Group, GroupKind, OnFailure, PolicySource};
 use crate::stats::Stats;
+use crate::strict::{StrictView, TargetSetting};
+use crate::sysproxy::{HeldByOther, RestoreReport, SysProxyStatus, TakeoverReport};
 use crate::fsutil;
 
 pub const DEFAULT_API_ADDR: &str = "127.0.0.1:9790";
@@ -43,9 +45,16 @@ pub struct Settings {
     pub log_level: String,
     pub sys_proxy: bool,
     pub tun: bool,
-    /// With TUN on, also steer into the tunnel what would leave around it
-    /// (sockets bound to a physical interface's address).
+    /// Strict mode: with TUN on, also steer into the tunnel what the scope
+    /// below names and would otherwise leave around it (sockets bound to a
+    /// physical interface's address). With an empty scope it steers nothing.
     pub tun_strict: bool,
+    /// Strict mode's programs: names as the connections list shows them
+    /// (compared like `PROCESS-NAME`) or full paths. Their sockets bound to
+    /// a physical interface's IPv4 address are steered.
+    pub strict_apps: Vec<String>,
+    /// Strict mode's static destinations, steered for every program.
+    pub strict_targets: Vec<TargetSetting>,
     /// The user's own rules, placed before the active profile's.
     pub custom_rules: Vec<String>,
     pub active_profile: Option<String>,
@@ -69,6 +78,8 @@ impl Default for Settings {
             sys_proxy: false,
             tun: false,
             tun_strict: false,
+            strict_apps: Vec::new(),
+            strict_targets: Vec::new(),
             custom_rules: Vec::new(),
             active_profile: None,
             auto_update: true,
@@ -88,15 +99,9 @@ pub struct TunStatus {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Whether strict mode is asked for.
-    pub strict: bool,
-    /// Whether the firewall rules of strict mode are loaded right now. They
-    /// outlive a crash on purpose, so this can be true while `running` is not.
-    #[serde(rename = "rulesLoaded")]
-    pub rules_loaded: bool,
-    /// Why strict mode switched itself off, if it did.
-    #[serde(rename = "strictError", skip_serializing_if = "Option::is_none")]
-    pub strict_error: Option<String>,
+    /// Strict mode: the switch, and what pf really does (as of the last
+    /// look, at most a few seconds old).
+    pub strict: StrictView,
 }
 
 /// A load that failed while the configuration before it kept running.
@@ -133,13 +138,20 @@ pub enum CoreError {
     BadRequest(String),
     NotFound(String),
     Forbidden(String),
+    /// The request clashes with the state of something else: the system
+    /// proxy is held by another program.
+    Conflict(String),
     Internal(String),
 }
 
 impl CoreError {
     pub fn message(&self) -> &str {
         match self {
-            CoreError::BadRequest(m) | CoreError::NotFound(m) | CoreError::Forbidden(m) | CoreError::Internal(m) => m,
+            CoreError::BadRequest(m)
+            | CoreError::NotFound(m)
+            | CoreError::Forbidden(m)
+            | CoreError::Conflict(m)
+            | CoreError::Internal(m) => m,
         }
     }
 }
@@ -173,6 +185,10 @@ pub struct Core {
     background: Mutex<Vec<JoinHandle<()>>>,
     reload_lock: tokio::sync::Mutex<()>,
     sysproxy_on: AtomicBool,
+    /// Taken by everything that changes the system proxy (turning it on or
+    /// off, a port change, the periodic check, shutdown), so that one never
+    /// acts on what another is halfway through changing.
+    sysproxy_turn: tokio::sync::Mutex<()>,
     tun_status: Mutex<TunStatus>,
     /// The user's own rules that the last load could not use, with reasons.
     custom_skipped: Mutex<Vec<String>>,
@@ -183,18 +199,67 @@ pub struct Core {
     /// through. It is turned on when one loads.
     held_sysproxy: AtomicBool,
     held_tun: AtomicBool,
-    /// What `system_proxy` was asked to do, in order. Tests read it.
+    /// What the system proxy seam ([`Core::sys`]) was asked to do, in
+    /// order. Tests read it.
     #[cfg(test)]
-    system_proxy_calls: Mutex<Vec<Option<u16>>>,
+    system_proxy_calls: Mutex<Vec<SysCall>>,
     /// Why strict mode switched itself off; cleared when it is turned on again.
     strict_error: Mutex<Option<String>>,
+    /// Setting up strict mode failed when TUN was started, so TUN is off.
+    /// Not retried by itself (each try would bring the tunnel up and down
+    /// again); cleared when the user changes strict mode or starts TUN.
+    strict_start_failed: AtomicBool,
+    /// When pf was last asked whether strict mode is in effect.
+    strict_checked: Mutex<Option<Instant>>,
+    /// Wakes the strict mode loop at once (scope changed, TUN started).
+    strict_wake: tokio::sync::Notify,
     #[cfg(feature = "full")]
     dns: Arc<ferry_dns::Dns>,
     /// The TUN device lives in the same network as the fake-IP pool.
     #[cfg(feature = "full")]
     fake_ip_range: String,
+    /// In an `Arc` so that a blocking task can hold the lock while pfctl runs.
     #[cfg(feature = "full")]
-    tun: tokio::sync::Mutex<Option<ferry_tun::TunHandle>>,
+    tun: Arc<tokio::sync::Mutex<Option<ferry_tun::TunHandle>>>,
+}
+
+/// One call on the system's proxy settings, as the core makes it through
+/// [`Core::sys`]. A test build records these instead of running anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SysCall {
+    Recover,
+    TakeOver { port: u16, force: bool },
+    Restore,
+    Reconcile { port: u16 },
+    Status { port: u16 },
+}
+
+/// What a [`SysCall`] came back with.
+pub(crate) enum SysAnswer {
+    Recovered(anyhow::Result<Option<RestoreReport>>),
+    /// From a takeover or a reconcile.
+    Held(anyhow::Result<TakeoverReport>),
+    Restored(anyhow::Result<RestoreReport>),
+    Status(SysProxyStatus),
+}
+
+/// How often the system proxy is checked while Ferry holds it: services
+/// that appeared since are taken over, and a takeover that was cleared from
+/// outside is redone.
+#[cfg_attr(test, allow(dead_code))]
+const RECONCILE_EVERY: Duration = Duration::from_secs(30);
+
+/// How long shutdown may spend putting the system proxy back. The desktop
+/// shell waits 10 s for the core to exit; what is not done by then stays in
+/// the record and is finished at the next start.
+const SHUTDOWN_SYSPROXY: Duration = Duration::from_secs(8);
+
+fn names(services: &[String]) -> String {
+    services.iter().map(|s| format!("「{s}」")).collect::<Vec<_>>().join("、")
+}
+
+fn notes(notes: &[crate::sysproxy::ServiceNote]) -> String {
+    notes.iter().map(|n| format!("「{}」{}", n.service, n.reason)).collect::<Vec<_>>().join("；")
 }
 
 #[cfg(feature = "full")]
@@ -326,11 +391,10 @@ impl Core {
             #[cfg(test)]
             system_proxy_calls: Mutex::new(Vec::new()),
             strict_error: Mutex::new(None),
-            tun_status: Mutex::new(TunStatus {
-                enabled: want_tun,
-                strict: settings.tun_strict,
-                ..Default::default()
-            }),
+            strict_start_failed: AtomicBool::new(false),
+            strict_checked: Mutex::new(None),
+            strict_wake: tokio::sync::Notify::new(),
+            tun_status: Mutex::new(TunStatus { enabled: want_tun, ..Default::default() }),
             settings: Mutex::new(settings),
             dialer,
             geoip: Mutex::new(None),
@@ -339,13 +403,29 @@ impl Core {
             background: Mutex::new(Vec::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             sysproxy_on: AtomicBool::new(false),
+            sysproxy_turn: tokio::sync::Mutex::new(()),
             #[cfg(feature = "full")]
             dns,
             #[cfg(feature = "full")]
             fake_ip_range,
             #[cfg(feature = "full")]
-            tun: tokio::sync::Mutex::new(None),
+            tun: Arc::new(tokio::sync::Mutex::new(None)),
         });
+
+        // A takeover record left behind means the last run ended while
+        // holding the system proxy (or with a restore unfinished). Put the
+        // user's settings back first, whatever happens next: the profile may
+        // not load, and then the proxy must not keep pointing at a core that
+        // refuses everything. If the settings still ask for the system
+        // proxy, it is taken over again further down.
+        match core.sys_recover().await {
+            Ok(Some(report)) => {
+                info!("上次运行没有正常退出，已按记录恢复系统代理");
+                core.log_restore(&report);
+            }
+            Ok(None) => {}
+            Err(e) => warn!("上次运行留下的系统代理设置没能完全恢复，下次启动会再试：{e:#}"),
+        }
 
         #[cfg(feature = "full")]
         if let Err(e) = ferry_tun::recover(&core.dir) {
@@ -357,7 +437,7 @@ impl Core {
         #[cfg(feature = "full")]
         if core.privileged {
             if want_tun && core.settings.lock().tun_strict {
-                core.tun_status.lock().rules_loaded = ferry_tun::strict_active(&core.dir);
+                core.tun_status.lock().strict.leftover = ferry_tun::strict_active(&core.dir);
             } else {
                 core.clear_strict_rules();
             }
@@ -379,10 +459,13 @@ impl Core {
         tokio::spawn(keep_tun_up(core.clone()));
         #[cfg(feature = "full")]
         tokio::spawn(watch_self_capture(core.clone()));
+        #[cfg(feature = "full")]
+        tokio::spawn(drive_strict(core.clone()));
+        tokio::spawn(keep_sysproxy(core.clone()));
         // Both calls hold back by themselves while the core is blocked: the
         // wish stays saved and is acted on once a configuration loads.
         if want_sysproxy {
-            if let Err(e) = core.set_sysproxy(true).await {
+            if let Err(e) = core.set_sysproxy(true, false).await {
                 warn!("恢复系统代理失败：{}", e.message());
             }
         }
@@ -508,7 +591,7 @@ impl Core {
             return Err(CoreError::Internal(e));
         }
         if self.sysproxy_on.load(Ordering::Relaxed) {
-            self.system_proxy(Some(self.mixed_port())).await?;
+            self.move_sysproxy(self.mixed_port()).await?;
         }
         Ok(())
     }
@@ -689,7 +772,7 @@ impl Core {
             let core = self.clone();
             tokio::spawn(async move {
                 if sysproxy {
-                    match core.set_sysproxy(true).await {
+                    match core.set_sysproxy(true, false).await {
                         Ok(()) => info!("配置已恢复，系统代理按之前的设置开启"),
                         Err(e) => warn!("配置已恢复，但系统代理没能开启：{}", e.message()),
                     }
@@ -920,20 +1003,103 @@ impl Core {
 
     // ------------------------------------------------------------ system proxy
 
-    /// Points the system's proxy settings at `port`, or turns them off for
-    /// `None`. This is the one place the core changes them. A test build
-    /// runs nothing and only records the call: a test must never change the
-    /// settings of the machine it happens to run on.
-    async fn system_proxy(&self, port: Option<u16>) -> anyhow::Result<()> {
+    /// The seam for everything the core does to the system's proxy settings:
+    /// the one place they are read or changed. A test build runs nothing; it
+    /// records the call and answers from a script (see
+    /// `testing::script_sysproxy`), because a test must never change, or
+    /// even depend on, the settings of the machine it happens to run on.
+    async fn sys(&self, call: SysCall) -> SysAnswer {
         #[cfg(test)]
         {
-            self.system_proxy_calls.lock().push(port);
-            Ok(())
+            self.system_proxy_calls.lock().push(call.clone());
+            testing::sysproxy_answer(&self.dir, &call)
         }
         #[cfg(not(test))]
-        match port {
-            Some(port) => crate::sysproxy::enable(port).await,
-            None => crate::sysproxy::disable().await,
+        {
+            use crate::sysproxy as sp;
+            match call {
+                SysCall::Recover => SysAnswer::Recovered(sp::recover(&self.dir).await),
+                SysCall::TakeOver { port, force } => {
+                    SysAnswer::Held(sp::take_over_with(&self.dir, port, force, self.tunnel_range().as_deref()).await)
+                }
+                SysCall::Restore => SysAnswer::Restored(sp::restore(&self.dir).await),
+                SysCall::Reconcile { port } => SysAnswer::Held(sp::reconcile(&self.dir, port).await),
+                SysCall::Status { port } => SysAnswer::Status(sp::status(&self.dir, port).await),
+            }
+        }
+    }
+
+    /// The fake-address range, which the system proxy's bypass list covers.
+    #[cfg_attr(test, allow(dead_code))]
+    fn tunnel_range(&self) -> Option<String> {
+        #[cfg(feature = "full")]
+        return Some(self.fake_ip_range.clone());
+        #[cfg(not(feature = "full"))]
+        None
+    }
+
+    async fn sys_recover(&self) -> anyhow::Result<Option<RestoreReport>> {
+        match self.sys(SysCall::Recover).await {
+            SysAnswer::Recovered(result) => result,
+            _ => unreachable!("recover answers with a restore report"),
+        }
+    }
+
+    async fn sys_take_over(&self, port: u16, force: bool) -> anyhow::Result<TakeoverReport> {
+        match self.sys(SysCall::TakeOver { port, force }).await {
+            SysAnswer::Held(result) => result,
+            _ => unreachable!("a takeover answers with a takeover report"),
+        }
+    }
+
+    async fn sys_restore(&self) -> anyhow::Result<RestoreReport> {
+        match self.sys(SysCall::Restore).await {
+            SysAnswer::Restored(result) => result,
+            _ => unreachable!("restore answers with a restore report"),
+        }
+    }
+
+    async fn sys_reconcile(&self, port: u16) -> anyhow::Result<TakeoverReport> {
+        match self.sys(SysCall::Reconcile { port }).await {
+            SysAnswer::Held(result) => result,
+            _ => unreachable!("reconcile answers with a takeover report"),
+        }
+    }
+
+    /// What the system really does with its proxy settings, service by
+    /// service, read from the system. Runs a few dozen short commands: for
+    /// on-demand use, not for the regular status poll.
+    pub async fn sysproxy_status(&self) -> SysProxyStatus {
+        match self.sys(SysCall::Status { port: self.mixed_port() }).await {
+            SysAnswer::Status(status) => status,
+            _ => unreachable!("status answers with a status"),
+        }
+    }
+
+    fn log_takeover(&self, report: &TakeoverReport) {
+        if !report.applied.is_empty() {
+            info!("系统代理已指向 127.0.0.1:{}：{}", self.mixed_port(), names(&report.applied));
+        }
+        if !report.skipped.is_empty() {
+            warn!("这些网络服务没有接管：{}", notes(&report.skipped));
+        }
+        for warning in &report.warnings {
+            warn!("{warning}");
+        }
+    }
+
+    fn log_restore(&self, report: &RestoreReport) {
+        if !report.restored.is_empty() {
+            info!("已恢复原来的代理设置：{}", names(&report.restored));
+        }
+        if !report.left_alone.is_empty() {
+            warn!("这些设置在 Ferry 接管期间被别的程序或用户改过，保持现状没有恢复：{}", notes(&report.left_alone));
+        }
+        if !report.notes.is_empty() {
+            info!("{}", notes(&report.notes));
+        }
+        if !report.pending.is_empty() {
+            info!("这些网络服务现在不在，等它们回来时再恢复：{}", names(&report.pending));
         }
     }
 
@@ -951,35 +1117,184 @@ impl Core {
         self.sysproxy_on.load(Ordering::Relaxed)
     }
 
-    pub async fn set_sysproxy(&self, enable: bool) -> CoreResult<()> {
-        if enable {
-            // With nothing valid to route by, every connection is refused.
-            // Pointing the system at the core then cuts the machine off, so
-            // the wish is recorded and acted on when a configuration loads.
-            if let Some(message) = self.hold_while_blocked(&self.held_sysproxy, "系统代理") {
-                self.update_settings(|s| s.sys_proxy = true);
-                return Err(CoreError::BadRequest(message));
-            }
-            if let Some(e) = self.listener_error() {
-                return Err(CoreError::Internal(format!("本地端口没有起来，不能把系统代理指过去：{e}")));
-            }
-            self.system_proxy(Some(self.mixed_port())).await?;
-        } else {
+    /// Turns the system proxy on (a takeover with a record of what was
+    /// there, see [`crate::sysproxy`]) or off (an exact restore from that
+    /// record). `force` takes over services another program holds; without
+    /// it such a service makes this a [`CoreError::Conflict`] and nothing is
+    /// changed.
+    pub async fn set_sysproxy(&self, enable: bool, force: bool) -> CoreResult<()> {
+        let _turn = self.sysproxy_turn.lock().await;
+        if !enable {
             self.held_sysproxy.store(false, Ordering::Relaxed);
-            self.system_proxy(None).await?;
+            let result = self.sys_restore().await;
+            // Off either way: what could not be put back stays in the record,
+            // and the next restore (at exit, or recover at the next start)
+            // finishes it.
+            self.sysproxy_on.store(false, Ordering::Relaxed);
+            self.update_settings(|s| s.sys_proxy = false);
+            return match result {
+                Ok(report) => {
+                    self.log_restore(&report);
+                    info!("系统代理已关闭");
+                    Ok(())
+                }
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    error!("关闭系统代理时出错：{message}");
+                    Err(CoreError::Internal(message))
+                }
+            };
         }
-        self.sysproxy_on.store(enable, Ordering::Relaxed);
-        self.update_settings(|s| s.sys_proxy = enable);
-        info!("系统代理已{}", if enable { "开启" } else { "关闭" });
+        // With nothing valid to route by, every connection is refused.
+        // Pointing the system at the core then cuts the machine off, so the
+        // wish is recorded and acted on when a configuration loads.
+        if let Some(message) = self.hold_while_blocked(&self.held_sysproxy, "系统代理") {
+            self.update_settings(|s| s.sys_proxy = true);
+            return Err(CoreError::BadRequest(message));
+        }
+        if let Some(e) = self.listener_error() {
+            return Err(CoreError::Internal(format!("本地端口没有起来，不能把系统代理指过去：{e}")));
+        }
+        match self.sys_take_over(self.mixed_port(), force).await {
+            Ok(report) => self.log_takeover(&report),
+            Err(e) => {
+                self.sysproxy_on.store(false, Ordering::Relaxed);
+                if let Some(held) = e.downcast_ref::<HeldByOther>() {
+                    warn!("{held}");
+                    return Err(CoreError::Conflict(held.to_string()));
+                }
+                // Anything else was rolled back as a whole: Ferry holds nothing.
+                let message = format!("系统代理没能开启，已经改动的设置都已撤回：{e:#}");
+                error!("{message}");
+                return Err(CoreError::Internal(message));
+            }
+        }
+        self.sysproxy_on.store(true, Ordering::Relaxed);
+        self.update_settings(|s| s.sys_proxy = true);
+        info!("系统代理已开启{}", if force { "（强制接管）" } else { "" });
         Ok(())
+    }
+
+    /// Points the system proxy, which Ferry holds, at a new port. The
+    /// originals already on record are kept. A failure leaves Ferry holding
+    /// nothing.
+    async fn move_sysproxy(&self, port: u16) -> CoreResult<()> {
+        let _turn = self.sysproxy_turn.lock().await;
+        if !self.sysproxy_on.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match self.sys_take_over(port, false).await {
+            Ok(report) => {
+                self.log_takeover(&report);
+                Ok(())
+            }
+            Err(e) => {
+                self.sysproxy_on.store(false, Ordering::Relaxed);
+                let message = format!("端口已改成 {port}，但系统代理没能跟着改过去，现在没有指向 Ferry：{e:#}");
+                error!("{message}");
+                Err(CoreError::Internal(message))
+            }
+        }
+    }
+
+    /// The periodic check while Ferry holds the system proxy: services that
+    /// appeared since are taken over; a takeover that was cleared from
+    /// outside is redone (without force) if the settings still want it.
+    /// `last_error` keeps one error from being logged every round.
+    async fn check_sysproxy(&self, last_error: &mut String) {
+        if !self.sysproxy_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let _turn = self.sysproxy_turn.lock().await;
+        if !self.sysproxy_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let port = self.mixed_port();
+        let report = match self.sys_reconcile(port).await {
+            Ok(report) => report,
+            Err(e) => {
+                let message = format!("{e:#}");
+                if message != *last_error {
+                    warn!("检查系统代理时出错：{message}");
+                    *last_error = message;
+                }
+                return;
+            }
+        };
+        last_error.clear();
+        if !report.applied.is_empty() {
+            info!("新出现的网络服务已指向 Ferry：{}", names(&report.applied));
+        }
+        if !report.skipped.is_empty() {
+            // Already reported once per service and reason by reconcile.
+            warn!("这些网络服务没有接管：{}", notes(&report.skipped));
+        }
+        for warning in &report.warnings {
+            warn!("{warning}");
+        }
+        if report.holding {
+            return;
+        }
+        if !self.settings.lock().sys_proxy {
+            self.sysproxy_on.store(false, Ordering::Relaxed);
+            return;
+        }
+        warn!("系统代理的接管记录已被外部清除（比如在内核没响应时执行了 ferry sysproxy clear），重新接管");
+        match self.sys_take_over(port, false).await {
+            Ok(report) => self.log_takeover(&report),
+            Err(e) => {
+                self.sysproxy_on.store(false, Ordering::Relaxed);
+                warn!("重新接管系统代理没有成功，系统代理现在没有指向 Ferry：{e:#}");
+            }
+        }
+    }
+
+    fn reconcile_every(&self) -> Duration {
+        #[cfg(test)]
+        return testing::reconcile_every(&self.dir);
+        #[cfg(not(test))]
+        RECONCILE_EVERY
     }
 
     // ------------------------------------------------------------ TUN
 
     pub fn tun_status(&self) -> TunStatus {
         let mut status = self.tun_status.lock().clone();
-        status.strict_error = self.strict_error.lock().clone();
+        {
+            let settings = self.settings.lock();
+            status.strict.enabled = settings.tun_strict;
+            status.strict.apps = settings.strict_apps.len();
+            status.strict.target_count = settings.strict_targets.len();
+        }
+        status.strict.switched_off = self.strict_error.lock().clone();
+        if !status.running {
+            // Whatever the last look said, nothing is steered without a tunnel.
+            status.strict.in_effect = false;
+        }
+        status.strict.checked_ago = self.strict_checked.lock().map(|at| at.elapsed().as_secs());
         status
+    }
+
+    /// Strict mode's programs and targets, as saved.
+    pub fn strict_scope(&self) -> (Vec<String>, Vec<TargetSetting>) {
+        let settings = self.settings.lock();
+        (settings.strict_apps.clone(), settings.strict_targets.clone())
+    }
+
+    /// Replaces strict mode's programs and targets. Both are checked first
+    /// (a target that names neither a network nor a port is refused) and
+    /// saved tidied up; a running tunnel picks them up within a second.
+    pub fn set_strict_scope(&self, apps: Vec<String>, targets: Vec<TargetSetting>) -> CoreResult<(Vec<String>, Vec<TargetSetting>)> {
+        let apps = crate::strict::check_apps(&apps).map_err(CoreError::BadRequest)?;
+        let (targets, _) = crate::strict::check_targets(&targets).map_err(CoreError::BadRequest)?;
+        self.update_settings(|s| {
+            s.strict_apps = apps.clone();
+            s.strict_targets = targets.clone();
+        });
+        self.strict_start_failed.store(false, Ordering::Relaxed);
+        self.strict_wake.notify_one();
+        info!("严格模式的范围已更新：{} 个程序，{} 个目标", apps.len(), targets.len());
+        Ok((apps, targets))
     }
 
     /// Removes strict mode's firewall rules if any are loaded.
@@ -993,18 +1308,18 @@ impl Core {
             Ok(false) => {}
             Err(e) => error!("严格模式的防火墙规则没能移除（重启电脑可以清除）：{e}"),
         }
-        self.tun_status.lock().rules_loaded = ferry_tun::strict_active(&self.dir);
+        self.tun_status.lock().strict.leftover = ferry_tun::strict_active(&self.dir);
     }
 
     /// Turns strict mode on or off. With TUN running the tunnel is restarted
     /// so that the change takes effect at once.
     #[cfg(feature = "full")]
     pub async fn set_tun_strict(self: &Arc<Self>, strict: bool) -> CoreResult<()> {
+        self.strict_start_failed.store(false, Ordering::Relaxed);
         if self.settings.lock().tun_strict == strict {
             return Ok(());
         }
         self.update_settings(|s| s.tun_strict = strict);
-        self.tun_status.lock().strict = strict;
         if strict {
             *self.strict_error.lock() = None;
         }
@@ -1029,6 +1344,18 @@ impl Core {
             return Err(CoreError::BadRequest("这个构建不包含 TUN 模式".into()));
         }
         Ok(())
+    }
+
+    /// Strict mode's scope right now: the saved targets, and the sockets
+    /// the selected programs hold (reads the socket tables).
+    #[cfg(feature = "full")]
+    async fn current_scope(&self) -> Result<crate::strict::Scope, String> {
+        let (apps, targets) = self.strict_scope();
+        let (_, targets) = crate::strict::check_targets(&targets).map_err(|e| format!("严格模式的目标设置有误：{e}"))?;
+        let tunnel = crate::strict::tunnel_network(&self.fake_ip_range);
+        tokio::task::spawn_blocking(move || crate::strict::scan(&apps, &targets, tunnel))
+            .await
+            .map_err(|e| format!("读取连接表被中断：{e}"))
     }
 
     #[cfg(feature = "full")]
@@ -1065,42 +1392,58 @@ impl Core {
         }
         if enable {
             if slot.is_none() {
-                // The rollback record must be where `recover` looks at startup.
                 let strict = self.settings.lock().tun_strict;
+                // Strict mode starts with its scope as it is now, so that a
+                // scope pf will not take stops the start instead of being
+                // found out a second later.
+                let strict_scope = if strict {
+                    match self.current_scope().await {
+                        Ok(scope) => scope.to_tun(),
+                        Err(message) => return Err(self.tun_failed(message, true)),
+                    }
+                } else {
+                    Default::default()
+                };
+                // The rollback record must be where `recover` looks at startup.
                 let options = ferry_tun::TunOptions {
                     address: self.fake_ip_range.clone(),
                     state_dir: self.dir.clone(),
                     strict,
+                    strict_scope,
                     ..Default::default()
                 };
                 match ferry_tun::start(options, self.dispatcher.clone(), self.dns.clone()).await {
                     Ok(handle) => {
                         let device = handle.device_name().to_string();
                         info!("TUN 模式已开启，虚拟网卡 {device}{}", if strict { "，严格模式" } else { "" });
+                        self.strict_start_failed.store(false, Ordering::Relaxed);
+                        *self.strict_checked.lock() = None;
                         *self.tun_status.lock() = TunStatus {
                             enabled: true,
                             running: true,
                             device: Some(device),
                             error: None,
-                            strict,
-                            rules_loaded: ferry_tun::strict_active(&self.dir),
-                            strict_error: None,
+                            strict: StrictView {
+                                error: strict.then(|| "正在向系统防火墙确认规则…".to_string()),
+                                ..Default::default()
+                            },
                         };
                         *slot = Some(handle);
+                        // The strict mode loop confirms with pf right away.
+                        self.strict_wake.notify_one();
                     }
                     Err(e) => {
-                        let message = format!("TUN 启动失败：{e}");
-                        error!("{message}");
-                        *self.tun_status.lock() = TunStatus {
-                            enabled: true,
-                            running: false,
-                            device: None,
-                            error: Some(message.clone()),
-                            strict,
-                            rules_loaded: ferry_tun::strict_active(&self.dir),
-                            strict_error: None,
+                        // `start` fails as a whole when strict mode cannot be
+                        // set up: no tunnel then, rather than one that lets
+                        // what the user asked to steer go round it.
+                        let text = e.to_string();
+                        let strict_failed = strict && text.starts_with("strict mode could not be applied");
+                        let message = if strict_failed {
+                            format!("严格模式没能设置，TUN 没有开启：{text}。可以在设置里关闭严格模式后单独开启 TUN")
+                        } else {
+                            format!("TUN 启动失败：{text}")
                         };
-                        return Err(CoreError::Internal(message));
+                        return Err(self.tun_failed(message, strict_failed));
                     }
                 }
             }
@@ -1114,14 +1457,35 @@ impl Core {
             // Also when no tunnel was running: rules left by a crashed run
             // must not outlive the user turning TUN off.
             self.clear_strict_rules();
-            let strict = self.settings.lock().tun_strict;
-            let rules_loaded = self.tun_status.lock().rules_loaded;
-            *self.tun_status.lock() = TunStatus { strict, rules_loaded, ..Default::default() };
+            self.strict_start_failed.store(false, Ordering::Relaxed);
+            *self.strict_checked.lock() = None;
+            let leftover = self.tun_status.lock().strict.leftover;
+            *self.tun_status.lock() = TunStatus { strict: StrictView { leftover, ..Default::default() }, ..Default::default() };
         }
         drop(slot);
         // Connections opened under the other capture mode would hang.
         self.stats.close_all();
         Ok(())
+    }
+
+    /// Records a TUN start that failed: TUN is not running, and says why.
+    /// A failure to set up strict mode is not retried by `keep_tun_up`.
+    #[cfg(feature = "full")]
+    fn tun_failed(&self, message: String, strict_failed: bool) -> CoreError {
+        error!("{message}");
+        self.strict_start_failed.store(strict_failed, Ordering::Relaxed);
+        *self.tun_status.lock() = TunStatus {
+            enabled: true,
+            running: false,
+            device: None,
+            error: Some(message.clone()),
+            strict: StrictView {
+                error: strict_failed.then(|| message.clone()),
+                leftover: ferry_tun::strict_active(&self.dir),
+                ..Default::default()
+            },
+        };
+        CoreError::Internal(message)
     }
 
     #[cfg(not(feature = "full"))]
@@ -1132,25 +1496,130 @@ impl Core {
         Ok(())
     }
 
+    /// One round of the strict mode loop: reads the socket tables for the
+    /// selected programs, hands the scope to the tunnel, and every few
+    /// seconds asks pf whether the rules are really in effect.
+    #[cfg(feature = "full")]
+    async fn strict_round(&self, cadence: &mut crate::strict::Cadence) {
+        use crate::strict::{self, Cadence};
+        let (wanted, apps, targets) = {
+            let s = self.settings.lock();
+            (s.tun && s.tun_strict, s.strict_apps.clone(), s.strict_targets.clone())
+        };
+        if !wanted || !self.tun_status.lock().running {
+            cadence.reset();
+            return;
+        }
+        let (targets, bad_targets) = match strict::check_targets(&targets) {
+            Ok((_, parsed)) => (parsed, None),
+            Err(e) => (Vec::new(), Some(format!("目标设置有误，没有使用：{e}"))),
+        };
+        let tunnel = strict::tunnel_network(&self.fake_ip_range);
+        let scope = if Cadence::needs_scan(&apps) {
+            let targets = targets.clone();
+            match tokio::task::spawn_blocking(move || strict::scan(&apps, &targets, tunnel)).await {
+                Ok(scope) => scope,
+                Err(_) => return,
+            }
+        } else {
+            strict::build_scope(&[], &targets, &[], tunnel, std::process::id())
+        };
+        let now = Instant::now();
+        let push = cadence.should_push(&scope);
+        // Right after a start pf is asked at once, not on the old cadence.
+        let ask = cadence.status_due(now) || self.strict_checked.lock().is_none();
+        if !push && !ask {
+            return;
+        }
+        // pfctl blocks; the tunnel's lock goes with it to a blocking thread.
+        let slot = self.tun.clone().lock_owned().await;
+        let to_tun = push.then(|| scope.to_tun());
+        let outcome = tokio::task::spawn_blocking(move || {
+            let handle = slot.as_ref().filter(|handle| handle.is_running())?;
+            let pushed = to_tun.map(|scope| handle.strict_set_scope(scope));
+            let status = ask.then(|| handle.strict_status());
+            Some((pushed, status))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((pushed, status)) = outcome else {
+            return;
+        };
+        if push {
+            cadence.pushed(scope);
+        }
+        let mut tun = self.tun_status.lock();
+        let view = &mut tun.strict;
+        match pushed {
+            Some(Ok(status)) => view.absorb(&status, cadence.last()),
+            Some(Err(e)) => {
+                view.in_effect = false;
+                view.error = Some(format!("严格模式的范围没能生效：{e}"));
+            }
+            None => {}
+        }
+        if let Some(status) = status {
+            view.absorb(&status, cadence.last());
+            cadence.status_taken(now);
+            *self.strict_checked.lock() = Some(now);
+        }
+        if let Some(bad) = bad_targets {
+            view.skipped.insert(0, bad);
+        }
+        // Say it when it changes, not every round.
+        let state = match (&view.error, view.in_effect) {
+            (None, true) => format!("ok {}", view.rules),
+            (error, _) => error.clone().unwrap_or_default(),
+        };
+        if state != cadence.logged {
+            match &view.error {
+                None if view.in_effect => info!("严格模式正在生效：{} 条规则，{} 个连接端口", view.rules, view.sockets.len()),
+                Some(error) => warn!("严格模式没有生效：{error}"),
+                None => {}
+            }
+            cadence.logged = state;
+        }
+    }
+
     // ------------------------------------------------------------ shutdown
 
-    /// Puts the system back the way it was: TUN routes and DNS, system proxy.
+    /// Puts the system back the way it was: TUN routes and DNS, strict
+    /// mode's rules, the system proxy (exactly, from its record). The TUN
+    /// and the system proxy are undone side by side, and the system proxy
+    /// gets at most [`SHUTDOWN_SYSPROXY`]: the desktop shell allows 10 s, and
+    /// what is not done by then stays in the record for the next start.
     /// The saved settings keep the user's wishes for the next start.
     pub async fn shutdown(&self) {
-        #[cfg(feature = "full")]
-        if let Some(handle) = self.tun.lock().await.take() {
-            if let Err(e) = handle.shutdown().await {
-                warn!("退出时恢复 TUN 网络设置出错：{e}");
+        let tun = async {
+            #[cfg(feature = "full")]
+            {
+                if let Some(handle) = self.tun.lock().await.take() {
+                    if let Err(e) = handle.shutdown().await {
+                        warn!("退出时恢复 TUN 网络设置出错：{e}");
+                    }
+                }
+                // A deliberate exit ends strict mode too; only a crash leaves it on.
+                self.clear_strict_rules();
             }
-        }
-        // A deliberate exit ends strict mode too; only a crash leaves it on.
-        #[cfg(feature = "full")]
-        self.clear_strict_rules();
-        if self.sysproxy_on.swap(false, Ordering::Relaxed) {
-            if let Err(e) = self.system_proxy(None).await {
-                warn!("退出时关闭系统代理出错：{e:#}");
+        };
+        let sysproxy = async {
+            let restore = async {
+                let _turn = self.sysproxy_turn.lock().await;
+                let was_on = self.sysproxy_on.swap(false, Ordering::Relaxed);
+                // Also when off: a restore that failed earlier left its record.
+                if was_on || self.dir.join(crate::sysproxy::RECORD_FILE).exists() {
+                    match self.sys_restore().await {
+                        Ok(report) => self.log_restore(&report),
+                        Err(e) => warn!("退出时系统代理没能完全恢复，记录已保留，下次启动时接着恢复：{e:#}"),
+                    }
+                }
+            };
+            if tokio::time::timeout(SHUTDOWN_SYSPROXY, restore).await.is_err() {
+                warn!("退出时恢复系统代理超时，记录已保留，下次启动时接着恢复");
             }
-        }
+        };
+        tokio::join!(tun, sysproxy);
         *self.listener.lock().await = None;
         self.stats.close_all();
         self.save_addresses();
@@ -1206,8 +1675,15 @@ async fn keep_tun_up(core: Arc<Core>) {
     let mut last_error = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        // Not while the core has nothing to route by: see `set_tun`.
-        if !core.privileged || !core.settings.lock().tun || core.blocked().is_some() {
+        // Not while the core has nothing to route by: see `set_tun`. Not
+        // after strict mode could not be set up either: every try would
+        // bring the tunnel up and tear it down again; the user decides
+        // (turns strict mode off, changes its scope, or starts TUN again).
+        if !core.privileged
+            || !core.settings.lock().tun
+            || core.blocked().is_some()
+            || core.strict_start_failed.load(Ordering::Relaxed)
+        {
             last_error.clear();
             continue;
         }
@@ -1234,6 +1710,30 @@ async fn keep_tun_up(core: Arc<Core>) {
         } else {
             last_error.clear();
         }
+    }
+}
+
+/// Strict mode's loop: every second while TUN runs with strict mode on (and
+/// at once when woken), see [`Core::strict_round`].
+#[cfg(feature = "full")]
+async fn drive_strict(core: Arc<Core>) {
+    let mut cadence = crate::strict::Cadence::default();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(crate::strict::SCAN_EVERY) => {}
+            _ = core.strict_wake.notified() => {}
+        }
+        core.strict_round(&mut cadence).await;
+    }
+}
+
+/// Checks the system proxy every [`RECONCILE_EVERY`] while Ferry holds it,
+/// see [`Core::check_sysproxy`].
+async fn keep_sysproxy(core: Arc<Core>) {
+    let mut last_error = String::new();
+    loop {
+        tokio::time::sleep(core.reconcile_every()).await;
+        core.check_sysproxy(&mut last_error).await;
     }
 }
 
@@ -1469,7 +1969,9 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::LazyLock;
 
     use ferry_common::{InboundHandler, InboundKind, Network, Session, Target};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1488,12 +1990,64 @@ pub(crate) mod testing {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
+            SCRIPTS.lock().remove(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// What the system proxy seam answers in a test, per data directory. A
+    /// queue that is empty gives the answer of a machine with one service
+    /// ("Wi-Fi") that nobody else holds.
+    #[derive(Default)]
+    pub struct SysScript {
+        pub recover: VecDeque<anyhow::Result<Option<RestoreReport>>>,
+        pub take_over: VecDeque<anyhow::Result<TakeoverReport>>,
+        pub restore: VecDeque<anyhow::Result<RestoreReport>>,
+        pub reconcile: VecDeque<anyhow::Result<TakeoverReport>>,
+        pub status: Option<SysProxyStatus>,
+        /// How often the periodic check runs; an hour (never, in a test)
+        /// unless set.
+        pub reconcile_every: Option<Duration>,
+    }
+
+    static SCRIPTS: LazyLock<Mutex<HashMap<PathBuf, SysScript>>> = LazyLock::new(Default::default);
+
+    /// Changes what the seam answers for the core in `dir`. Call before
+    /// `start` for answers given during startup.
+    pub fn script_sysproxy(dir: &TempDir, change: impl FnOnce(&mut SysScript)) {
+        change(SCRIPTS.lock().entry(dir.0.clone()).or_default());
+    }
+
+    pub(super) fn reconcile_every(dir: &std::path::Path) -> Duration {
+        SCRIPTS.lock().get(dir).and_then(|s| s.reconcile_every).unwrap_or(Duration::from_secs(3600))
+    }
+
+    pub(super) fn sysproxy_answer(dir: &std::path::Path, call: &SysCall) -> SysAnswer {
+        let mut scripts = SCRIPTS.lock();
+        let script = scripts.entry(dir.to_path_buf()).or_default();
+        let held = || TakeoverReport { holding: true, applied: vec!["Wi-Fi".into()], ..Default::default() };
+        match call {
+            SysCall::Recover => SysAnswer::Recovered(script.recover.pop_front().unwrap_or(Ok(None))),
+            SysCall::TakeOver { .. } => SysAnswer::Held(script.take_over.pop_front().unwrap_or_else(|| Ok(held()))),
+            SysCall::Restore => SysAnswer::Restored(script.restore.pop_front().unwrap_or_else(|| {
+                Ok(RestoreReport { had_record: true, restored: vec!["Wi-Fi".into()], ..Default::default() })
+            })),
+            SysCall::Reconcile { .. } => SysAnswer::Held(
+                script.reconcile.pop_front().unwrap_or_else(|| Ok(TakeoverReport { holding: true, ..Default::default() })),
+            ),
+            SysCall::Status { .. } => SysAnswer::Status(script.status.clone().unwrap_or_default()),
+        }
+    }
+
+    /// A refusal because another program holds the proxy.
+    pub fn held_by_other() -> anyhow::Error {
+        anyhow::Error::new(crate::sysproxy::HeldByOther {
+            holders: vec![crate::sysproxy::Holder { service: "Wi-Fi".into(), what: "HTTP 代理指向 10.0.0.2:3128".into() }],
+        })
     }
 
     /// Starts a core in `dir` with `settings` (plus a private mixed port).
@@ -1802,11 +2356,11 @@ mod fail_closed_tests {
             }
             assert_eq!((a.hits(), b.hits()), before, "{name}");
             // The system's network was not taken over, though the settings ask for it.
-            assert!(core.system_proxy_calls.lock().is_empty(), "{name}: system proxy touched");
+            assert_eq!(*core.system_proxy_calls.lock(), [SysCall::Recover], "{name}: system proxy touched");
             assert!(!core.sysproxy_on() && core.settings().sys_proxy && core.held().0, "{name}");
             assert_eq!(core.active_profile().as_deref(), Some(id.as_str()), "{name}: the choice stays saved");
             core.shutdown().await;
-            assert!(core.system_proxy_calls.lock().is_empty(), "{name}: nothing to turn off either");
+            assert_eq!(*core.system_proxy_calls.lock(), [SysCall::Recover], "{name}: nothing to turn off either");
         }
         assert_eq!(b.hits(), DEGRADED.iter().filter(|r| r.global_direct).count(), "B only ever by the profile's own DIRECT-first group");
     }
@@ -1820,7 +2374,7 @@ mod fail_closed_tests {
         assert!(reach(&core, a.port).await, "no subscription yet: everything passes through");
         // Not blocked, so the saved wish is acted on at startup as before.
         let port = core.mixed_port();
-        assert_eq!(*core.system_proxy_calls.lock(), [Some(port)]);
+        assert_eq!(*core.system_proxy_calls.lock(), [SysCall::Recover, SysCall::TakeOver { port, force: false }]);
         assert!(core.sysproxy_on());
         // Deleting the active profile comes back to this state.
         let meta = core.import_profile(None, None, Some("rules:\n  - MATCH,REJECT\n".into())).await.unwrap();
@@ -1828,7 +2382,10 @@ mod fail_closed_tests {
         core.delete_profile(&meta.id).await.unwrap();
         assert!(reach(&core, a.port).await);
         core.shutdown().await;
-        assert_eq!(*core.system_proxy_calls.lock(), [Some(port), None]);
+        assert_eq!(
+            *core.system_proxy_calls.lock(),
+            [SysCall::Recover, SysCall::TakeOver { port, force: false }, SysCall::Restore]
+        );
     }
 
     #[tokio::test]
@@ -1838,7 +2395,8 @@ mod fail_closed_tests {
         let id = seed(&dir, "not a profile {{{");
         let core = start(&dir, json!({ "activeProfile": id, "sysProxy": true, "mode": "direct" })).await;
         assert!(core.blocked().is_some());
-        assert!(core.system_proxy_calls.lock().is_empty());
+        assert_eq!(*core.system_proxy_calls.lock(), [SysCall::Recover], "recovered, never taken over");
+        core.system_proxy_calls.lock().clear();
         assert_eq!(core.held(), (true, false));
         // Even direct mode carries nothing: there is no configuration.
         assert_eq!(core.dispatcher.mode(), Mode::Direct);
@@ -1846,7 +2404,7 @@ mod fail_closed_tests {
         core.set_mode(Mode::Rule);
 
         // Asking again by hand does not get around it, and says why.
-        let err = core.set_sysproxy(true).await.err().unwrap();
+        let err = core.set_sysproxy(true, false).await.err().unwrap();
         assert!(err.message().contains("没有可用的配置") && err.message().contains("自动开启"), "{}", err.message());
         assert!(core.system_proxy_calls.lock().is_empty());
         // The same hold applies to TUN.
@@ -1854,11 +2412,11 @@ mod fail_closed_tests {
         assert!(message.contains("TUN 模式"));
         assert_eq!(core.held(), (true, true));
         // Turning the wish off needs no configuration.
-        core.set_sysproxy(false).await.unwrap();
-        assert_eq!(*core.system_proxy_calls.lock(), [None]);
+        core.set_sysproxy(false, false).await.unwrap();
+        assert_eq!(*core.system_proxy_calls.lock(), [SysCall::Restore]);
         assert!(!core.held().0 && !core.settings().sys_proxy);
         core.system_proxy_calls.lock().clear();
-        assert!(core.set_sysproxy(true).await.is_err());
+        assert!(core.set_sysproxy(true, false).await.is_err());
         assert!(core.held().0 && core.settings().sys_proxy, "the wish is saved again");
 
         // The user's rules can be edited meanwhile; they wait.
@@ -1884,7 +2442,7 @@ mod fail_closed_tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(*core.system_proxy_calls.lock(), [Some(port)]);
+        assert_eq!(*core.system_proxy_calls.lock(), [SysCall::TakeOver { port, force: false }]);
         assert_eq!(core.held(), (false, false));
         core.shutdown().await;
     }
@@ -2009,6 +2567,211 @@ mod fail_closed_tests {
         // Deleting the profile forgets its policies.
         core.delete_profile(&meta.id).await.unwrap();
         assert!(core.settings().on_failure.is_empty());
+        core.shutdown().await;
+    }
+}
+
+/// The system proxy as the core drives it, through the seam: every call is
+/// recorded and answered from a script, nothing on this machine is read or
+/// changed.
+#[cfg(test)]
+mod sysproxy_wiring_tests {
+    use super::testing::*;
+    use super::*;
+    use crate::sysproxy::ServiceNote;
+    use serde_json::json;
+
+    fn calls(core: &Core) -> Vec<SysCall> {
+        core.system_proxy_calls.lock().clone()
+    }
+
+    fn take(core: &Core) -> Vec<SysCall> {
+        std::mem::take(&mut *core.system_proxy_calls.lock())
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_a_left_over_record_first_even_when_the_profile_fails() {
+        let dir = TempDir::new("sys-recover");
+        script_sysproxy(&dir, |s| {
+            s.recover.push_back(Ok(Some(RestoreReport {
+                had_record: true,
+                restored: vec!["Wi-Fi".into()],
+                left_alone: vec![ServiceNote { service: "Ethernet".into(), reason: "绕过列表已被改过".into() }],
+                pending: vec!["iPhone USB".into()],
+                ..Default::default()
+            })))
+        });
+        let id = seed(&dir, "not a profile {{{");
+        let core = start(&dir, json!({ "activeProfile": id, "sysProxy": true })).await;
+        assert!(core.blocked().is_some());
+        assert_eq!(calls(&core), [SysCall::Recover], "recovered, and not taken over while blocked");
+        core.shutdown().await;
+        assert_eq!(calls(&core), [SysCall::Recover], "nothing held, no record: nothing to restore");
+
+        // A recover that fails does not stop the start; the wish is acted on.
+        let dir = TempDir::new("sys-recover-err");
+        script_sysproxy(&dir, |s| s.recover.push_back(Err(anyhow::anyhow!("系统代理没有完全恢复：「Wi-Fi」写入失败"))));
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        let port = core.mixed_port();
+        assert_eq!(calls(&core), [SysCall::Recover, SysCall::TakeOver { port, force: false }]);
+        assert!(core.sysproxy_on());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn another_programs_proxy_is_refused_until_forced() {
+        let dir = TempDir::new("sys-force");
+        let core = start(&dir, json!({})).await;
+        let port = core.mixed_port();
+        take(&core);
+        script_sysproxy(&dir, |s| s.take_over.push_back(Err(held_by_other())));
+        let err = core.set_sysproxy(true, false).await.err().unwrap();
+        assert!(matches!(err, CoreError::Conflict(_)), "{err:?}");
+        assert!(err.message().contains("系统代理已被其他程序占用") && err.message().contains("10.0.0.2:3128"), "{}", err.message());
+        assert!(err.message().contains("强制接管"));
+        assert!(!core.sysproxy_on() && !core.settings().sys_proxy, "refused: nothing on, nothing saved");
+
+        core.set_sysproxy(true, true).await.unwrap();
+        assert!(core.sysproxy_on() && core.settings().sys_proxy);
+        assert_eq!(take(&core), [SysCall::TakeOver { port, force: false }, SysCall::TakeOver { port, force: true }]);
+
+        // Any other failure was rolled back by the module as a whole.
+        core.set_sysproxy(false, false).await.unwrap();
+        script_sysproxy(&dir, |s| s.take_over.push_back(Err(anyhow::anyhow!("-setwebproxy 失败：写入后复查不一致"))));
+        let err = core.set_sysproxy(true, false).await.err().unwrap();
+        assert!(matches!(err, CoreError::Internal(_)) && err.message().contains("已撤回"), "{err:?}");
+        assert!(!core.sysproxy_on());
+        assert_eq!(take(&core), [SysCall::Restore, SysCall::TakeOver { port, force: false }]);
+        core.shutdown().await;
+        assert!(calls(&core).is_empty(), "nothing held at exit");
+    }
+
+    #[tokio::test]
+    async fn turning_off_restores_from_the_record_and_a_failure_is_reported() {
+        let dir = TempDir::new("sys-off");
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        take(&core);
+        core.set_sysproxy(false, false).await.unwrap();
+        assert_eq!(take(&core), [SysCall::Restore]);
+        assert!(!core.sysproxy_on() && !core.settings().sys_proxy);
+
+        core.set_sysproxy(true, false).await.unwrap();
+        script_sysproxy(&dir, |s| {
+            s.restore.push_back(Err(anyhow::anyhow!("系统代理没有完全恢复：「Wi-Fi」写入失败。接管记录已保留，下次会再试")))
+        });
+        let err = core.set_sysproxy(false, false).await.err().unwrap();
+        assert!(err.message().contains("接管记录已保留"), "{}", err.message());
+        assert!(!core.sysproxy_on() && !core.settings().sys_proxy, "off as asked; the record finishes it later");
+        take(&core);
+
+        // At exit a record that is still there is restored again, though the
+        // proxy is off. (In a test build only this file is ever written.)
+        std::fs::write(dir.0.join(crate::sysproxy::RECORD_FILE), b"{}").unwrap();
+        let started = Instant::now();
+        core.shutdown().await;
+        assert_eq!(take(&core), [SysCall::Restore]);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_port_change_moves_the_takeover_and_a_failure_leaves_it_off() {
+        let dir = TempDir::new("sys-port");
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        take(&core);
+        let new_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        core.set_inbound(Some(new_port), None).await.unwrap();
+        assert_eq!(take(&core), [SysCall::TakeOver { port: new_port, force: false }]);
+        assert!(core.sysproxy_on());
+
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        script_sysproxy(&dir, |s| s.take_over.push_back(Err(anyhow::anyhow!("-setsocksfirewallproxy 失败"))));
+        let err = core.set_inbound(Some(other), None).await.err().unwrap();
+        assert!(err.message().contains("没有指向 Ferry"), "{}", err.message());
+        assert_eq!(take(&core), [SysCall::TakeOver { port: other, force: false }]);
+        assert!(!core.sysproxy_on());
+
+        // Without the system proxy a port change touches nothing.
+        core.set_inbound(Some(new_port), None).await.unwrap();
+        assert!(calls(&core).is_empty());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_periodic_check_takes_in_new_services_and_takes_over_again_when_cleared() {
+        let dir = TempDir::new("sys-check");
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        let port = core.mixed_port();
+        take(&core);
+        let mut last = String::new();
+        script_sysproxy(&dir, |s| {
+            s.reconcile.push_back(Ok(TakeoverReport { holding: true, applied: vec!["USB LAN".into()], ..Default::default() }));
+            s.reconcile.push_back(Ok(TakeoverReport { holding: false, ..Default::default() }));
+            s.reconcile.push_back(Err(anyhow::anyhow!("-listallnetworkservices 失败")));
+            s.reconcile.push_back(Err(anyhow::anyhow!("-listallnetworkservices 失败")));
+            s.reconcile.push_back(Ok(TakeoverReport { holding: false, ..Default::default() }));
+            s.take_over.push_back(Ok(TakeoverReport { holding: true, ..Default::default() }));
+            s.take_over.push_back(Err(held_by_other()));
+        });
+        core.check_sysproxy(&mut last).await;
+        assert_eq!(take(&core), [SysCall::Reconcile { port }]);
+        // Cleared from outside while still wanted: taken over again, without force.
+        core.check_sysproxy(&mut last).await;
+        assert_eq!(take(&core), [SysCall::Reconcile { port }, SysCall::TakeOver { port, force: false }]);
+        assert!(core.sysproxy_on());
+        // An error is remembered (logged once) and changes nothing.
+        core.check_sysproxy(&mut last).await;
+        assert!(last.contains("失败"));
+        core.check_sysproxy(&mut last).await;
+        assert!(core.sysproxy_on());
+        take(&core);
+        // Taking over again is refused: Ferry no longer holds it.
+        core.check_sysproxy(&mut last).await;
+        assert!(last.is_empty());
+        assert_eq!(take(&core), [SysCall::Reconcile { port }, SysCall::TakeOver { port, force: false }]);
+        assert!(!core.sysproxy_on());
+        // Off: no checks at all.
+        core.check_sysproxy(&mut last).await;
+        assert!(calls(&core).is_empty());
+        core.shutdown().await;
+
+        // The loop runs on its own cadence while the proxy is on, and not
+        // while it is off.
+        let dir = TempDir::new("sys-cadence");
+        script_sysproxy(&dir, |s| s.reconcile_every = Some(Duration::from_millis(40)));
+        let core = start(&dir, json!({ "sysProxy": true })).await;
+        let count = |core: &Core| calls(core).iter().filter(|c| matches!(c, SysCall::Reconcile { .. })).count();
+        until(|| count(&core) >= 3).await;
+        core.set_sysproxy(false, false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after = count(&core);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(count(&core), after, "no checks while off");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_real_state_is_read_on_demand_only() {
+        let dir = TempDir::new("sys-status");
+        let core = start(&dir, json!({})).await;
+        take(&core);
+        let _ = core.tun_status();
+        assert!(calls(&core).is_empty());
+        script_sysproxy(&dir, |s| {
+            s.status = Some(SysProxyStatus { record: true, holding: true, effective: true, ..Default::default() })
+        });
+        let status = core.sysproxy_status().await;
+        assert!(status.effective);
+        assert_eq!(take(&core), [SysCall::Status { port: core.mixed_port() }]);
         core.shutdown().await;
     }
 }

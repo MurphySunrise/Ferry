@@ -1,7 +1,10 @@
 import { api, apiBase, invoke, tauri } from '../api.js';
-import { on, refreshStatus, state } from '../store.js';
+import { on, refreshStatus, state, use } from '../store.js';
 import { attempt, busy, toast, toggle } from '../ui.js';
 import { h, spanText } from '../util.js';
+
+const PROTOS = [['both', 'TCP+UDP'], ['udp', 'UDP'], ['tcp', 'TCP']];
+const splitList = (text) => text.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
 
 const LOG_LEVELS = [['debug', '调试'], ['info', '信息'], ['warning', '警告'], ['error', '错误'], ['silent', '不记录']];
 const DESKTOP_ONLY = '仅在桌面应用中可用';
@@ -98,10 +101,225 @@ export default {
       label: '严格模式',
       onChange: async (value) => {
         await attempt(() => api('PUT', '/ferry/tun', { strict: value }));
-        refreshStatus();
+        await refreshStatus();
       },
     });
     const strictState = h('div', { class: 'service-state' });
+
+    // ---- strict mode's scope (shown while strict mode is on)
+    let scope = { apps: [], targets: [] }; // as saved in the core
+    let scopeLoaded = false;
+    let targetsDirty = false;
+    async function loadScope() {
+      try {
+        scope = await api('GET', '/ferry/tun/strict-scope');
+        scopeLoaded = true;
+      } catch {
+        return;
+      }
+      if (!alive) return;
+      renderApps();
+      if (!targetsDirty) renderTargets(scope.targets);
+    }
+    async function saveScope(next) {
+      try {
+        scope = await api('PUT', '/ferry/tun/strict-scope', next);
+        return true;
+      } catch (error) {
+        toast(error.message, 'error');
+        return false;
+      } finally {
+        refreshStatus();
+      }
+    }
+
+    const appChips = h('div', { class: 'chips' });
+    const appInput = h('input', { class: 'input app-input', type: 'text', placeholder: '程序名，如 zoom.us；或完整路径', 'aria-label': '要导入的程序' });
+    const appForm = h('form', { class: 'inline-form', noValidate: true }, appInput, h('button', { class: 'btn small', type: 'submit', text: '添加' }));
+    async function addApp(name) {
+      name = name.trim();
+      if (!name) return;
+      if (scope.apps.some((a) => a.toLowerCase() === name.toLowerCase())) {
+        toast(`「${name}」已经在列表里了`);
+        return;
+      }
+      if (await saveScope({ apps: [...scope.apps, name], targets: scope.targets })) {
+        appInput.value = '';
+        renderApps();
+        renderPicker();
+      }
+    }
+    appForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      addApp(appInput.value);
+    });
+    function renderApps() {
+      appChips.replaceChildren(
+        ...(scope.apps.length
+          ? scope.apps.map((app) => h('span', { class: 'chip' },
+            h('span', { class: 'chip-text', text: app, title: app }),
+            h('button', {
+              class: 'chip-x', type: 'button', 'aria-label': `移除 ${app}`, text: '×',
+              onClick: async () => {
+                if (await saveScope({ apps: scope.apps.filter((a) => a !== app), targets: scope.targets })) {
+                  renderApps();
+                  renderPicker();
+                }
+              },
+            })))
+          : [h('span', { class: 'muted', text: '还没有选择程序' })]),
+      );
+    }
+
+    // Program names seen in the current connections, to pick from.
+    const pickerButton = h('button', { class: 'btn small', type: 'button', text: '从连接列表选择' });
+    const picker = h('div', { class: 'picker', hidden: true });
+    let releaseConns = null;
+    pickerButton.addEventListener('click', () => {
+      picker.hidden = !picker.hidden;
+      pickerButton.textContent = picker.hidden ? '从连接列表选择' : '收起';
+      if (!picker.hidden && !releaseConns) releaseConns = use('connections');
+      if (picker.hidden && releaseConns) {
+        releaseConns();
+        releaseConns = null;
+      }
+      renderPicker();
+    });
+    function renderPicker() {
+      if (picker.hidden) return;
+      const seen = new Map();
+      for (const c of state.conns.connections) {
+        for (const name of [c.metadata?.process, c.metadata?.processOrigin]) {
+          if (name) seen.set(name, (seen.get(name) || 0) + 1);
+        }
+      }
+      const chosen = new Set(scope.apps.map((a) => a.toLowerCase()));
+      const names = [...seen.keys()].filter((n) => !chosen.has(n.toLowerCase())).sort((a, b) => a.localeCompare(b));
+      picker.replaceChildren(
+        names.length
+          ? h('div', { class: 'picker-list' }, names.map((name) => h('button', {
+            class: 'pick', type: 'button', title: `添加 ${name}`, onClick: () => addApp(name),
+          }, h('span', { class: 'pick-name', text: name }), h('span', { class: 'pick-count num', text: `${seen.get(name)} 个连接` }))))
+          : h('div', { class: 'muted', text: state.conns.connections.length ? '当前连接里的程序都已经在列表里了' : '现在没有连接；打开要导入的程序后再来选' }),
+      );
+    }
+
+    // Targets: one row each, saved together.
+    const targetRows = h('div', { class: 'target-rows' });
+    const saveTargets = h('button', { class: 'btn small primary', type: 'button', text: '保存目标', disabled: true });
+    const addTarget = h('button', { class: 'btn small', type: 'button', text: '添加目标' });
+    function targetRow(t = { proto: 'udp', networks: [], ports: [] }) {
+      const proto = h('select', { class: 'select', 'aria-label': '协议' }, PROTOS.map(([value, label]) => h('option', { value, text: label })));
+      proto.value = t.proto;
+      const networks = h('input', { class: 'input', type: 'text', value: t.networks.join(', '), placeholder: '网段，如 20.0.0.0/8（可空）', 'aria-label': '目标网段' });
+      const ports = h('input', { class: 'input port-list', type: 'text', value: t.ports.join(', '), placeholder: '端口，如 3478, 50000-60000（可空）', 'aria-label': '目标端口' });
+      const remove = h('button', { class: 'btn small quiet', type: 'button', text: '删除' });
+      const el = h('div', { class: 'target-row' }, proto, networks, ports, remove);
+      el.read = () => ({ proto: proto.value, networks: splitList(networks.value), ports: splitList(ports.value) });
+      const dirty = () => {
+        targetsDirty = true;
+        saveTargets.disabled = false;
+      };
+      for (const input of [proto, networks, ports]) input.addEventListener('input', dirty);
+      remove.addEventListener('click', () => {
+        el.remove();
+        dirty();
+        if (!targetRows.children.length) renderTargets([]);
+      });
+      return el;
+    }
+    function renderTargets(targets) {
+      targetRows.replaceChildren(...(targets.length ? targets.map(targetRow) : [h('div', { class: 'muted empty-targets', text: '没有列出目标' })]));
+      targetsDirty = false;
+      saveTargets.disabled = true;
+    }
+    addTarget.addEventListener('click', () => {
+      targetRows.querySelector('.empty-targets')?.remove();
+      targetRows.append(targetRow());
+      targetsDirty = true;
+      saveTargets.disabled = false;
+    });
+    saveTargets.addEventListener('click', async () => {
+      const targets = [...targetRows.querySelectorAll('.target-row')].map((row) => row.read());
+      const ok = await busy(saveTargets, '保存中…', () => saveScope({ apps: scope.apps, targets }));
+      if (ok) {
+        renderTargets(scope.targets);
+        toast('目标已保存', 'ok');
+      } else {
+        saveTargets.disabled = false;
+      }
+    });
+
+    // What pf really does: never "in effect" from the switch alone.
+    const strictStatus = h('div', { class: 'strict-status' });
+    const strictPanel = h('div', { class: 'strict-scope', hidden: true },
+      h('div', { class: 'scope-block' },
+        h('div', { class: 'scope-title', text: '实际状态' }),
+        strictStatus,
+      ),
+      h('div', { class: 'scope-block' },
+        h('div', { class: 'scope-title', text: '程序' }),
+        h('div', { class: 'scope-detail', text: '这些程序绑在物理网卡地址上的连接会被导入，每秒按连接表更新；名称和连接列表里显示的一致，不区分大小写。' }),
+        appChips,
+        h('div', { class: 'scope-actions' }, appForm, pickerButton),
+        picker,
+      ),
+      h('div', { class: 'scope-block' },
+        h('div', { class: 'scope-title', text: '目标' }),
+        h('div', { class: 'scope-detail', text: '发往这些网段或端口的流量，不论哪个程序发出，都会被导入；每个目标至少要写网段或端口之一。只填经代理访问的目标：Ferry 自己直连到这里的连接会被丢弃。' }),
+        targetRows,
+        h('div', { class: 'scope-actions' }, addTarget, saveTargets),
+      ),
+    );
+
+    function renderStrict(t) {
+      const s = t.strict || {};
+      strictPanel.hidden = !s.enabled;
+      if (s.enabled && !scopeLoaded) loadScope();
+      // One line under the switch.
+      let line = '';
+      let tone = '';
+      if (s.switchedOff) {
+        line = s.switchedOff;
+        tone = 'bad';
+      } else if (s.enabled && t.running) {
+        line = s.inEffect ? `正在生效（${s.rules} 条规则）` : '未生效';
+        tone = s.inEffect ? 'ok' : 'bad';
+      } else if (s.enabled) {
+        line = t.enabled ? '未生效：TUN 没有运行' : '未生效：TUN 开启后才会起作用';
+        tone = t.enabled ? 'bad' : '';
+      } else if (s.leftover) {
+        line = '防火墙规则还在，但虚拟网卡没有运行，这类流量可能发不出去；关闭 TUN 可以移除规则';
+        tone = 'bad';
+      }
+      strictState.textContent = line;
+      strictState.className = `service-state ${tone}`;
+      if (!s.enabled) return;
+
+      const parts = [];
+      if (!t.running) {
+        parts.push(h('div', { class: 'status-line bad', text: `未生效：${t.enabled ? (s.error || t.error || 'TUN 没有运行') : 'TUN 没有开启'}` }));
+      } else if (s.inEffect) {
+        parts.push(h('div', { class: 'status-line ok', text: `正在生效（${s.rules} 条规则）` }));
+        if (!s.rules) parts.push(h('div', { class: 'muted', text: s.apps || s.targetCount ? '所选程序现在没有绑在物理网卡地址上的连接，也没有目标规则，暂时没有要导入的流量。' : '还没有选择程序或目标，什么都不会导入。' }));
+      } else {
+        parts.push(h('div', { class: 'status-line bad', text: `未生效：${s.error || '系统防火墙没有确认这些规则'}` }));
+      }
+      if (s.checkedAgo != null && t.running) parts.push(h('div', { class: 'muted small', text: `${s.checkedAgo} 秒前向系统防火墙确认` }));
+      if (s.sockets?.length) {
+        parts.push(h('div', { class: 'scope-sub', text: `导入的连接（${s.sockets.length}）` }),
+          h('div', { class: 'socket-list' }, s.sockets.map((x) => h('div', { class: 'socket' },
+            h('span', { class: 'socket-program', text: x.program || '（程序已退出）' }),
+            h('span', { class: 'socket-addr num', text: `${x.proto.toUpperCase()} ${x.local}` })))));
+      }
+      if (s.targets?.length) {
+        parts.push(h('div', { class: 'scope-sub', text: '生效的目标' }), h('div', { class: 'socket-list' }, s.targets.map((x) => h('div', { class: 'socket num', text: x }))));
+      }
+      if (s.skipped?.length) {
+        parts.push(h('div', { class: 'scope-sub', text: `没有导入（${s.skipped.length}）` }), h('div', { class: 'skipped-list' }, s.skipped.map((x) => h('div', { class: 'skipped', text: x }))));
+      }
+      strictStatus.replaceChildren(...parts);
+    }
 
     // ---- about
     const facts = { version: fact('内核版本'), runner: fact('运行方式'), uptime: fact('运行时间'), api: fact('控制接口'), dir: fact('数据目录') };
@@ -123,7 +341,8 @@ export default {
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
         row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
-        row('严格模式', ['有些程序把端口绑在物理网卡的地址上（实时音视频常这样做），发出的数据会绕过虚拟网卡直接出去。开启后，TUN 运行时用系统防火墙把这类流量也导入虚拟网卡，再按规则分流。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些防火墙规则。', strictState], strict),
+        row('严格模式', ['开启后，TUN 运行时用系统防火墙把下面所选程序绑在物理网卡上、本会绕过虚拟网卡的连接，以及列出的目标，导入虚拟网卡按规则分流；其他流量不受影响。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些规则。', strictState], strict),
+        strictPanel,
       ),
       group('关于', Object.values(facts).map((f) => f.el)),
     );
@@ -147,14 +366,9 @@ export default {
         serviceButton.title = tauri ? '' : DESKTOP_ONLY;
       }
       const t = status?.tun || {};
-      strict.set(!!t.strict);
+      strict.set(!!t.strict?.enabled);
       strict.lock(!installed, installed ? '' : '需要先安装服务');
-      strictState.textContent = t.strictError
-        ? t.strictError
-        : t.rulesLoaded
-          ? (t.running ? '正在生效' : '防火墙规则还在，但虚拟网卡没有运行，这类流量可能发不出去；关闭 TUN 可以移除规则')
-          : t.strict ? '下次开启 TUN 时生效' : '';
-      strictState.style.color = t.strictError ? 'var(--bad)' : '';
+      renderStrict(t);
       facts.version.value.textContent = status?.version || '—';
       facts.uptime.value.textContent = status ? spanText(status.uptime) : '—';
       facts.api.value.textContent = apiBase() || '—';
@@ -162,14 +376,16 @@ export default {
       facts.dir.value.textContent = coreInfo?.dataDir || '~/Library/Application Support/Ferry';
     }
 
-    const off = on('status', render);
+    const offs = [on('status', render), on('connections', renderPicker)];
     render();
+    renderApps();
     loadAutostart();
     loadCore();
 
     return () => {
       alive = false;
-      off();
+      offs.forEach((f) => f());
+      if (releaseConns) releaseConns();
     };
   },
 };

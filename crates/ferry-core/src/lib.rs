@@ -19,4 +19,5 @@ pub mod rules;
 pub mod service;
 pub mod sniff;
 pub mod stats;
+pub mod strict;
 pub mod sysproxy;

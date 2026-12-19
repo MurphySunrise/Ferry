@@ -40,6 +40,7 @@ impl From<CoreError> for ApiError {
             CoreError::BadRequest(_) => StatusCode::BAD_REQUEST,
             CoreError::NotFound(_) => StatusCode::NOT_FOUND,
             CoreError::Forbidden(_) => StatusCode::FORBIDDEN,
+            CoreError::Conflict(_) => StatusCode::CONFLICT,
             CoreError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.message().to_string())
@@ -67,8 +68,9 @@ pub fn router(core: App) -> Router {
         .route("/memory", get(memory))
         .route("/logs", get(logs))
         .route("/ferry/status", get(status))
-        .route("/ferry/sysproxy", put(set_sysproxy))
+        .route("/ferry/sysproxy", get(get_sysproxy).put(set_sysproxy))
         .route("/ferry/tun", put(set_tun))
+        .route("/ferry/tun/strict-scope", get(get_strict_scope).put(set_strict_scope))
         .route("/ferry/autoupdate", put(set_auto_update))
         .route("/ferry/rules", get(get_custom_rules).put(set_custom_rules))
         .route("/ferry/groups/{name}/failure", put(set_group_failure))
@@ -622,9 +624,53 @@ struct Toggle {
     enable: bool,
 }
 
-async fn set_sysproxy(State(core): State<App>, Json(body): Json<Toggle>) -> ApiResult<StatusCode> {
-    core.set_sysproxy(body.enable).await?;
+#[derive(Deserialize)]
+struct SysProxyBody {
+    enable: bool,
+    /// Take over services another program holds (after a 409).
+    #[serde(default)]
+    force: bool,
+}
+
+/// 409 when another program holds the system proxy: nothing was changed,
+/// and the message says which services; send again with `force` to take
+/// them over anyway.
+async fn set_sysproxy(State(core): State<App>, Json(body): Json<SysProxyBody>) -> ApiResult<StatusCode> {
+    core.set_sysproxy(body.enable, body.force).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the system really does, read from it service by service (a few
+/// dozen commands: on demand only, never in the regular poll).
+async fn get_sysproxy(State(core): State<App>) -> Json<Value> {
+    let status = core.sysproxy_status().await;
+    let mut body = serde_json::to_value(&status).unwrap_or_default();
+    body["on"] = json!(core.sysproxy_on());
+    body["port"] = json!(core.mixed_port());
+    Json(body)
+}
+
+#[derive(Deserialize)]
+struct StrictScopeBody {
+    #[serde(default)]
+    apps: Vec<String>,
+    #[serde(default)]
+    targets: Vec<crate::strict::TargetSetting>,
+}
+
+fn strict_scope_json(apps: Vec<String>, targets: Vec<crate::strict::TargetSetting>) -> Json<Value> {
+    Json(json!({ "apps": apps, "targets": targets }))
+}
+
+async fn get_strict_scope(State(core): State<App>) -> Json<Value> {
+    let (apps, targets) = core.strict_scope();
+    strict_scope_json(apps, targets)
+}
+
+/// Replaces strict mode's programs and targets; answers with them as saved.
+async fn set_strict_scope(State(core): State<App>, Json(body): Json<StrictScopeBody>) -> ApiResult<Json<Value>> {
+    let (apps, targets) = core.set_strict_scope(body.apps, body.targets)?;
+    Ok(strict_scope_json(apps, targets))
 }
 
 async fn set_auto_update(State(core): State<App>, Json(body): Json<Toggle>) -> StatusCode {
@@ -784,6 +830,76 @@ mod tests {
         assert_eq!(body["sysProxy"], json!(false), "what is running, not what was asked for");
         let Json(body) = get_proxies(State(core.clone())).await;
         assert_eq!(body["proxies"], json!({}), "a blocked core has no outbound at all");
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn system_proxy_and_strict_scope_routes() {
+        use crate::core::testing::{held_by_other, script_sysproxy, start, TempDir};
+        use crate::strict::TargetSetting;
+
+        let dir = TempDir::new("api-sys");
+        let core = start(&dir, json!({})).await;
+        script_sysproxy(&dir, |s| s.take_over.push_back(Err(held_by_other())));
+        let body = |enable, force| Json(SysProxyBody { enable, force });
+        let err = set_sysproxy(State(core.clone()), body(true, false)).await.err().unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("强制接管"), "{}", err.1);
+        let Json(status_body) = status(State(core.clone())).await;
+        assert_eq!(status_body["sysProxy"], json!(false));
+        assert_eq!(set_sysproxy(State(core.clone()), body(true, true)).await.ok(), Some(StatusCode::NO_CONTENT));
+        let force: SysProxyBody = serde_json::from_value(json!({ "enable": true })).unwrap();
+        assert!(!force.force, "absent means no force");
+
+        let Json(real) = get_sysproxy(State(core.clone())).await;
+        assert_eq!((real["on"].as_bool(), real["port"].as_u64()), (Some(true), Some(core.mixed_port() as u64)));
+        assert!(real["services"].is_array() && real.get("effective").is_some(), "{real}");
+
+        // Strict mode's scope: checked, saved tidied up, read back.
+        let put = |value: Value| {
+            let body: StrictScopeBody = serde_json::from_value(value).unwrap();
+            set_strict_scope(State(core.clone()), Json(body))
+        };
+        let err = put(json!({ "apps": ["zoom.us"], "targets": [{ "proto": "udp" }] })).await.err().unwrap();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("第 1 个目标") && err.1.contains("既没有限定网段也没有限定端口"), "{}", err.1);
+        let err = put(json!({ "targets": [{ "proto": "sctp", "ports": ["1"] }] })).await.err().unwrap();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(core.settings().strict_apps.is_empty(), "nothing saved from a refused request");
+
+        let Json(saved) = put(json!({
+            "apps": [" zoom.us ", "ZOOM.US", ""],
+            "targets": [{ "proto": "UDP", "networks": ["20.222.121.0/24"], "ports": ["3478", "50000-60000"] }],
+        }))
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(saved["apps"], json!(["zoom.us"]));
+        assert_eq!(saved["targets"], json!([{ "proto": "udp", "networks": ["20.222.121.0/24"], "ports": ["3478", "50000-60000"] }]));
+        let Json(read) = get_strict_scope(State(core.clone())).await;
+        assert_eq!(read, saved);
+        assert_eq!(core.settings().strict_targets[0], TargetSetting {
+            proto: "udp".into(),
+            networks: vec!["20.222.121.0/24".into()],
+            ports: vec!["3478".into(), "50000-60000".into()],
+        });
+
+        // The status shows the switch apart from what pf does, and never
+        // calls a switch that is on "in effect" by itself.
+        let Json(body) = status(State(core.clone())).await;
+        let strict = &body["tun"]["strict"];
+        assert_eq!(strict["enabled"], json!(false));
+        assert_eq!(strict["inEffect"], json!(false));
+        assert_eq!((strict["apps"].as_u64(), strict["targetCount"].as_u64()), (Some(1), Some(1)));
+        assert!(body["tun"].get("rulesLoaded").is_none());
+        let mut settings = core.settings();
+        settings.tun_strict = true;
+        std::fs::write(dir.0.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        core.shutdown().await;
+        let core = Core::start(dir.0.clone(), crate::logbus::LogBus::new(), None).await.unwrap();
+        let Json(body) = status(State(core.clone())).await;
+        assert_eq!((body["tun"]["strict"]["enabled"].as_bool(), body["tun"]["strict"]["inEffect"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(core.settings().strict_apps, ["zoom.us"], "kept across a restart");
         core.shutdown().await;
     }
 }

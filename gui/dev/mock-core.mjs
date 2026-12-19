@@ -16,6 +16,13 @@
 // where config is ok (a profile loaded), none (no profile: pass-through),
 // error (the last update failed, the old version runs) or blocked (the first
 // load failed: everything refused, system proxy and TUN held back).
+//
+// System proxy and strict mode, through the same /mock call:
+//   {"sysHeld":true}          another program holds Wi-Fi's proxy: enabling
+//                             answers 409 until forced
+//   {"sysPartial":true}       one service no longer points at Ferry
+//   {"strictFail":true}       pf does not act on the rules (not in effect)
+//   {"strictStartFail":true}  strict mode cannot be set up: TUN does not start
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -41,7 +48,24 @@ const runtime = {
   config: ['ok', 'none', 'error', 'blocked'].includes(process.env.MOCK_CONFIG) ? process.env.MOCK_CONFIG : 'ok',
   held: { sysProxy: false, tun: false },
   refused: 0,
+  // System proxy as the system has it.
+  sysHeld: false, // another program holds Wi-Fi
+  sysForced: false, // ... and Ferry took it over anyway
+  sysPartial: false,
+  // Strict mode.
+  strict: { enabled: false, apps: [], targets: [] },
+  strictFail: false,
+  strictStartFail: false,
+  strictLeftover: false,
 };
+// The sockets the mock's "socket tables" hold that strict mode could steer.
+const steerable = [
+  { program: 'zoom.us', proto: 'udp', local: '192.168.1.20:49980' },
+  { program: 'zoom.us', proto: 'udp', local: '192.168.1.20:49981' },
+  { program: 'zoom.us', proto: 'tcp', local: '192.168.1.20:52214' },
+  { program: 'Google Chrome Helper', proto: 'udp', local: '192.168.1.20:61234' },
+  { program: 'Telegram', proto: 'udp', local: '192.168.1.20:58000' },
+];
 const BLOCKED_REASON = '启动时订阅没能载入（下载到的是一个网页，不是 Clash 配置：服务器可能要求登录，或者订阅已过期）';
 const LOAD_ERROR = { profile: 'p1', message: '订阅更新失败：下载到的内容不是 Clash 配置（YAML 第 1 行解析失败）', time: new Date(Date.now() - 20 * 60e3).toISOString() };
 const blocked = () => runtime.config === 'blocked';
@@ -225,7 +249,7 @@ let profiles = [
 ];
 
 const hosts = ['www.google.com', 'api.github.com', 'i.ytimg.com', 'chat.openai.com', 'www.bilibili.com', 'gateway.icloud.com', 'api.telegram.org', 'cdn.jsdelivr.net', 'www.netflix.com', 'update.code.visualstudio.com', 'mtalk.google.com', 'registry.npmjs.org', 'static.rust-lang.org', 'www.taobao.com'];
-const processes = ['Safari', 'Google Chrome', 'Code Helper', 'Telegram', 'cargo', 'git', 'Skydive', ''];
+const processes = ['Safari', 'Google Chrome', 'Google Chrome Helper', 'Code Helper', 'Telegram', 'zoom.us', 'cargo', 'git', 'Skydive', ''];
 let customRules = [];
 const customParts = (line) => line.split(',').map((s) => s.trim());
 const customOk = (line) => customParts(line).length >= 3;
@@ -427,12 +451,105 @@ function setTun(enable) {
     return `现在没有可用的配置（${BLOCKED_REASON}），TUN 模式先不开启；配置恢复后会自动开启`;
   }
   if (enable && !runtime.privileged) return '内核没有管理员权限，无法开启 TUN，请先安装服务';
-  const strict = !!runtime.tun.strict;
-  runtime.tun = enable
-    ? { enabled: true, running: true, device: 'utun7', strict, rulesLoaded: strict }
-    : { enabled: false, running: false, strict, rulesLoaded: false };
   configs.tun.enable = enable;
+  if (enable && runtime.strict.enabled && runtime.strictStartFail) {
+    const message = '严格模式没能设置，TUN 没有开启：strict mode could not be applied: the main pf ruleset has no `anchor "com.apple/*"` line, so rules in com.apple/250.Ferry would never be looked at。可以在设置里关闭严格模式后单独开启 TUN';
+    runtime.tun = { enabled: true, running: false, error: message };
+    runtime.strictStartError = message;
+    return message;
+  }
+  runtime.strictStartError = null;
+  runtime.tun = enable ? { enabled: true, running: true, device: 'utun7' } : { enabled: false, running: false };
   return null;
+}
+
+// ---- strict mode, as the core reports it -----------------------------------
+
+const ruleCount = (t) => ((t.proto === 'both' ? 2 : 1) * Math.max(1, t.networks.length) * Math.max(1, t.ports.length));
+function strictTargetProblem(t) {
+  if (!['tcp', 'udp', 'both'].includes(t.proto)) return `协议「${t.proto}」只能是 tcp、udp 或 both`;
+  for (const n of t.networks) {
+    const m = /^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/.exec(n);
+    if (!m || m[1].split('.').some((x) => Number(x) > 255)) return n.includes(':') ? `「${n}」是 IPv6 地址；严格模式只处理 IPv4` : `「${n}」不是 IPv4 地址或网段（例如 20.0.0.0/8）`;
+    if (m[2] !== undefined && Number(m[2]) > 32) return `「${n}」的前缀长度不是 0 到 32 的数`;
+  }
+  for (const p of t.ports) {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(p);
+    const [lo, hi] = m ? [Number(m[1]), Number(m[2] ?? m[1])] : [0, 0];
+    if (!m || lo < 1 || hi > 65535) return `「${p}」不是 1 到 65535 之间的端口`;
+    if (lo > hi) return `端口范围「${p}」前面的数比后面的大`;
+  }
+  const anyNet = !t.networks.length || t.networks.some((n) => n.endsWith('/0'));
+  if (anyNet && !t.ports.length) return '既没有限定网段也没有限定端口，会把所有流量都导入虚拟网卡，不能使用';
+  return null;
+}
+function tidyScope(body) {
+  const apps = [];
+  for (const raw of body.apps || []) {
+    const app = String(raw).trim();
+    if (!app || apps.some((a) => a.toLowerCase() === app.toLowerCase())) continue;
+    if (app.includes('/') && !app.startsWith('/')) return { error: `「${app}」：完整路径要以 / 开头；只写程序名时不要带 /` };
+    apps.push(app);
+  }
+  const targets = [];
+  for (const [i, raw] of (body.targets || []).entries()) {
+    const clean = (list) => (list || []).map((x) => String(x).trim()).filter(Boolean);
+    const t = { proto: String(raw.proto ?? 'both').trim().toLowerCase() || 'both', networks: clean(raw.networks), ports: clean(raw.ports) };
+    const problem = strictTargetProblem(t);
+    if (problem) return { error: `第 ${i + 1} 个目标：${problem}` };
+    targets.push(t);
+  }
+  const rules = targets.reduce((sum, t) => sum + ruleCount(t), 0);
+  if (rules > 256) return { error: `这些目标合起来要 ${rules} 条防火墙规则，最多 256 条；请合并网段或端口` };
+  return { apps, targets };
+}
+function strictView() {
+  const s = runtime.strict;
+  const view = {
+    enabled: s.enabled, inEffect: false, rules: 0, sockets: [], targets: [], skipped: [], error: null,
+    apps: s.apps.length, targetCount: s.targets.length, leftover: runtime.strictLeftover && !runtime.tun.running,
+    switchedOff: null, checkedAgo: null,
+  };
+  if (!s.enabled) return view;
+  if (!runtime.tun.running) {
+    view.error = runtime.strictStartError || null;
+    return view;
+  }
+  const wanted = s.apps.map((a) => a.toLowerCase());
+  view.sockets = steerable.filter((x) => wanted.includes(x.program.toLowerCase()));
+  view.targets = s.targets.map((t) => `${t.proto === 'both' ? 'tcp+udp' : t.proto} to ${t.networks.join(',') || 'any'}${t.ports.length ? ` port ${t.ports.join(',')}` : ''}`);
+  if (wanted.includes('zoom.us')) view.skipped.push('udp socket 169.254.12.3:50002: 169.254.12.3 is not the address of a physical interface');
+  view.rules = view.sockets.length + s.targets.reduce((sum, t) => sum + ruleCount(t), 0);
+  view.checkedAgo = (Math.floor((Date.now() - STARTED) / 1000)) % 5;
+  if (runtime.strictFail) {
+    view.error = 'pf is disabled (someone ran `pfctl -d`); it will be enabled again at the next check';
+    view.rules = 0;
+  } else {
+    view.inEffect = true;
+  }
+  return view;
+}
+
+// ---- system proxy, as the system has it -----------------------------------
+
+const SYS_SERVICES = ['Wi-Fi', 'USB 10/100/1000 LAN', 'Thunderbolt Bridge'];
+function sysproxyView() {
+  const port = configs['mixed-port'];
+  const ours = `HTTP、HTTPS、SOCKS 代理都指向 127.0.0.1:${port}`;
+  const services = SYS_SERVICES.map((service) => {
+    if (service === 'Thunderbolt Bridge') return { service, state: 'disabled', detail: '', recorded: false };
+    const heldHere = service === 'Wi-Fi' && runtime.sysHeld && !runtime.sysForced;
+    if (heldHere) return { service, state: 'other', detail: 'HTTP 代理指向 10.0.0.2:3128', recorded: false };
+    if (!runtime.sysProxy) return { service, state: 'off', detail: '', recorded: false };
+    if (service === 'USB 10/100/1000 LAN' && runtime.sysPartial) {
+      return { service, state: 'partial', detail: `HTTP 代理指向 127.0.0.1:${port}；SOCKS 代理被改成了 192.168.1.1:1080`, recorded: true };
+    }
+    return { service, state: 'ours', detail: ours, recorded: true };
+  });
+  return {
+    record: runtime.sysProxy, holding: runtime.sysProxy, effective: runtime.sysProxy, services, pending: [], error: null,
+    on: runtime.sysProxy, port,
+  };
 }
 function setConfig(value) {
   const was = runtime.config;
@@ -467,7 +584,7 @@ function status() {
     uptime: Math.round((Date.now() - STARTED) / 1000),
     privileged: runtime.privileged,
     sysProxy: runtime.sysProxy,
-    tun: runtime.tun,
+    tun: { ...runtime.tun, strict: strictView() },
     mixedPort: configs['mixed-port'],
     profile: profiles.find((p) => p.active)?.id ?? null,
     autoUpdate: runtime.autoUpdate ?? true,
@@ -583,13 +700,27 @@ async function handle(req, res) {
   if (seg[0] === 'ferry') {
     const sub = `${method} /${seg.slice(1).join('/')}`;
     if (sub === 'GET /status') return send(res, 200, status());
+    if (sub === 'GET /sysproxy') {
+      await later(300); // a few dozen networksetup calls
+      return send(res, 200, sysproxyView());
+    }
     if (sub === 'PUT /sysproxy') {
-      const enable = !!(await readJson(req)).enable;
+      const body = await readJson(req);
+      const enable = !!body.enable;
       if (enable && blocked()) {
         runtime.held.sysProxy = true;
         return fail(res, 400, `现在没有可用的配置（${BLOCKED_REASON}），系统代理先不开启；配置恢复后会自动开启`);
       }
-      if (!enable) runtime.held.sysProxy = false;
+      if (enable && runtime.sysHeld && !body.force && !runtime.sysForced) {
+        return fail(res, 409, '系统代理已被其他程序占用：「Wi-Fi」的HTTP 代理指向 10.0.0.2:3128。Ferry 没有改动任何设置；确认要接管的话请选择强制接管，Ferry 退出时会把它们恢复成现在的样子');
+      }
+      await later(400);
+      if (enable && body.force) runtime.sysForced = true;
+      if (!enable) {
+        runtime.held.sysProxy = false;
+        runtime.sysForced = false; // restored: the other program's settings are back
+        runtime.sysPartial = false;
+      }
       runtime.sysProxy = enable;
       return send(res, 204);
     }
@@ -608,12 +739,27 @@ async function handle(req, res) {
     }
     if (sub === 'PUT /tun') {
       const body = await readJson(req);
-      if (body.strict !== undefined) {
-        runtime.tun.strict = !!body.strict;
-        runtime.tun.rulesLoaded = runtime.tun.running && runtime.tun.strict;
+      if (body.strict !== undefined && !!body.strict !== runtime.strict.enabled) {
+        if (body.strict && !runtime.privileged) return fail(res, 403, 'TUN 模式需要管理员权限：请先在设置里安装服务');
+        runtime.strict.enabled = !!body.strict;
+        runtime.strictStartError = null;
+        // A running tunnel is restarted so that the change takes effect.
+        if (runtime.tun.running || runtime.tun.enabled) {
+          const error = setTun(true);
+          if (error) return fail(res, 500, error);
+        }
       }
-      const error = body.enable === undefined ? null : setTun(!!body.enable);
-      return error ? fail(res, 403, error) : send(res, 204);
+      if (body.enable === undefined) return send(res, 204);
+      const error = setTun(!!body.enable);
+      return error ? fail(res, error.startsWith('严格模式') ? 500 : 403, error) : send(res, 204);
+    }
+    if (sub === 'GET /tun/strict-scope') return send(res, 200, { apps: runtime.strict.apps, targets: runtime.strict.targets });
+    if (sub === 'PUT /tun/strict-scope') {
+      const scope = tidyScope(await readJson(req));
+      if (scope.error) return fail(res, 400, scope.error);
+      runtime.strict.apps = scope.apps;
+      runtime.strict.targets = scope.targets;
+      return send(res, 200, scope);
     }
     if (sub === 'GET /rules') {
       return send(res, 200, { rules: customRules, skipped: customProblems() });
@@ -670,6 +816,9 @@ async function handle(req, res) {
   if (route === 'PUT /mock') {
     const body = await readJson(req);
     if (body.privileged !== undefined) runtime.privileged = !!body.privileged;
+    for (const key of ['sysHeld', 'sysPartial', 'strictFail', 'strictStartFail', 'strictLeftover']) {
+      if (body[key] !== undefined) runtime[key] = !!body[key];
+    }
     if (body.config !== undefined) {
       if (!['ok', 'none', 'error', 'blocked'].includes(body.config)) return fail(res, 400, 'config 只能是 ok、none、error 或 blocked');
       setConfig(body.config);
