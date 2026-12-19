@@ -6,6 +6,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -44,12 +45,28 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+/// Returned (inside an `io::Error`) when the machine has no default route.
+#[derive(Debug)]
+pub(crate) struct NoDefaultRoute;
+
+impl std::fmt::Display for NoDefaultRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no default route: the machine appears to be offline")
+    }
+}
+
+impl std::error::Error for NoDefaultRoute {}
+
 /// What a running TUN changed on the host; enough to undo it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TunState {
     pub device: String,
     pub routes: Vec<String>,
     pub dns: Option<DnsState>,
+    /// Takeovers of other network services that could not be undone when
+    /// they should have been; they are retried until they succeed.
+    #[serde(default)]
+    pub pending: Vec<DnsState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +75,21 @@ pub(crate) struct DnsState {
     pub service: String,
     /// DNS servers that were set by hand before; empty means "from DHCP".
     pub previous: Vec<String>,
+    /// The address the service was pointed at. The old setting is only put
+    /// back while the service still has exactly this one; anything else was
+    /// set by somebody else since and is theirs. Empty in old records.
+    #[serde(default)]
+    pub ours: String,
+}
+
+impl DnsState {
+    /// Whether every field could be passed to networksetup as it stands.
+    fn is_well_formed(&self) -> bool {
+        !self.service.is_empty()
+            && !self.service.starts_with('-')
+            && self.previous.iter().all(|s| s.parse::<IpAddr>().is_ok())
+            && (self.ours.is_empty() || self.ours.parse::<IpAddr>().is_ok())
+    }
 }
 
 /// `198.18.0.1/16` -> (198.18.0.0, 16).
@@ -118,6 +150,17 @@ pub(crate) fn parse_service_for_device(order: &str, device: &str) -> Option<Stri
     None
 }
 
+/// Every network service name in `networksetup -listnetworkserviceorder`
+/// output, disabled ones included.
+pub(crate) fn parse_service_names(order: &str) -> Vec<String> {
+    order
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('(')?.split_once(") "))
+        .filter(|(index, _)| *index == "*" || (!index.is_empty() && index.chars().all(|c| c.is_ascii_digit())))
+        .map(|(_, name)| name.trim().to_string())
+        .collect()
+}
+
 /// The addresses in `networksetup -getdnsservers` output; empty when it says
 /// that none are set.
 pub(crate) fn parse_dns_servers(output: &str) -> Vec<String> {
@@ -164,52 +207,199 @@ fn flush_dns_cache(runner: &dyn CommandRunner) {
     let _ = runner.run(KILLALL, &["-HUP", "mDNSResponder"]);
 }
 
-/// Undoes everything recorded in `state`. A failed DNS restore is returned.
-///
-/// `delete_routes` must only be true while the device named in `state` is
-/// still ours. After a crash the kernel has already destroyed the device and
-/// its routes, and the same utun number may belong to another program by now;
-/// deleting "our" routes then would cut that program's traffic.
-pub(crate) fn rollback_state(runner: &dyn CommandRunner, state: &TunState, delete_routes: bool) -> io::Result<()> {
-    if delete_routes {
-        for route in &state.routes {
-            let _ = runner.run(ROUTE, &["-n", "delete", "-net", route, "-interface", &state.device]);
-        }
+fn same_address(a: &str, b: &str) -> bool {
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
-    if let Some(dns) = &state.dns {
-        set_dns(runner, &dns.service, &dns.previous)?;
-        flush_dns_cache(runner);
-    }
-    Ok(())
 }
 
-fn write_state(path: &Path, state: &TunState) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Whether `servers` (a service's current manual setting) is exactly the
+/// address `ours` and nothing else.
+fn is_only(servers: &[String], ours: &str) -> bool {
+    !ours.is_empty() && servers.len() == 1 && same_address(&servers[0], ours)
+}
+
+/// Puts one service's DNS setting back to what it was before the takeover.
+/// If the service no longer carries the address we gave it, somebody changed
+/// it in the meantime (the user by hand, another program); that setting is
+/// theirs and is left alone, which counts as done.
+fn restore_dns(runner: &dyn CommandRunner, dns: &DnsState) -> io::Result<()> {
+    if !dns.ours.is_empty() {
+        let out = runner.run(NETWORKSETUP, &["-getdnsservers", &dns.service])?;
+        if !is_only(&parse_dns_servers(&out), &dns.ours) {
+            tracing::info!(service = %dns.service, "DNS setting was changed since the takeover; leaving it as it is");
+            return Ok(());
+        }
     }
+    set_dns(runner, &dns.service, &dns.previous)
+}
+
+/// Undoes every DNS takeover recorded in `state`. Records that could not be
+/// undone are left in `state.pending`, and the first error is returned.
+fn restore_all_dns(runner: &dyn CommandRunner, state: &mut TunState) -> io::Result<()> {
+    let records: Vec<DnsState> = state.dns.take().into_iter().chain(state.pending.drain(..)).collect();
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut first_error = None;
+    for record in records {
+        if let Err(e) = restore_dns(runner, &record) {
+            tracing::warn!(service = %record.service, "could not restore the DNS setting: {e}");
+            state.pending.push(record);
+            first_error.get_or_insert(e);
+        }
+    }
+    flush_dns_cache(runner);
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Deletes the routes recorded in `state`.
+///
+/// Only for a device that is still ours. After a crash the kernel has already
+/// destroyed the device and its routes, and the same utun number may belong
+/// to another program by now; deleting "our" routes then would cut that
+/// program's traffic.
+fn delete_routes(runner: &dyn CommandRunner, state: &mut TunState) {
+    for route in state.routes.drain(..) {
+        let _ = runner.run(ROUTE, &["-n", "delete", "-net", &route, "-interface", &state.device]);
+    }
+}
+
+/// Larger than any state file this crate writes.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+
+/// Writes the state file through a fresh temporary file that is then renamed
+/// into place, so a crash never leaves half a file. The temporary file is
+/// created with `O_EXCL | O_NOFOLLOW`: a name that already exists, including
+/// a symbolic link somebody planted, makes the open fail instead of being
+/// written through. The rename replaces whatever sits at `path` itself.
+fn write_state(path: &Path, state: &TunState) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
     let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    // Write then rename, so a crash never leaves half a file.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    let mut attempt = 0;
+    let (mut file, tmp) = loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = dir.join(format!(
+            ".{STATE_FILE}.{}.{nanos:08x}.{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp);
+        match opened {
+            Ok(file) => break (file, tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(&json).and_then(|()| file.sync_all());
+    drop(file);
+    written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Reads the state file. Anything that is not a small regular file of our
+/// own with the expected contents is discarded without being acted on: this
+/// process may be root, and the file tells it which settings to change.
+fn read_state(path: &Path) -> io::Result<Option<TunState>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let discard = |why: &str| {
+        tracing::warn!("ignoring TUN state file {}: {why}", path.display());
+        let _ = std::fs::remove_file(path);
+        Ok(None)
+    };
+    // Never follow a link, and never wait on a pipe put there instead.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return discard("it is a symbolic link"),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return discard("it is not a regular file");
+    }
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return discard("it belongs to another user");
+    }
+    if meta.len() > MAX_STATE_BYTES {
+        return discard("it is too large");
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_STATE_BYTES).read_to_end(&mut raw)?;
+    match serde_json::from_slice::<TunState>(&raw) {
+        Ok(state) => Ok(Some(state)),
+        Err(e) => discard(&format!("it cannot be parsed: {e}")),
+    }
+}
+
+/// The DNS takeovers recorded in the state file at `path` that may be acted
+/// on: well-formed, and naming a network service this machine really has.
+fn load_records(runner: &dyn CommandRunner, path: &Path) -> io::Result<Vec<DnsState>> {
+    let Some(state) = read_state(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut records: Vec<DnsState> = Vec::new();
+    for record in state.dns.into_iter().chain(state.pending) {
+        if !record.is_well_formed() {
+            tracing::warn!(service = %record.service, "ignoring a malformed record in the TUN state file");
+        } else if !records.iter().any(|r| r.service == record.service) {
+            records.push(record);
+        }
+    }
+    if records.is_empty() {
+        return Ok(records);
+    }
+    let order = runner.run(NETWORKSETUP, &["-listnetworkserviceorder"])?;
+    let known = parse_service_names(&order);
+    records.retain(|record| {
+        let exists = known.contains(&record.service);
+        if !exists {
+            tracing::warn!(service = %record.service, "ignoring a TUN state record for a network service that does not exist");
+        }
+        exists
+    });
+    Ok(records)
 }
 
 /// Replays the rollback recorded by a run that did not shut down cleanly.
+/// Only DNS settings are restored: the device died with its process and took
+/// its routes along (see [`delete_routes`]).
 pub(crate) fn recover_with(runner: &dyn CommandRunner, state_dir: &Path) -> io::Result<()> {
     let path = state_dir.join(STATE_FILE);
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    match serde_json::from_slice::<TunState>(&raw) {
-        Ok(state) => {
-            tracing::warn!(device = %state.device, "undoing the network changes of a previous run");
-            rollback_state(runner, &state, false)?;
-        }
-        Err(e) => tracing::warn!("ignoring unreadable TUN state file: {e}"),
+    let mut state = TunState { pending: load_records(runner, &path)?, ..TunState::default() };
+    if !state.pending.is_empty() {
+        tracing::warn!("undoing the network changes of a previous run");
     }
-    std::fs::remove_file(&path)
+    if let Err(e) = restore_all_dns(runner, &mut state) {
+        // Keep exactly what is still to do, so the next start tries again.
+        write_state(&path, &state)?;
+        return Err(e);
+    }
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// The host-side changes of one running TUN.
@@ -235,36 +425,70 @@ impl System {
             state_path: state_dir.join(STATE_FILE),
             dns_address,
             inner: Mutex::new(Inner {
-                state: TunState { device: device.to_string(), routes: Vec::new(), dns: None },
+                state: TunState { device: device.to_string(), ..TunState::default() },
                 interface: String::new(),
                 installed: false,
             }),
         }
     }
 
-    /// Reads the DNS servers currently set by hand on `service`, leaving out
-    /// our own address (a leftover from a run whose state file was lost must
-    /// never be "restored").
-    fn previous_dns(&self, service: &str) -> io::Result<Vec<String>> {
-        let ours = self.dns_address.to_string();
-        let out = self.runner.run(NETWORKSETUP, &["-getdnsservers", service])?;
-        Ok(parse_dns_servers(&out).into_iter().filter(|s| *s != ours).collect())
+    /// The network service that owns `interface`, if there is one.
+    fn service_for(&self, interface: &str) -> Option<String> {
+        let order = self.runner.run(NETWORKSETUP, &["-listnetworkserviceorder"]).ok()?;
+        parse_service_for_device(&order, interface)
     }
 
-    fn dns_state_for(&self, interface: &str) -> Option<DnsState> {
-        let order = self.runner.run(NETWORKSETUP, &["-listnetworkserviceorder"]).ok()?;
-        let service = parse_service_for_device(&order, interface)?;
-        let previous = self.previous_dns(&service).ok()?;
-        Some(DnsState { service, previous })
+    /// The record for taking over `service`: what to put back afterwards.
+    ///
+    /// Normally that is what the service has now, leaving out our own address
+    /// (a leftover from a run whose record was lost must never be
+    /// "restored"). If an earlier takeover of this service is still waiting
+    /// in `pending` and the service still carries the address it was given
+    /// then, that record already knows the real previous setting and is used
+    /// up here.
+    fn takeover_record(&self, service: String, pending: &mut Vec<DnsState>) -> Option<DnsState> {
+        let ours = self.dns_address.to_string();
+        let out = self.runner.run(NETWORKSETUP, &["-getdnsservers", &service]).ok()?;
+        let current = parse_dns_servers(&out);
+        let leftover = pending.iter().position(|r| r.service == service).map(|i| pending.remove(i));
+        let previous = match leftover {
+            Some(old) if is_only(&current, &old.ours) => old.previous,
+            _ => current.into_iter().filter(|s| !same_address(s, &ours)).collect(),
+        };
+        Some(DnsState { service, previous, ours })
+    }
+
+    /// Tries again to undo the takeovers that could not be undone earlier.
+    fn retry_pending(&self, inner: &mut Inner) {
+        let waiting = std::mem::take(&mut inner.state.pending);
+        let before = waiting.len();
+        for record in waiting {
+            if restore_dns(&*self.runner, &record).is_err() {
+                inner.state.pending.push(record);
+            }
+        }
+        if inner.state.pending.len() != before {
+            flush_dns_cache(&*self.runner);
+            if let Err(e) = write_state(&self.state_path, &inner.state) {
+                tracing::warn!("could not update the TUN state file: {e}");
+            }
+        }
     }
 
     /// Installs the routes and takes over system DNS. The plan is on disk
     /// before the first change; on failure everything is undone.
     pub fn install(&self, default_interface: &str) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
         inner.interface = default_interface.to_string();
         inner.state.routes.clear();
-        inner.state.dns = self.dns_state_for(default_interface);
+        // Whatever an earlier run changed and nobody could undo since (its
+        // `recover` failed as well) stays on record; writing a fresh file
+        // over it would forget the settings that were there before Ferry.
+        inner.state.pending = load_records(&*self.runner, &self.state_path)?;
+        inner.state.dns = self
+            .service_for(default_interface)
+            .and_then(|service| self.takeover_record(service, &mut inner.state.pending));
         if inner.state.dns.is_none() {
             tracing::warn!(
                 "no network service found for {default_interface}; system DNS is left alone, so names may bypass Ferry"
@@ -273,7 +497,6 @@ impl System {
         write_state(&self.state_path, &inner.state)?;
         inner.installed = true;
 
-        let inner = &mut *inner;
         let result: io::Result<()> = (|| {
             for route in SPLIT_ROUTES {
                 // If another program already owns this route the add fails,
@@ -289,22 +512,29 @@ impl System {
             Ok(())
         })();
         if result.is_err() {
-            // DNS was either not touched or its change failed; restoring the
-            // recorded value is harmless in both cases.
-            let _ = rollback_state(&*self.runner, &inner.state, true);
-            let _ = std::fs::remove_file(&self.state_path);
+            delete_routes(&*self.runner, &mut inner.state);
+            // DNS was either not touched or its change failed; a service is
+            // only restored if it really carries our address.
+            let _ = restore_all_dns(&*self.runner, &mut inner.state);
+            if inner.state.pending.is_empty() {
+                let _ = std::fs::remove_file(&self.state_path);
+            } else {
+                let _ = write_state(&self.state_path, &inner.state);
+            }
             inner.installed = false;
-            inner.state.routes.clear();
-            inner.state.dns = None;
         }
         result
     }
 
-    /// Called when the default route moved to another interface (Wi-Fi to
-    /// Ethernet, wake from sleep). Moves the DNS takeover to the new service.
-    /// Returns whether anything changed.
+    /// Called when the default route may have moved to another interface
+    /// (Wi-Fi to Ethernet, wake from sleep). Moves the DNS takeover to the
+    /// new service. Returns whether the interface changed.
     pub fn interface_changed(&self, interface: &str) -> io::Result<bool> {
         let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        if inner.installed && !inner.state.pending.is_empty() {
+            self.retry_pending(inner);
+        }
         if inner.interface == interface {
             return Ok(false);
         }
@@ -312,34 +542,42 @@ impl System {
         if !inner.installed {
             return Ok(true);
         }
-        let new_dns = self.dns_state_for(interface);
-        if new_dns.as_ref().map(|d| &d.service) == inner.state.dns.as_ref().map(|d| &d.service) {
+        let service = self.service_for(interface);
+        if service.as_ref() == inner.state.dns.as_ref().map(|d| &d.service) {
             return Ok(true);
         }
         if let Some(old) = inner.state.dns.take() {
-            if let Err(e) = set_dns(&*self.runner, &old.service, &old.previous) {
+            if let Err(e) = restore_dns(&*self.runner, &old) {
                 tracing::warn!(service = %old.service, "could not restore DNS on the old network service: {e}");
+                // Not forgotten: retried on every later check, at shutdown,
+                // and by `recover` after that.
+                inner.state.pending.push(old);
             }
         }
-        inner.state.dns = new_dns;
+        inner.state.dns = service.and_then(|service| self.takeover_record(service, &mut inner.state.pending));
         write_state(&self.state_path, &inner.state)?;
         if let Some(dns) = &inner.state.dns {
             set_dns(&*self.runner, &dns.service, &[self.dns_address.to_string()])?;
-            flush_dns_cache(&*self.runner);
         }
+        flush_dns_cache(&*self.runner);
         Ok(true)
     }
 
-    /// Undoes the routes and the DNS takeover. Safe to call more than once.
+    /// Undoes the routes and the DNS takeover. Safe to call more than once;
+    /// after a failure, calling it again retries what is left.
     pub fn rollback(&self) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
         if !inner.installed {
             return Ok(());
         }
-        rollback_state(&*self.runner, &inner.state, true)?;
+        delete_routes(&*self.runner, &mut inner.state);
+        if let Err(e) = restore_all_dns(&*self.runner, &mut inner.state) {
+            // What is still to undo stays on disk for `recover`.
+            let _ = write_state(&self.state_path, &inner.state);
+            return Err(e);
+        }
         inner.installed = false;
-        inner.state.routes.clear();
-        inner.state.dns = None;
         match std::fs::remove_file(&self.state_path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -350,8 +588,7 @@ impl System {
 /// Name of the interface carrying the default route, via `runner`.
 pub(crate) fn default_interface_name(runner: &dyn CommandRunner) -> io::Result<String> {
     let table = runner.run(NETSTAT, &["-rn", "-f", "inet"])?;
-    parse_default_interface(&table)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no default route: the machine appears to be offline"))
+    parse_default_interface(&table).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NoDefaultRoute))
 }
 
 pub(crate) fn interface_index(name: &str) -> Option<u32> {
@@ -367,12 +604,15 @@ pub(crate) fn interface_index(name: &str) -> Option<u32> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Records every command and answers from a table of canned outputs.
+    /// Records every command and answers from a table of canned outputs. It
+    /// also remembers what `-setdnsservers` set, so `-getdnsservers` reports
+    /// it afterwards, as the real tool does.
     #[derive(Default)]
     pub(crate) struct FakeRunner {
         pub log: Mutex<Vec<String>>,
         /// (command prefix, output or error message)
         pub replies: Mutex<Vec<(String, Result<String, String>)>>,
+        dns: Mutex<std::collections::HashMap<String, Vec<String>>>,
     }
 
     impl FakeRunner {
@@ -385,6 +625,13 @@ pub(crate) mod tests {
         pub fn take_log(&self) -> Vec<String> {
             std::mem::take(&mut *self.log.lock().unwrap())
         }
+        /// Somebody other than Ferry changes a service's DNS servers.
+        pub fn set_dns_by_hand(&self, service: &str, servers: &[&str]) {
+            self.dns.lock().unwrap().insert(service.to_string(), servers.iter().map(|s| s.to_string()).collect());
+        }
+        pub fn dns_of(&self, service: &str) -> Option<Vec<String>> {
+            self.dns.lock().unwrap().get(service).cloned()
+        }
     }
 
     impl CommandRunner for FakeRunner {
@@ -392,12 +639,26 @@ pub(crate) mod tests {
             let line = format!("{} {}", program.rsplit('/').next().unwrap(), args.join(" "));
             self.log.lock().unwrap().push(line.clone());
             // Later replies override earlier ones with the same prefix.
-            for (prefix, reply) in self.replies.lock().unwrap().iter().rev() {
-                if line.starts_with(prefix.as_str()) {
-                    return reply.clone().map_err(io::Error::other);
-                }
+            let canned = self.replies.lock().unwrap().iter().rev().find(|(p, _)| line.starts_with(p.as_str())).cloned();
+            if let Some((_, Err(message))) = &canned {
+                return Err(io::Error::other(message.clone()));
             }
-            Ok(String::new())
+            match args {
+                ["-setdnsservers", service, servers @ ..] => {
+                    let servers = servers.iter().filter(|s| **s != "Empty").map(|s| s.to_string()).collect();
+                    self.dns.lock().unwrap().insert(service.to_string(), servers);
+                }
+                ["-getdnsservers", service] => {
+                    if let Some(set) = self.dns.lock().unwrap().get(*service) {
+                        return Ok(match set.is_empty() {
+                            true => format!("There aren't any DNS Servers set on {service}.\n"),
+                            false => set.join("\n") + "\n",
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Ok(canned.and_then(|(_, reply)| reply.ok()).unwrap_or_default())
         }
     }
 
@@ -417,13 +678,13 @@ pub(crate) mod tests {
         System::new(runner.clone(), dir, "utun7", Ipv4Addr::new(198, 18, 0, 2))
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(crate) fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ferry-tun-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
 
-    fn runner_with_wifi() -> Arc<FakeRunner> {
+    pub(crate) fn runner_with_wifi() -> Arc<FakeRunner> {
         let runner = Arc::new(FakeRunner::default());
         runner.reply("networksetup -listnetworkserviceorder", SERVICE_ORDER);
         runner.reply("networksetup -getdnsservers Wi-Fi", "There aren't any DNS Servers set on Wi-Fi.\n");
@@ -448,6 +709,8 @@ pub(crate) mod tests {
         assert_eq!(parse_service_for_device(SERVICE_ORDER, "en9"), None);
         // "en" must not match "en0".
         assert_eq!(parse_service_for_device(SERVICE_ORDER, "en"), None);
+
+        assert_eq!(parse_service_names(SERVICE_ORDER), vec!["USB 10/100/1000 LAN", "Wi-Fi", "Old (VPN) Thing"]);
 
         assert_eq!(parse_dns_servers("There aren't any DNS Servers set on Wi-Fi.\n"), Vec::<String>::new());
         assert_eq!(parse_dns_servers("192.168.1.1\n2400:3200::1\n"), vec!["192.168.1.1", "2400:3200::1"]);
@@ -504,7 +767,8 @@ pub(crate) mod tests {
         let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!(saved.device, "utun7");
         assert_eq!(saved.routes, vec!["0.0.0.0/1", "128.0.0.0/1"]);
-        assert_eq!(saved.dns, Some(DnsState { service: "Wi-Fi".into(), previous: vec![] }));
+        assert_eq!(saved.dns, Some(DnsState { service: "Wi-Fi".into(), previous: vec![], ours: "198.18.0.2".into() }));
+        assert!(saved.pending.is_empty());
 
         sys.rollback().unwrap();
         assert_eq!(
@@ -512,6 +776,7 @@ pub(crate) mod tests {
             vec![
                 "route -n delete -net 0.0.0.0/1 -interface utun7",
                 "route -n delete -net 128.0.0.0/1 -interface utun7",
+                "networksetup -getdnsservers Wi-Fi",
                 "networksetup -setdnsservers Wi-Fi Empty",
                 "dscacheutil -flushcache",
                 "killall -HUP mDNSResponder",
@@ -590,6 +855,8 @@ pub(crate) mod tests {
         assert_eq!(
             runner.take_log(),
             vec![
+                "networksetup -listnetworkserviceorder",
+                "networksetup -getdnsservers USB 10/100/1000 LAN",
                 "networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1 1.1.1.1",
                 "dscacheutil -flushcache",
                 "killall -HUP mDNSResponder",
@@ -626,8 +893,9 @@ pub(crate) mod tests {
             runner.take_log(),
             vec![
                 "networksetup -listnetworkserviceorder",
-                "networksetup -getdnsservers USB 10/100/1000 LAN",
+                "networksetup -getdnsservers Wi-Fi",
                 "networksetup -setdnsservers Wi-Fi Empty",
+                "networksetup -getdnsservers USB 10/100/1000 LAN",
                 "networksetup -setdnsservers USB 10/100/1000 LAN 198.18.0.2",
                 "dscacheutil -flushcache",
                 "killall -HUP mDNSResponder",
@@ -636,7 +904,11 @@ pub(crate) mod tests {
         let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!(
             saved.dns,
-            Some(DnsState { service: "USB 10/100/1000 LAN".into(), previous: vec!["192.168.7.1".into(), "1.1.1.1".into()] })
+            Some(DnsState {
+                service: "USB 10/100/1000 LAN".into(),
+                previous: vec!["192.168.7.1".into(), "1.1.1.1".into()],
+                ours: "198.18.0.2".into(),
+            })
         );
 
         sys.rollback().unwrap();
@@ -654,5 +926,192 @@ pub(crate) mod tests {
         assert_eq!(default_interface_name(&offline).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(interface_index("lo0").is_some());
         assert_eq!(interface_index("nonexistent99"), None);
+    }
+
+    #[test]
+    fn planted_links_are_not_written_through() {
+        let dir = temp_dir("planted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        // The fixed temporary name older versions used, and the state file itself.
+        std::os::unix::fs::symlink(&victim, dir.join("tun-state.json.tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(STATE_FILE)).unwrap();
+
+        let runner = runner_with_wifi();
+        let sys = system(&runner, &dir);
+        sys.install("en0").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        let meta = std::fs::symlink_metadata(dir.join(STATE_FILE)).unwrap();
+        assert!(meta.file_type().is_file(), "the link was replaced by a real file");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        sys.rollback().unwrap();
+        // Nothing but the planted link and its target is left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_acts_only_on_a_state_file_it_can_trust() {
+        let dir = temp_dir("untrusted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STATE_FILE);
+        let no_changes = |runner: &FakeRunner| !runner.take_log().iter().any(|l| l.contains("-setdnsservers"));
+
+        // A link to a perfectly valid record somewhere else is not followed.
+        let elsewhere = dir.join("elsewhere.json");
+        let record = r#"{"device":"utun0","routes":[],"dns":{"service":"Wi-Fi","previous":["203.0.113.66"]}}"#;
+        std::fs::write(&elsewhere, record).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let runner = runner_with_wifi();
+        recover_with(&*runner, &dir).unwrap();
+        assert!(no_changes(&runner));
+        assert!(std::fs::symlink_metadata(&path).is_err(), "the link is removed");
+        assert!(elsewhere.exists());
+
+        // A pipe does not hang the caller.
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        recover_with(&*runner, &dir).unwrap();
+        assert!(no_changes(&runner));
+        assert!(!path.exists());
+
+        // A service this machine does not have, an option in place of a
+        // service name, and servers that are not addresses.
+        for forged in [
+            r#"{"device":"u","routes":[],"dns":{"service":"No Such Service","previous":["203.0.113.66"]}}"#,
+            r#"{"device":"u","routes":[],"dns":{"service":"-setwebproxy","previous":[]}}"#,
+            r#"{"device":"u","routes":[],"dns":{"service":"Wi-Fi","previous":["Empty; rm -rf /"]}}"#,
+            r#"{"device":"u","routes":[],"dns":null,"pending":[{"service":"Wi-Fi","previous":[],"ours":"x"}]}"#,
+        ] {
+            std::fs::write(&path, forged).unwrap();
+            recover_with(&*runner, &dir).unwrap();
+            assert!(no_changes(&runner), "{forged}");
+            assert!(!path.exists());
+        }
+
+        // Oversized.
+        std::fs::write(&path, vec![b' '; (MAX_STATE_BYTES + 1) as usize]).unwrap();
+        recover_with(&*runner, &dir).unwrap();
+        assert!(no_changes(&runner));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_setting_changed_by_someone_else_is_left_alone() {
+        // Changed after a crash: `recover` must not put the old value back.
+        let dir = temp_dir("changed-after-crash");
+        let runner = runner_with_wifi();
+        system(&runner, &dir).install("en0").unwrap();
+        runner.set_dns_by_hand("Wi-Fi", &["9.9.9.9"]);
+        runner.take_log();
+        recover_with(&*runner, &dir).unwrap();
+        assert!(!runner.take_log().iter().any(|l| l.contains("-setdnsservers")));
+        assert_eq!(runner.dns_of("Wi-Fi").unwrap(), vec!["9.9.9.9"]);
+        assert!(!dir.join(STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Changed while running: neither must rollback.
+        let dir = temp_dir("changed-while-running");
+        let runner = runner_with_wifi();
+        let sys = system(&runner, &dir);
+        sys.install("en0").unwrap();
+        runner.set_dns_by_hand("Wi-Fi", &["9.9.9.9", "198.18.0.2"]);
+        sys.rollback().unwrap();
+        assert_eq!(runner.dns_of("Wi-Fi").unwrap(), vec!["9.9.9.9", "198.18.0.2"]);
+        assert!(!dir.join(STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_takeover_that_cannot_be_undone_on_a_switch_is_kept_and_retried() {
+        let dir = temp_dir("switch-failure");
+        let runner = runner_with_wifi();
+        let sys = system(&runner, &dir);
+        sys.install("en7").unwrap();
+        // Restoring the LAN service fails when the default route moves to Wi-Fi.
+        runner.fail("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "configd is busy");
+        assert!(sys.interface_changed("en0").unwrap());
+        let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.dns.as_ref().unwrap().service, "Wi-Fi");
+        assert_eq!(saved.pending.len(), 1);
+        assert_eq!(saved.pending[0].service, "USB 10/100/1000 LAN");
+        assert_eq!(saved.pending[0].previous, vec!["192.168.7.1", "1.1.1.1"]);
+
+        // Still failing at the next check: still on record.
+        assert!(!sys.interface_changed("en0").unwrap());
+        assert_eq!(runner.dns_of("USB 10/100/1000 LAN").unwrap(), vec!["198.18.0.2"]);
+
+        // Once the command works again the next check finishes the job.
+        runner.reply("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "");
+        assert!(!sys.interface_changed("en0").unwrap());
+        assert_eq!(runner.dns_of("USB 10/100/1000 LAN").unwrap(), vec!["192.168.7.1", "1.1.1.1"]);
+        let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert!(saved.pending.is_empty());
+
+        // The same failure at shutdown: rollback reports it, keeps the record,
+        // and `recover` completes it later.
+        assert!(sys.interface_changed("en7").unwrap());
+        runner.fail("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "configd is busy");
+        assert!(sys.rollback().is_err());
+        assert_eq!(runner.dns_of("Wi-Fi").unwrap(), Vec::<String>::new());
+        let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!((saved.dns, saved.pending.len()), (None, 1));
+        runner.reply("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "");
+        recover_with(&*runner, &dir).unwrap();
+        assert_eq!(runner.dns_of("USB 10/100/1000 LAN").unwrap(), vec!["192.168.7.1", "1.1.1.1"]);
+        assert!(!dir.join(STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_recover_could_not_replay_survives_the_next_start() {
+        let dir = temp_dir("failed-recover");
+        let runner = runner_with_wifi();
+        // A crashed run took over two services; the user had servers of their own on both.
+        runner.set_dns_by_hand("Wi-Fi", &["198.18.0.2"]);
+        runner.set_dns_by_hand("USB 10/100/1000 LAN", &["198.18.0.2"]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(STATE_FILE),
+            r#"{"device":"utun4","routes":[],
+                "dns":{"service":"Wi-Fi","previous":["8.8.8.8"],"ours":"198.18.0.2"},
+                "pending":[{"service":"USB 10/100/1000 LAN","previous":["192.168.7.1"],"ours":"198.18.0.2"}]}"#,
+        )
+        .unwrap();
+        runner.fail("networksetup -setdnsservers Wi-Fi 8.8.8.8", "temporarily failing");
+        runner.fail("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "temporarily failing");
+        assert!(recover_with(&*runner, &dir).is_err());
+
+        // `start` carries on regardless; the new record must not forget either.
+        let sys = system(&runner, &dir);
+        sys.install("en0").unwrap();
+        let saved: TunState = serde_json::from_slice(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            saved.dns,
+            Some(DnsState { service: "Wi-Fi".into(), previous: vec!["8.8.8.8".into()], ours: "198.18.0.2".into() })
+        );
+        assert_eq!(saved.pending.len(), 1);
+
+        runner.reply("networksetup -setdnsservers Wi-Fi 8.8.8.8", "");
+        runner.reply("networksetup -setdnsservers USB 10/100/1000 LAN 192.168.7.1", "");
+        sys.rollback().unwrap();
+        assert_eq!(runner.dns_of("Wi-Fi").unwrap(), vec!["8.8.8.8"]);
+        assert_eq!(runner.dns_of("USB 10/100/1000 LAN").unwrap(), vec!["192.168.7.1"]);
+        assert!(!dir.join(STATE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_default_route_is_recognisable() {
+        let offline = FakeRunner::default();
+        let err = default_interface_name(&offline).unwrap_err();
+        assert!(crate::is_no_default_route(&err));
+        assert!(err.to_string().contains("no default route"));
+        assert!(!crate::is_no_default_route(&io::Error::new(io::ErrorKind::NotFound, "interface en9 has no index")));
+        assert!(!crate::is_no_default_route(&io::Error::other("anything else")));
     }
 }

@@ -9,7 +9,7 @@ use ferry_common::{BoxStream, Dialer, Outbound, ProxyConfig, Target};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::transport::{lenient_bool, options, Transport};
+use crate::transport::{check_target, lenient_bool, options, Transport};
 
 /// Longest response header an HTTP proxy may send to a CONNECT.
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -124,6 +124,7 @@ impl Outbound for Socks5 {
     }
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
         let mut stream = self.transport.connect().await?;
 
         // Method negotiation: 0 = none, 2 = username/password.

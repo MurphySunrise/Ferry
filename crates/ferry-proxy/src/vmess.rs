@@ -21,8 +21,8 @@ use shake::{ExtendableOutput, Update, XofReader};
 
 use crate::crypto::{md5, parse_uuid, random_bytes, sha256, AeadKey, AeadKind, TAG_LEN};
 use crate::framed::{Codec, Decoded, FramedStream};
-use crate::transport::{invalid, options, unsupported, StreamOpts, Transport};
-use crate::udp::PerTargetDatagram;
+use crate::transport::{check_target, invalid, options, unsupported, StreamOpts, Transport};
+use crate::udp::{Connecting, PerTargetDatagram};
 use crate::vless::write_v2ray_addr;
 
 const CMD_TCP: u8 = 1;
@@ -32,8 +32,11 @@ const CMD_UDP: u8 = 2;
 const OPT_CHUNK_STREAM: u8 = 0x01;
 const OPT_CHUNK_MASKING: u8 = 0x04;
 
-/// Payload bytes per chunk when carrying a byte stream.
-const STREAM_CHUNK: usize = 16 * 1024;
+/// Largest value of a chunk's length field the protocol allows.
+const MAX_CHUNK_SIZE: usize = 1 << 14;
+/// Payload bytes per chunk when carrying a byte stream; the length field also
+/// counts the authentication tag.
+const STREAM_CHUNK: usize = MAX_CHUNK_SIZE - TAG_LEN;
 
 const CMD_KEY_SUFFIX: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const KDF_ROOT: &[u8] = b"VMess AEAD KDF";
@@ -131,6 +134,7 @@ impl Outbound for Vmess {
     }
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
         let stream = self.transport.connect().await?;
         Ok(Box::new(FramedStream::new(stream, VmessCodec::new(&self.cmd_key, self.security, CMD_TCP, target))))
     }
@@ -146,7 +150,7 @@ impl Outbound for Vmess {
             Box::pin(async move {
                 let stream = transport.connect().await?;
                 Ok(Box::new(FramedStream::new(stream, VmessCodec::new(&cmd_key, security, CMD_UDP, &target))) as BoxStream)
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<BoxStream>> + Send>>
+            }) as Connecting
         };
         // The chunk layer keeps packet boundaries, so writes carry no length prefix.
         Ok(Box::new(PerTargetDatagram::new(Box::new(connect), false)))
@@ -791,7 +795,9 @@ pub(crate) mod tests {
             let mut body = server_body(plain[35] & 0x0f, &plain[17..33], &plain[1..17]);
             let (chunks, ended) = read_chunks(&mut body, &mut wire);
             assert_eq!(chunks.concat(), payload);
-            assert_eq!(chunks.len(), 3, "40000 bytes in 16 KiB chunks");
+            assert_eq!(chunks.len(), 3, "40000 bytes in chunks of just under 16 KiB");
+            assert!(chunks.iter().all(|c| c.len() + body.overhead() <= MAX_CHUNK_SIZE), "chunk over 2^14");
+            assert_eq!(chunks[0].len(), STREAM_CHUNK);
             assert!(ended, "shutdown sends the end marker");
 
             // Server response, delivered in two pieces.

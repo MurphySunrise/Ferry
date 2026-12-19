@@ -23,11 +23,24 @@ pub struct FakeIpPool {
 }
 
 struct Inner {
-    /// Least recently used first. Unbounded; capacity is enforced by `next`.
+    /// Least recently used first. Unbounded; `assign` keeps it within the range.
     by_domain: LruCache<Arc<str>, u32>,
     by_ip: HashMap<u32, Arc<str>>,
-    /// Next never-used address, `last + 1` once the range is exhausted.
-    next: u32,
+}
+
+/// How many addresses after a domain's own are tried before a mapping is
+/// recycled instead.
+const MAX_PROBES: u32 = 64;
+
+/// FNV-1a. Must give the same result in every run and every build, which the
+/// standard library's hashers do not promise.
+fn stable_hash(domain: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in domain.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (hash >> 32)
 }
 
 impl FakeIpPool {
@@ -54,7 +67,7 @@ impl FakeIpPool {
             mask,
             first,
             last,
-            inner: Mutex::new(Inner { by_domain: LruCache::unbounded(), by_ip: HashMap::new(), next: first }),
+            inner: Mutex::new(Inner { by_domain: LruCache::unbounded(), by_ip: HashMap::new() }),
         })
     }
 
@@ -77,21 +90,41 @@ impl FakeIpPool {
         u32::from(ip) & self.mask == self.network
     }
 
-    /// The address for `domain`, allocating one if needed. When the range is
-    /// full the least recently used mapping is dropped and its address reused.
+    /// The address for `domain`, allocating one if needed.
+    ///
+    /// The address is derived from the name itself (the first free one at or
+    /// after its hash), not handed out in order of arrival. Applications keep
+    /// fake addresses longer than the answer's TTL allows, and the pool
+    /// starts empty after every restart: with a counter, the address one
+    /// name had before the restart would go to whichever name happens to be
+    /// asked for first afterwards, and a connection to the stale address
+    /// would be sent to the wrong site. This way the same name gets the same
+    /// address again, and a stale address maps to nothing unless another
+    /// name happens to hash to the same place.
+    ///
+    /// When the addresses near the hash (or all of them) are taken, the least
+    /// recently used mapping is dropped and its address reused.
     pub fn assign(&self, domain: &str) -> Ipv4Addr {
         let mut inner = self.inner.lock().unwrap();
         if let Some(ip) = inner.by_domain.get(domain) {
             return Ipv4Addr::from(*ip);
         }
-        let ip = if inner.next <= self.last {
-            let ip = inner.next;
-            inner.next += 1;
-            ip
-        } else {
-            let (old, ip) = inner.by_domain.pop_lru().expect("a full pool has entries");
-            tracing::debug!(domain = %old, "fake-ip pool full, recycling the oldest mapping");
-            ip
+        let capacity = self.last - self.first + 1;
+        let start = (stable_hash(domain) % capacity as u64) as u32;
+        let free = (inner.by_ip.len() < capacity as usize)
+            .then(|| {
+                (0..MAX_PROBES.min(capacity))
+                    .map(|i| self.first + (start + i) % capacity)
+                    .find(|candidate| !inner.by_ip.contains_key(candidate))
+            })
+            .flatten();
+        let ip = match free {
+            Some(ip) => ip,
+            None => {
+                let (old, ip) = inner.by_domain.pop_lru().expect("no free address means there are mappings");
+                tracing::debug!(domain = %old, "no free fake-ip address, recycling the oldest mapping");
+                ip
+            }
         };
         let key: Arc<str> = Arc::from(domain);
         inner.by_ip.insert(ip, key.clone());
@@ -182,7 +215,11 @@ mod tests {
         assert_eq!(pool.capacity(), 65536 - 4);
         assert!(pool.contains(Ipv4Addr::new(198, 18, 255, 255)));
         assert!(!pool.contains(Ipv4Addr::new(198, 19, 0, 1)));
-        assert_eq!(pool.assign("a.example"), Ipv4Addr::new(198, 18, 0, 3));
+        // Never the network, the gateway, the DNS address or the broadcast address.
+        for i in 0..2000 {
+            let ip = u32::from(pool.assign(&format!("host{i}.example")));
+            assert!((u32::from(Ipv4Addr::new(198, 18, 0, 3))..=u32::from(Ipv4Addr::new(198, 18, 255, 254))).contains(&ip));
+        }
         assert!(FakeIpPool::new("198.18.0.1").is_err());
         assert!(FakeIpPool::new("198.18.0.1/31").is_err());
         assert!(FakeIpPool::new("nonsense/16").is_err());
@@ -206,8 +243,9 @@ mod tests {
         let pool = FakeIpPool::new("10.0.0.0/29").unwrap();
         assert_eq!(pool.capacity(), 4);
         let ips: Vec<_> = (0..4).map(|i| pool.assign(&format!("d{i}.example"))).collect();
-        assert_eq!(ips[0], Ipv4Addr::new(10, 0, 0, 3));
-        assert_eq!(ips[3], Ipv4Addr::new(10, 0, 0, 6));
+        let mut sorted = ips.clone();
+        sorted.sort();
+        assert_eq!(sorted, (3..=6).map(|last| Ipv4Addr::new(10, 0, 0, last)).collect::<Vec<_>>());
         // Touch d0 by name and d1 by address, so d2 is now the oldest.
         pool.assign("d0.example");
         pool.domain_of(ips[1]);
@@ -218,6 +256,43 @@ mod tests {
         assert_eq!(pool.assign("d2.example"), ips[3]);
         assert_eq!(pool.domain_of(ips[0]).as_deref(), Some("d0.example"));
         assert_eq!(pool.domain_of(ips[1]).as_deref(), Some("d1.example"));
+    }
+
+    #[test]
+    fn a_restart_does_not_hand_an_address_to_another_domain() {
+        let before = FakeIpPool::new("198.18.0.1/16").unwrap();
+        let names: Vec<String> = (0..500).map(|i| format!("site{i}.example")).collect();
+        let issued: Vec<Ipv4Addr> = names.iter().map(|n| before.assign(n)).collect();
+
+        // The core restarts. Applications still hold the old addresses, and
+        // the names come back in a different order, mixed with new ones.
+        let after = FakeIpPool::new("198.18.0.1/16").unwrap();
+        for i in 0..500 {
+            after.assign(&format!("other{i}.example"));
+        }
+        // A stale address is unknown to the new pool, except for the few
+        // whose slot one of the new names hashes to as well. (Handing
+        // addresses out in order gave every one of them to another name.)
+        let moved = issued.iter().filter(|old| after.domain_of(**old).is_some()).count();
+        assert!(moved <= 10, "{moved} of 500 stale addresses now belong to another name");
+        // And a name that is asked for again gets the address it had.
+        let same = names.iter().zip(&issued).filter(|(name, old)| after.assign(name) == **old).count();
+        assert!(same >= 490, "only {same} of 500 names kept their address");
+    }
+
+    #[test]
+    fn a_crowded_neighbourhood_recycles_instead_of_scanning() {
+        let pool = FakeIpPool::new("10.0.0.0/16").unwrap();
+        // More names than the range holds: every one still gets an address,
+        // and the two directions stay consistent.
+        for i in 0..(pool.capacity() + 5000) {
+            let name = format!("n{i}.example");
+            let ip = pool.assign(&name);
+            assert_eq!(pool.domain_of(ip).as_deref(), Some(name.as_str()));
+        }
+        let inner = pool.inner.lock().unwrap();
+        assert_eq!(inner.by_domain.len(), inner.by_ip.len());
+        assert!(inner.by_ip.len() <= pool.capacity());
     }
 
     #[test]

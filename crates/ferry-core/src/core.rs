@@ -181,29 +181,38 @@ fn load_settings(dir: &std::path::Path) -> Settings {
     }
 }
 
-fn load_or_create_secret(dir: &std::path::Path) -> anyhow::Result<String> {
+/// The API secret. It is rewritten on every start so that its owner and mode
+/// are right even if they were changed, or the service was reinstalled for
+/// another user.
+fn load_or_create_secret(dir: &std::path::Path, owner: Option<u32>) -> anyhow::Result<String> {
     let path = dir.join("secret");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim().to_string();
-        if existing.len() >= 16 {
-            return Ok(existing);
-        }
-    }
-    let secret = uuid::Uuid::new_v4().simple().to_string();
-    fsutil::write_private(&path, secret.as_bytes())?;
+    let secret = std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    fsutil::write_private_for(&path, secret.as_bytes(), owner)?;
     Ok(secret)
 }
 
 impl Core {
-    pub async fn start(dir: PathBuf, logs: Arc<LogBus>) -> anyhow::Result<Arc<Core>> {
+    /// `owner_uid` matters only when running as root: the user the API secret
+    /// is handed to.
+    pub async fn start(dir: PathBuf, logs: Arc<LogBus>, owner_uid: Option<u32>) -> anyhow::Result<Arc<Core>> {
         fsutil::create_dir_all(&dir)?;
+        // SAFETY: geteuid has no preconditions.
+        let privileged = unsafe { libc::geteuid() } == 0;
+        if privileged && !fsutil::root_only_dir(&dir)? {
+            anyhow::bail!(
+                "以管理员权限运行时，数据目录 {} 必须归 root 所有且别人不可写；否则其他程序可以借它让内核改写系统文件。请用「安装服务」来启用管理员模式",
+                dir.display()
+            );
+        }
         let settings = load_settings(&dir);
-        let secret = load_or_create_secret(&dir)?;
+        let secret = load_or_create_secret(&dir, owner_uid.filter(|_| privileged))?;
         logs.set_level(&settings.log_level);
         let profiles = ProfileStore::open(&dir.join("profiles"))?;
         let stats = Arc::new(Stats::default());
-        // SAFETY: geteuid has no preconditions.
-        let privileged = unsafe { libc::geteuid() } == 0;
 
         #[cfg(feature = "full")]
         let (dns, fake_ip_range) = {
@@ -273,6 +282,9 @@ impl Core {
         }
         core.restart_listener().await;
         tokio::spawn(auto_update(core.clone()));
+        tokio::spawn(trim_memory());
+        #[cfg(feature = "full")]
+        tokio::spawn(keep_tun_up(core.clone()));
         if want_sysproxy {
             if let Err(e) = core.set_sysproxy(true).await {
                 warn!("恢复系统代理失败：{}", e.message());
@@ -480,6 +492,12 @@ impl Core {
         let geox = profile.geox_url.mmdb.clone();
         drop(profile);
         release_free_memory();
+        // The caller (an import or update request) still holds the profile
+        // text at this point; ask again once it has let go.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            release_free_memory();
+        });
 
         let mut tasks = vec![tokio::spawn(health_checks(self.clone(), runtime))];
         if !loaded.pending_sets.is_empty() || loaded.wants_geoip {
@@ -627,7 +645,17 @@ impl Core {
             self.tun_status.lock().error = Some(message.clone());
             return Err(CoreError::Forbidden(message));
         }
+        // The user's wish is recorded first: if starting fails for a reason
+        // that can pass (no network yet at boot), `keep_tun_up` keeps trying.
+        self.update_settings(|s| s.tun = enable);
         let mut slot = self.tun.lock().await;
+        // A stack that stopped by itself has already undone its changes;
+        // clear it out so that it can be started again.
+        if slot.as_ref().is_some_and(|handle| !handle.is_running()) {
+            if let Some(dead) = slot.take() {
+                let _ = dead.shutdown().await;
+            }
+        }
         if enable {
             if slot.is_none() {
                 // The rollback record must be where `recover` looks at startup.
@@ -663,7 +691,6 @@ impl Core {
             *self.tun_status.lock() = TunStatus::default();
         }
         drop(slot);
-        self.update_settings(|s| s.tun = enable);
         // Connections opened under the other capture mode would hang.
         self.stats.close_all();
         Ok(())
@@ -712,6 +739,45 @@ fn explain_profile_error(content: &str, error: &anyhow::Error) -> String {
     }
 }
 
+/// Brings TUN back when it should be on but is not: a start that failed
+/// (typically because there was no network yet, as at boot or with Wi-Fi off),
+/// or a stack that stopped by itself. Without this, traffic would quietly go
+/// out uncaptured for the rest of the run while the settings say TUN is on.
+#[cfg(feature = "full")]
+async fn keep_tun_up(core: Arc<Core>) {
+    let mut last_error = String::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if !core.privileged || !core.settings.lock().tun {
+            last_error.clear();
+            continue;
+        }
+        let down = {
+            let slot = core.tun.lock().await;
+            slot.as_ref().is_none_or(|handle| !handle.is_running())
+        };
+        if !down {
+            last_error.clear();
+            continue;
+        }
+        if core.tun_status.lock().running {
+            warn!("TUN 自行停止了，正在重新启动");
+            let mut status = core.tun_status.lock();
+            status.running = false;
+            status.device = None;
+        }
+        if let Err(e) = core.set_tun(true).await {
+            // Say it once per distinct reason, not every ten seconds.
+            if e.message() != last_error {
+                warn!("TUN 还没能启动，会继续重试：{}", e.message());
+                last_error = e.message().to_string();
+            }
+        } else {
+            last_error.clear();
+        }
+    }
+}
+
 /// Asks the allocator to return freed pages to the operating system.
 fn release_free_memory() {
     #[cfg(target_os = "macos")]
@@ -723,6 +789,19 @@ fn release_free_memory() {
         // much as possible"; the call only releases unused pages.
         unsafe {
             malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// After a burst (thousands of connections, a large profile load) the
+/// allocator keeps the freed memory for reuse and the process looks far
+/// bigger than what it is using. Hand it back when that gap is likely large.
+async fn trim_memory() {
+    const WORTH_TRIMMING: u64 = 24 * 1024 * 1024;
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        if crate::api::memory_in_use() > WORTH_TRIMMING {
+            release_free_memory();
         }
     }
 }

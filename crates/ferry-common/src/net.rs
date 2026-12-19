@@ -53,10 +53,21 @@ fn pin(sock: SockRef<'_>, v6: bool) -> io::Result<()> {
     }
 }
 
-/// Connects a TCP socket to `addr`, pinned to the outbound interface.
+/// A destination on this machine. Such traffic never leaves through the
+/// physical interface, and a socket pinned there cannot reach it at all
+/// (connect fails with "can't assign requested address"), so it is never
+/// pinned. It cannot loop into the TUN either: loopback has its own route.
+fn stays_local(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+/// Connects a TCP socket to `addr`, pinned to the outbound interface unless
+/// `addr` is on this machine.
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv6() { TcpSocket::new_v6()? } else { TcpSocket::new_v4()? };
-    pin(SockRef::from(&socket), addr.is_ipv6())?;
+    if !stays_local(addr.ip()) {
+        pin(SockRef::from(&socket), addr.is_ipv6())?;
+    }
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect to {addr} timed out")))??;
@@ -66,12 +77,25 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// Binds an unconnected UDP socket on an ephemeral port, pinned to the
-/// outbound interface.
+/// outbound interface. For a socket that talks to one known peer, use
+/// [`bind_udp_for`], which also works when that peer is on this machine.
 pub fn bind_udp(v6: bool) -> io::Result<UdpSocket> {
+    bind_udp_socket(v6, true)
+}
+
+/// Binds a UDP socket meant for `peer`: pinned to the outbound interface,
+/// unless the peer is on this machine (a local DNS server, a local proxy).
+pub fn bind_udp_for(peer: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_socket(peer.is_ipv6(), !stays_local(peer.ip()))
+}
+
+fn bind_udp_socket(v6: bool, pinned: bool) -> io::Result<UdpSocket> {
     let domain = if v6 { socket2::Domain::IPV6 } else { socket2::Domain::IPV4 };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     sock.set_nonblocking(true)?;
-    pin(SockRef::from(&sock), v6)?;
+    if pinned {
+        pin(SockRef::from(&sock), v6)?;
+    }
     let bind: SocketAddr = if v6 {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     } else {
@@ -275,7 +299,7 @@ impl Dialer {
     /// matching family together with that address.
     pub async fn udp(&self, target: &Target) -> io::Result<(UdpSocket, SocketAddr)> {
         let addr = self.resolve(target).await?[0];
-        Ok((bind_udp(addr.is_ipv6())?, addr))
+        Ok((bind_udp_for(addr)?, addr))
     }
 }
 
@@ -295,6 +319,40 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// Loopback must stay reachable while outgoing sockets are pinned to a
+    /// physical interface, which is the state TUN mode puts the process in.
+    /// The pin is process-wide, so this test restores it before returning and
+    /// uses an interface index that exists on every Mac (lo0 is 1, so the
+    /// first other interface).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn loopback_is_reachable_while_pinned() {
+        let Some(index) = (2..64u32).find(|i| {
+            let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+            // SAFETY: the buffer is IF_NAMESIZE long, as if_indextoname requires.
+            !unsafe { libc::if_indextoname(*i, name.as_mut_ptr()) }.is_null()
+        }) else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = listener.local_addr().unwrap();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = echo.local_addr().unwrap();
+
+        set_outbound_interface(Some(index));
+        let tcp = connect_tcp(tcp_addr).await;
+        let udp = async {
+            let socket = bind_udp_for(udp_addr)?;
+            socket.connect(udp_addr).await?;
+            socket.send(b"ping").await
+        }
+        .await;
+        set_outbound_interface(None);
+
+        assert!(tcp.is_ok(), "TCP to loopback while pinned: {:?}", tcp.err());
+        assert_eq!(udp.ok(), Some(4), "connected UDP to loopback while pinned");
     }
 
     #[tokio::test]

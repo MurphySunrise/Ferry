@@ -753,3 +753,200 @@ fn build_dispatch_and_errors() {
     };
     assert!(udp(true) && !udp(false));
 }
+
+// ---- Regressions ----
+
+/// Answers the first request byte with `total` bytes spread over about 0.4 s,
+/// then closes. It does not wait for the client to finish sending.
+async fn tcp_slow_responder(total: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut sink = [0u8; 4096];
+                if !matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {
+                    return;
+                }
+                let piece = vec![0x42u8; total / 20];
+                for _ in 0..20 {
+                    if stream.write_all(&piece).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// What `printf request | nc host port` does: send, close the sending side,
+/// read the answer to the end. Returns how many bytes of answer arrived.
+async fn request_then_fin(out: &Arc<dyn Outbound>, target: &Target) -> usize {
+    let work = async {
+        let mut stream = out.connect_tcp(target).await.unwrap();
+        stream.write_all(b"request").await.unwrap();
+        stream.flush().await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        answer.len()
+    };
+    tokio::time::timeout(STEP, work).await.expect("request-then-FIN timed out")
+}
+
+#[tokio::test]
+async fn closing_the_sending_side_does_not_cut_off_the_answer() {
+    const ANSWER: usize = 200_000;
+    let target = ip_target(tcp_slow_responder(ANSWER).await);
+    for layers in [PLAIN, TLS, WS, WS_TLS] {
+        let server = serve(layers, vless_handler).await;
+        let out = node(with_layers(
+            json!({
+                "name": "vl", "type": "vless", "server": "127.0.0.1", "port": server.port(),
+                "uuid": UUID, "servername": "proxy.test",
+            }),
+            layers,
+            true,
+        ));
+        assert_eq!(request_then_fin(&out, &target).await, ANSWER, "vless, tls {} ws {:?}", layers.tls, layers.ws);
+    }
+    let server = serve(WS_TLS, |s| trojan_handler(s, "trojan-pass")).await;
+    let out = node(with_layers(
+        json!({
+            "name": "tj", "type": "trojan", "server": "127.0.0.1", "port": server.port(),
+            "password": "trojan-pass", "sni": "proxy.test",
+        }),
+        WS_TLS,
+        false,
+    ));
+    assert_eq!(request_then_fin(&out, &target).await, ANSWER, "trojan over ws");
+    let server = serve(WS, |s| crate::vmess::tests::serve(s, UUID)).await;
+    let out = node(with_layers(
+        json!({
+            "name": "vm", "type": "vmess", "server": "127.0.0.1", "port": server.port(),
+            "uuid": UUID, "alterId": 0,
+        }),
+        WS,
+        true,
+    ));
+    assert_eq!(request_then_fin(&out, &target).await, ANSWER, "vmess over ws");
+}
+
+/// Serves one Trojan UDP packet on `stream`, then closes it.
+async fn trojan_one_packet(mut stream: BoxStream) -> io::Result<()> {
+    let mut head = [0u8; 59];
+    stream.read_exact(&mut head).await?;
+    assert_eq!(head[58], 3);
+    Target::read_socks(&mut stream).await?;
+    let mut crlf = [0u8; 2];
+    stream.read_exact(&mut crlf).await?;
+    let to = Target::read_socks(&mut stream).await?;
+    let len = stream.read_u16().await? as usize;
+    stream.read_exact(&mut crlf).await?;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    let mut frame = BytesMut::new();
+    to.write_socks(&mut frame);
+    frame.extend_from_slice(&(len as u16).to_be_bytes());
+    frame.extend_from_slice(b"\r\n");
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+    stream.shutdown().await
+}
+
+fn trojan_udp_node(port: u16) -> Arc<dyn Outbound> {
+    node(json!({
+        "name": "tj", "type": "trojan", "server": "127.0.0.1", "port": port,
+        "password": "p", "sni": "proxy.test", "skip-cert-verify": true, "udp": true,
+    }))
+}
+
+#[tokio::test]
+async fn trojan_udp_opens_a_new_stream_when_the_old_one_ends() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let server = serve(TLS, move |stream| {
+        count.fetch_add(1, Ordering::SeqCst);
+        trojan_one_packet(stream)
+    })
+    .await;
+    let socket = trojan_udp_node(server.port()).connect_udp().await.unwrap();
+    let to = Target::from_host_port("192.0.2.1", 53);
+    let mut buf = [0u8; 64];
+    for round in 1..=3usize {
+        let packet = format!("packet {round}");
+        socket.send_to(packet.as_bytes(), &to).await.unwrap();
+        let (n, from) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("no reply").unwrap();
+        assert_eq!((&buf[..n], &from), (packet.as_bytes(), &to), "round {round}");
+        assert_eq!(accepted.load(Ordering::SeqCst), round);
+        // Let the client see that the server closed the stream.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn trojan_udp_reports_a_server_that_went_away() {
+    // Serves a single connection, then stops listening.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tls_acceptor();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let _ = trojan_one_packet(Box::new(tls)).await;
+    });
+    let socket = trojan_udp_node(port).connect_udp().await.unwrap();
+    let to = Target::from_host_port("192.0.2.1", 53);
+    let mut buf = [0u8; 64];
+    socket.send_to(b"one", &to).await.unwrap();
+    let (n, _) = tokio::time::timeout(STEP, socket.recv_from(&mut buf)).await.expect("no reply").unwrap();
+    assert_eq!(&buf[..n], b"one");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The packet that finds the stream gone starts a new one; when that
+    // cannot be opened, the packet after it is told.
+    socket.send_to(b"two", &to).await.unwrap();
+    let work = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Err(e) = socket.send_to(b"three", &to).await {
+                return e;
+            }
+        }
+    };
+    let error = tokio::time::timeout(STEP, work).await.expect("the dead tunnel was never reported");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+}
+
+#[tokio::test]
+async fn a_domain_longer_than_255_bytes_is_refused_not_truncated() {
+    let long = Target::domain(format!("{}.example.com", "a".repeat(250)), 443);
+    let base = |kind: &str| json!({ "name": "n", "type": kind, "server": "127.0.0.1", "port": 9, "udp": true });
+    let with = |kind: &str, extra: Value| {
+        let mut config = base(kind);
+        config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        config
+    };
+    for config in [
+        with("ss", json!({ "cipher": "aes-128-gcm", "password": "p" })),
+        with("ss", json!({ "cipher": "2022-blake3-aes-128-gcm", "password": "MDEyMzQ1Njc4OWFiY2RlZg==" })),
+        with("trojan", json!({ "password": "p" })),
+        with("vless", json!({ "uuid": UUID })),
+        with("vmess", json!({ "uuid": UUID })),
+        base("socks5"),
+    ] {
+        let out = node(config);
+        // Refused before anything is dialled (nothing listens on port 9).
+        let error = out.connect_tcp(&long).await.err().expect("connected to a truncated name");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{}: {error}", out.kind());
+    }
+    let ss = node(with("ss", json!({ "cipher": "aes-128-gcm", "password": "p" })));
+    let error = ss.connect_udp().await.unwrap().send_to(b"x", &long).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}

@@ -36,6 +36,9 @@ const PORT_ECHO: u16 = 7;
 const PORT_DROP: u16 = 9;
 const PORT_SOURCE: u16 = 19;
 const PORT_REPLY_AT_EOF: u16 = 80;
+const PORT_LATE_READER: u16 = 81;
+const PORT_WRITE_AND_LEAVE: u16 = 82;
+const LEAVE_BYTES: usize = 120_000;
 const SOURCE_BYTES: usize = 150_000;
 
 // ---------------------------------------------------------------------------
@@ -91,6 +94,8 @@ struct TestHandler {
     tcp: mpsc::UnboundedSender<Session>,
     udp: mpsc::UnboundedSender<Session>,
     udp_ended: mpsc::UnboundedSender<io::ErrorKind>,
+    /// Bytes the PORT_LATE_READER handler read before end-of-stream.
+    late_read: mpsc::UnboundedSender<usize>,
 }
 
 #[async_trait]
@@ -107,6 +112,21 @@ impl InboundHandler for TestHandler {
                 // Stay until the application closes too.
                 let mut sink = Vec::new();
                 let _ = stream.read_to_end(&mut sink).await;
+            }
+            PORT_LATE_READER => {
+                // A relay whose remote side answered and closed while the
+                // upload was still backed up: it closes its write side first
+                // and only then gets round to reading.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stream.shutdown().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut upload = Vec::new();
+                let _ = stream.read_to_end(&mut upload).await;
+                let _ = self.late_read.send(upload.len());
+            }
+            PORT_WRITE_AND_LEAVE => {
+                let _ = stream.write_all(&pattern(LEAVE_BYTES)).await;
+                let _ = stream.shutdown().await;
             }
             PORT_REPLY_AT_EOF => {
                 let mut request = Vec::new();
@@ -157,24 +177,30 @@ struct Harness {
     tcp_sessions: mpsc::UnboundedReceiver<Session>,
     udp_sessions: mpsc::UnboundedReceiver<Session>,
     udp_ended: mpsc::UnboundedReceiver<io::ErrorKind>,
+    late_read: mpsc::UnboundedReceiver<usize>,
     dns: Arc<Dns>,
     cancel: CancellationToken,
     task: JoinHandle<io::Result<()>>,
 }
 
 fn harness_with(dns_hijack: bool, udp_idle: Duration) -> Harness {
+    harness_full(dns_hijack, udp_idle, Duration::from_secs(30))
+}
+
+fn harness_full(dns_hijack: bool, udp_idle: Duration, linger: Duration) -> Harness {
     let (out_tx, out) = mpsc::unbounded_channel();
     let dev = Arc::new(MemDevice { inbound: Mutex::new(VecDeque::new()), ready: Notify::new(), outbound: out_tx });
     let (tcp, tcp_sessions) = mpsc::unbounded_channel();
     let (udp, udp_sessions) = mpsc::unbounded_channel();
     let (ended, udp_ended) = mpsc::unbounded_channel();
-    let handler = Arc::new(TestHandler { tcp, udp, udp_ended: ended });
+    let (late, late_read) = mpsc::unbounded_channel();
+    let handler = Arc::new(TestHandler { tcp, udp, udp_ended: ended, late_read: late });
     let dns = Dns::new(DnsConfig::default()).unwrap();
     let cancel = CancellationToken::new();
     let cfg =
-        StackConfig { address: Ipv4Addr::new(198, 18, 0, 1), prefix: 16, mtu: 1500, dns_hijack, udp_idle };
+        StackConfig { address: Ipv4Addr::new(198, 18, 0, 1), prefix: 16, mtu: 1500, dns_hijack, udp_idle, linger };
     let task = tokio::spawn(stack::run(dev.clone(), cfg, handler, dns.clone(), cancel.clone()));
-    Harness { dev, out, tcp_sessions, udp_sessions, udp_ended, dns, cancel, task }
+    Harness { dev, out, tcp_sessions, udp_sessions, udp_ended, late_read, dns, cancel, task }
 }
 
 fn harness() -> Harness {
@@ -592,9 +618,125 @@ async fn stopping_resets_open_connections() {
     assert!(h.task.await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn upload_is_delivered_in_full_when_the_connection_closes_first() {
+    let mut h = harness();
+    let mut c = Client::new();
+    let s = c.connect(42000, remote(PORT_LATE_READER));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+    // Nine small writes in separate rounds fill the handler's queue (it is
+    // not reading yet); the rest stays in the socket's receive buffer. Then
+    // the application closes, the handler closes, and the socket is done
+    // while it still holds data.
+    let total = 9 * 1000 + 30_000;
+    for _ in 0..9 {
+        c.socket(s).send_slice(&pattern(1000)).unwrap();
+        for _ in 0..3 {
+            c.step(&mut h).await;
+        }
+    }
+    c.socket(s).send_slice(&pattern(30_000)).unwrap();
+    c.socket(s).close();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let got = loop {
+        c.step(&mut h).await;
+        if let Ok(got) = h.late_read.try_recv() {
+            break got;
+        }
+        assert!(Instant::now() < deadline, "the handler never saw end-of-stream");
+    };
+    assert_eq!(got, total, "the handler must be given everything the application sent");
+}
+
+#[tokio::test]
+async fn slow_reader_still_gets_everything_after_the_handler_has_gone() {
+    // A short linger, so that the application's pause outlasts it.
+    let mut h = harness_full(true, Duration::from_secs(60), Duration::from_millis(300));
+    let mut c = Client::new();
+    let s = c.connect(44000, remote(PORT_WRITE_AND_LEAVE));
+    // The application stops reading; its window closes with part of the
+    // data still waiting in the stack, and the handler is long gone.
+    c.until(&mut h, "receive buffer full", |c| c.socket(s).recv_queue() >= 60_000).await;
+    let paused = Instant::now();
+    while paused.elapsed() < Duration::from_millis(1200) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.step(&mut h).await; // answers window probes, reads nothing
+    }
+    let mut got = 0;
+    c.until(&mut h, "the rest and the FIN", |c| {
+        let s = c.socket(s);
+        while s.can_recv() {
+            s.recv(|chunk| {
+                got += chunk.len();
+                (chunk.len(), ())
+            })
+            .unwrap();
+        }
+        !s.may_recv()
+    })
+    .await;
+    assert_eq!(got, LEAVE_BYTES);
+    assert_eq!(c.socket(s).state(), tcp::State::CloseWait, "ended by FIN, not by a reset");
+
+    // With nothing left to send, an application that never closes its side
+    // is reset once the linger has passed.
+    c.until(&mut h, "reset after the linger", |c| c.socket(s).state() == tcp::State::Closed).await;
+}
+
+#[tokio::test]
+async fn half_open_flood_does_not_lock_other_connections_out() {
+    let mut h = harness();
+    // One program opens as many connections as the table holds and completes none.
+    for i in 0..4096u32 {
+        let src = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 77), 10000 + i as u16);
+        h.dev.inject(tcp_packet(src, remote(PORT_DROP), TcpControl::Syn, 1, None));
+    }
+    // Another one then connects as usual.
+    let src = SocketAddrV4::new(APP, 51000);
+    let dst = remote(PORT_ECHO);
+    h.dev.inject(tcp_packet(src, dst, TcpControl::Syn, 1000, None));
+    let reply = loop {
+        let p = h.next_out().await;
+        let ip = Ipv4Packet::new_checked(&p[..]).unwrap();
+        if ip.dst_addr() == APP {
+            break p;
+        }
+    };
+    let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(tcp.syn() && tcp.ack() && !tcp.rst(), "the connection must be accepted, not reset");
+    h.dev.inject(tcp_packet(src, dst, TcpControl::None, 1001, Some(tcp.seq_number().0.wrapping_add(1))));
+    let session = tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
+    assert_eq!(session.source, SocketAddr::V4(src));
+}
+
 // ---------------------------------------------------------------------------
 // UDP, DNS, ICMP, noise
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn udp_flood_does_not_lock_other_sockets_out() {
+    let mut h = harness();
+    let dst = SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 9999);
+    // One program uses as many sockets as the table holds.
+    for i in 0..4096u32 {
+        let src = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 77), 10000 + i as u16);
+        h.dev.inject(udp_packet(src, dst, b"flood"));
+    }
+    // Another socket still gets an association of its own.
+    let src = SocketAddrV4::new(APP, 5000);
+    h.dev.inject(udp_packet(src, dst, b"hello"));
+    loop {
+        let (_, to, payload) = check_udp(&h.next_out().await);
+        if to == src {
+            assert_eq!(payload, b"hello");
+            break;
+        }
+    }
+    // The quietest association made room for it.
+    let ended = tokio::time::timeout(Duration::from_secs(3), h.udp_ended.recv()).await.unwrap().unwrap();
+    assert_eq!(ended, io::ErrorKind::BrokenPipe);
+}
 
 #[tokio::test]
 async fn udp_association_per_source_socket() {

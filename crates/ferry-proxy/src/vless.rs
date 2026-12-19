@@ -17,8 +17,8 @@ use serde::Deserialize;
 
 use crate::crypto::parse_uuid;
 use crate::framed::{Codec, Decoded, FramedStream};
-use crate::transport::{invalid, options, unsupported, StreamOpts, Transport};
-use crate::udp::PerTargetDatagram;
+use crate::transport::{check_target, invalid, options, unsupported, StreamOpts, Transport};
+use crate::udp::{Connecting, PerTargetDatagram};
 
 const CMD_TCP: u8 = 1;
 const CMD_UDP: u8 = 2;
@@ -50,6 +50,7 @@ pub fn build(cfg: &ProxyConfig, dialer: Dialer) -> io::Result<Arc<dyn Outbound>>
 }
 
 /// Appends `port | atyp | addr` in the V2Ray form (1 = IPv4, 2 = domain, 3 = IPv6).
+/// Callers have checked the target with `check_target`, so a domain fits.
 pub(crate) fn write_v2ray_addr(target: &Target, dst: &mut BytesMut) {
     dst.put_u16(target.port);
     match &target.host {
@@ -162,6 +163,7 @@ impl Outbound for Vless {
     }
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
         let stream = self.transport.connect().await?;
         Ok(Box::new(FramedStream::new(stream, VlessCodec::new(&self.uuid, CMD_TCP, target))))
     }
@@ -177,7 +179,7 @@ impl Outbound for Vless {
             Box::pin(async move {
                 let stream = transport.connect().await?;
                 Ok(Box::new(FramedStream::new(stream, VlessCodec::new(&uuid, CMD_UDP, &target))) as BoxStream)
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<BoxStream>> + Send>>
+            }) as Connecting
         };
         Ok(Box::new(PerTargetDatagram::new(Box::new(connect), true)))
     }

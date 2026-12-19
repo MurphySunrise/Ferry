@@ -11,14 +11,20 @@ Ferry 代理内核
 用法：
   ferry run [--dir <数据目录>] [--api <地址:端口>]   启动内核
             [--exit-with-parent]                    标准输入关闭时退出（由界面启动时使用）
-  ferry service install --dir <数据目录>            安装 TUN 所需的系统服务（需要管理员权限）
+            [--owner-uid <用户编号>]                以管理员权限运行时，把接口密钥交给这个用户
+  ferry service install --uid <用户编号>            安装 TUN 所需的系统服务（需要管理员权限）
   ferry service uninstall                           卸载系统服务（需要管理员权限）
   ferry sysproxy clear --port <端口>                系统代理若仍指向本机这个端口，就把它关掉
   ferry --version
 
-数据目录默认是 ~/Library/Application Support/Ferry，控制接口默认监听 127.0.0.1:9790。";
+数据目录默认是 ~/Library/Application Support/Ferry，控制接口默认监听 127.0.0.1:9790。
+系统服务使用自己的数据目录 /Library/Application Support/Ferry，只有管理员能写。";
 
 fn default_dir() -> PathBuf {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from(service::DATA_DIR);
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     home.join("Library/Application Support/Ferry")
 }
@@ -49,16 +55,22 @@ fn main() -> ExitCode {
             None => false,
         };
         let port = take_option(&mut args, "--port")?;
+        let parse_uid = |v: Option<String>, flag: &str| -> Result<Option<u32>, String> {
+            v.map(|s| s.parse::<u32>().map_err(|_| format!("{flag} 后面要跟一个用户编号（数字）"))).transpose()
+        };
+        let owner_uid = parse_uid(take_option(&mut args, "--owner-uid")?, "--owner-uid")?;
+        let uid = parse_uid(take_option(&mut args, "--uid")?, "--uid")?;
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         match words.as_slice() {
             ["run"] => run(
                 dir.unwrap_or_else(default_dir),
                 api.unwrap_or_else(|| DEFAULT_API_ADDR.to_string()),
                 exit_with_parent,
+                owner_uid,
             ),
             ["service", "install"] => {
-                let dir = dir.ok_or("service install 需要 --dir <数据目录>")?;
-                service::install(&dir).map_err(|e| format!("{e:#}"))
+                let uid = uid.ok_or("service install 需要 --uid <用户编号>")?;
+                service::install(uid).map_err(|e| format!("{e:#}"))
             }
             ["service", "uninstall"] => service::uninstall().map_err(|e| format!("{e:#}")),
             ["sysproxy", "clear"] => {
@@ -107,7 +119,35 @@ fn clear_sysproxy(port: u16) -> Result<(), String> {
     })
 }
 
-fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool) -> Result<(), String> {
+/// Raises the limit on open files as far as the system allows. A program
+/// started from the desktop gets a soft limit of 256, and every proxied
+/// connection needs two sockets, so the default runs out at about 120
+/// concurrent connections. Returns the limit now in force.
+fn raise_open_file_limit() -> u64 {
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed in.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return 0;
+        }
+        // macOS reports an "unlimited" hard limit but refuses values above
+        // the per-process maximum, so try downwards from a generous target.
+        for target in [65_536u64, 32_768, 10_240, 4_096] {
+            let wanted = target.min(limit.rlim_max);
+            if wanted <= limit.rlim_cur {
+                break;
+            }
+            let raised = libc::rlimit { rlim_cur: wanted, rlim_max: limit.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return wanted;
+            }
+        }
+        limit.rlim_cur
+    }
+}
+
+fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool, owner_uid: Option<u32>) -> Result<(), String> {
+    let open_files = raise_open_file_limit();
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -123,8 +163,11 @@ fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool) -> Result<(), Str
 
         let logs = LogBus::new();
         logs.install();
-        let core = Core::start(dir, logs).await.map_err(|e| format!("启动失败：{e:#}"))?;
+        let core = Core::start(dir, logs, owner_uid).await.map_err(|e| format!("启动失败：{e:#}"))?;
         tracing::info!("控制接口已监听 {api_addr}");
+        if open_files > 0 && open_files < 4096 {
+            tracing::warn!("系统只允许同时打开 {open_files} 个文件，并发连接多时可能不够");
+        }
         let server = api::serve(core.clone(), listener);
 
         if exit_with_parent {

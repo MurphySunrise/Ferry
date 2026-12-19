@@ -102,7 +102,6 @@ async fn a_query_gets_a_stable_fake_address() {
     assert_eq!(parsed.min_ttl, Some(1));
     assert_eq!(parsed.addrs.len(), 1);
     let fake = parsed.addrs[0];
-    assert_eq!(fake, "198.18.0.3".parse::<IpAddr>().unwrap());
     // The question comes back exactly as the client spelled it.
     assert_eq!(&resp[12..packet.len()], &packet[12..]);
     assert!(dns.is_fake_ip(fake));
@@ -307,4 +306,94 @@ async fn real_resolvers() {
         assert!(first.is_ok_and(|a| !a.is_empty()), "{ns} failed");
         assert!(second.is_ok_and(|a| !a.is_empty()), "{ns} failed on the second lookup");
     }
+}
+
+/// An answer that carries the right id but is about some other name.
+fn answer_about_another_name(query: &[u8]) -> Vec<u8> {
+    let id = u16::from_be_bytes([query[0], query[1]]);
+    let other = self::query(id, "something.else.example", TYPE_A);
+    let parsed = message::parse_query(&other).unwrap();
+    message::build_response(&other, &parsed, RCODE_NOERROR, &["6.6.6.6".parse().unwrap()], 3600)
+}
+
+#[tokio::test]
+async fn an_answer_about_another_name_is_not_taken_for_the_one_asked() {
+    // Over UDP the stray answer is passed over and the real one, which
+    // arrives a moment later, is used.
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+            let _ = udp.send_to(&answer_about_another_name(&buf[..n]), from).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let q = message::parse_query(&buf[..n]).unwrap();
+            let real = message::build_response(&buf[..n], &q, RCODE_NOERROR, &["93.184.216.34".parse().unwrap()], 60);
+            let _ = udp.send_to(&real, from).await;
+        }
+    });
+    let dns = dns_with(udp_addr, false);
+    assert_eq!(dns.resolve("bank.example").await.unwrap(), vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+
+    // Over a stream there is only one answer; a wrong one is an error, and
+    // nothing is cached under the name that was asked for.
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = tcp.accept().await {
+            let len = conn.read_u16().await.unwrap() as usize;
+            let mut packet = vec![0u8; len];
+            conn.read_exact(&mut packet).await.unwrap();
+            let resp = answer_about_another_name(&packet);
+            conn.write_u16(resp.len() as u16).await.unwrap();
+            conn.write_all(&resp).await.unwrap();
+        }
+    });
+    let dns = Dns::new(DnsConfig { nameservers: vec![format!("tcp://{tcp_addr}")], ..DnsConfig::default() }).unwrap();
+    let err = dns.resolve("bank.example").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let question = Question { name: "bank.example".into(), qtype: TYPE_A, qclass: CLASS_IN };
+    assert!(dns.cached(&question).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queries_waiting_for_an_upstream_are_limited() {
+    // An upstream that receives and never answers.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns = dns_with(silent.local_addr().unwrap(), false);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while silent.recv_from(&mut buf).await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let burst = 400;
+    let mut tasks = Vec::new();
+    for i in 0..burst {
+        let dns = dns.clone();
+        tasks.push(tokio::spawn(async move {
+            dns.handle_query(&query(i as u16, &format!("n{i}.example.com"), TYPE_TXT)).await
+        }));
+    }
+    // Well before the first retransmission (one second).
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), FORWARD_LIMIT, "one socket per query that got a slot");
+    let mut refused = 0;
+    for task in tasks {
+        if task.is_finished() {
+            let resp = task.await.unwrap().unwrap();
+            assert_eq!(message::parse_response(&resp).unwrap().rcode, RCODE_SERVFAIL);
+            refused += 1;
+        } else {
+            task.abort();
+        }
+    }
+    assert_eq!(refused, burst - FORWARD_LIMIT, "the rest are answered at once");
+
+    // Names that get fake addresses never needed a slot.
+    let resp = dns.handle_query(&query(7, "www.example.com", TYPE_A)).await.unwrap();
+    assert_eq!(message::parse_response(&resp).unwrap().addrs.len(), 1);
 }

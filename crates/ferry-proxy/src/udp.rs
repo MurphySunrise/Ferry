@@ -1,111 +1,194 @@
 //! Building blocks for UDP carried over a stream (Trojan, VLESS, VMess).
 //!
-//! Reading and writing happen in background tasks that talk to the
-//! `OutboundDatagram` through channels. That keeps `send_to` and `recv_from`
-//! cancel-safe: dropping one of those futures half-way can never leave a
-//! partial frame on the stream.
+//! Each tunnelled stream is a [`Link`]: one background task that opens the
+//! stream, then writes queued frames and reads packets until the stream ends,
+//! fails, or has carried nothing in either direction for [`STREAM_IDLE`].
+//! `send_to` only queues, so it never waits for the network and dropping it
+//! half-way can never leave a partial frame on the stream. A link that has
+//! ended is replaced by the next packet sent through it.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use ferry_common::{BoxStream, OutboundDatagram, Target};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
-/// A tunnelled UDP stream with no traffic for this long is closed.
+use crate::transport::check_target;
+
+/// A tunnelled UDP stream with no traffic in either direction for this long is closed.
 pub const STREAM_IDLE: Duration = Duration::from_secs(120);
 const QUEUE: usize = 128;
 /// Most streams one association may hold open (one per destination).
 const MAX_STREAMS: usize = 64;
 
-pub type Inbox = mpsc::Sender<io::Result<(Bytes, Target)>>;
+pub type Inbox = mpsc::Sender<(Bytes, Target)>;
+pub type Connecting = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>>;
 
-/// Aborts its tasks when dropped.
-pub struct Tasks(pub Vec<AbortHandle>);
+/// How packets coming back on a stream are framed.
+pub enum Incoming {
+    /// `u16 length | payload`, all from this address (VLESS, VMess).
+    LenPrefixed(Target),
+    /// `address | u16 length | CRLF | payload` (Trojan).
+    Addressed,
+}
 
-impl Drop for Tasks {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+/// When a stream last carried a packet, in either direction.
+struct Activity(Mutex<Instant>);
+
+impl Activity {
+    fn touch(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+
+    /// Returns once nothing has been sent or received for `STREAM_IDLE`.
+    async fn idle(&self) {
+        loop {
+            let deadline = *self.0.lock().unwrap() + STREAM_IDLE;
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
         }
     }
 }
 
-/// Writes every queued frame to `writer`, one `write_all` per frame.
-pub fn spawn_writer<W>(mut writer: W, mut frames: mpsc::Receiver<Bytes>) -> AbortHandle
+/// Writes every queued frame, one `write_all` per frame.
+async fn write_frames<W>(mut writer: W, mut frames: mpsc::Receiver<Bytes>, active: &Activity) -> io::Result<()>
 where
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
 {
-    tokio::spawn(async move {
-        while let Ok(Some(frame)) = tokio::time::timeout(STREAM_IDLE, frames.recv()).await {
-            if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    })
-    .abort_handle()
+    while let Some(frame) = frames.recv().await {
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        active.touch();
+    }
+    Ok(())
 }
 
-/// Reads `u16 length | payload` packets, all attributed to `from`.
-pub fn spawn_len_prefixed_reader<R>(mut reader: R, from: Target, inbox: Inbox) -> AbortHandle
+async fn read_packets<R>(mut reader: R, incoming: Incoming, inbox: Inbox, active: &Activity) -> io::Result<()>
 where
-    R: AsyncRead + Unpin + Send + 'static,
+    R: AsyncRead + Unpin,
 {
-    tokio::spawn(async move {
-        loop {
-            let packet = async {
-                let len = reader.read_u16().await? as usize;
-                let mut payload = BytesMut::zeroed(len);
-                reader.read_exact(&mut payload).await?;
-                Ok::<_, io::Error>(payload.freeze())
-            };
-            match tokio::time::timeout(STREAM_IDLE, packet).await {
-                Ok(Ok(payload)) => {
-                    if inbox.send(Ok((payload, from.clone()))).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+    loop {
+        let from = match &incoming {
+            Incoming::LenPrefixed(from) => from.clone(),
+            Incoming::Addressed => Target::read_socks(&mut reader).await?,
+        };
+        let len = reader.read_u16().await? as usize;
+        if matches!(incoming, Incoming::Addressed) {
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await?;
         }
-    })
-    .abort_handle()
+        let mut payload = BytesMut::zeroed(len);
+        reader.read_exact(&mut payload).await?;
+        active.touch();
+        if inbox.send((payload.freeze(), from)).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// One tunnelled stream and the task that serves it. Dropping it closes the stream.
+pub struct Link {
+    frames: mpsc::Sender<Bytes>,
+    /// Why the stream could not be opened, if it could not.
+    failure: Arc<Mutex<Option<io::Error>>>,
+    task: AbortHandle,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Link {
+    /// Opens the stream in the background and queues `first` in front of
+    /// everything else. Both directions stop as soon as either one does, so a
+    /// link is never half alive.
+    pub fn open(connecting: Connecting, first: Bytes, incoming: Incoming, inbox: Inbox) -> Self {
+        let (frames, queue) = mpsc::channel(QUEUE);
+        let _ = frames.try_send(first);
+        let failure = Arc::new(Mutex::new(None));
+        let report = failure.clone();
+        let task = tokio::spawn(async move {
+            let stream = match connecting.await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    *report.lock().unwrap() = Some(e);
+                    return;
+                }
+            };
+            let (reader, writer) = tokio::io::split(stream);
+            let active = Activity(Mutex::new(Instant::now()));
+            tokio::select! {
+                _ = write_frames(writer, queue, &active) => {}
+                _ = read_packets(reader, incoming, inbox, &active) => {}
+                _ = active.idle() => {}
+            }
+        })
+        .abort_handle();
+        Self { frames, failure, task }
+    }
+
+    /// Queues a frame; false if the link has ended. A full queue drops the
+    /// frame, as a congested UDP path would.
+    pub fn send(&self, frame: Bytes) -> bool {
+        !matches!(self.frames.try_send(frame), Err(mpsc::error::TrySendError::Closed(_)))
+    }
+
+    /// The error that kept an ended link from ever opening its stream; the
+    /// packets queued on it were lost.
+    pub fn take_failure(&self) -> Option<io::Error> {
+        self.failure.lock().unwrap().take()
+    }
 }
 
 /// Copies a queued packet into the caller's buffer, truncating if needed.
 pub async fn recv_into(
-    inbox: &Mutex<mpsc::Receiver<io::Result<(Bytes, Target)>>>,
+    inbox: &tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
     buf: &mut [u8],
 ) -> io::Result<(usize, Target)> {
     let mut inbox = inbox.lock().await;
     match inbox.recv().await {
-        Some(Ok((data, from))) => {
+        Some((data, from)) => {
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             Ok((n, from))
         }
-        Some(Err(e)) => Err(e),
         None => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "UDP tunnel closed")),
     }
 }
 
-pub type Connect = Box<dyn Fn(Target) -> Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send>> + Send + Sync>;
-
-struct Conn {
-    frames: mpsc::Sender<Bytes>,
-    _tasks: Tasks,
-}
+pub type Connect = Box<dyn Fn(Target) -> Connecting + Send + Sync>;
 
 struct Conns {
-    by_target: HashMap<Target, Conn>,
+    by_target: HashMap<Target, Link>,
+    /// Least recently used first.
     order: VecDeque<Target>,
+}
+
+impl Conns {
+    fn forget(&mut self, target: &Target) {
+        self.by_target.remove(target);
+        self.order.retain(|t| t != target);
+    }
+
+    fn used(&mut self, target: &Target) {
+        if self.order.back() != Some(target) {
+            self.order.retain(|t| t != target);
+            self.order.push_back(target.clone());
+        }
+    }
 }
 
 /// UDP for protocols whose UDP stream is bound to a single destination
@@ -119,7 +202,7 @@ pub struct PerTargetDatagram {
     len_prefix: bool,
     conns: Mutex<Conns>,
     inbox_tx: Inbox,
-    inbox: Mutex<mpsc::Receiver<io::Result<(Bytes, Target)>>>,
+    inbox: tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
 }
 
 impl PerTargetDatagram {
@@ -130,7 +213,7 @@ impl PerTargetDatagram {
             len_prefix,
             conns: Mutex::new(Conns { by_target: HashMap::new(), order: VecDeque::new() }),
             inbox_tx,
-            inbox: Mutex::new(inbox),
+            inbox: tokio::sync::Mutex::new(inbox),
         }
     }
 }
@@ -138,6 +221,7 @@ impl PerTargetDatagram {
 #[async_trait]
 impl OutboundDatagram for PerTargetDatagram {
     async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+        check_target(target)?;
         if data.len() > u16::MAX as usize - 64 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"));
         }
@@ -146,39 +230,226 @@ impl OutboundDatagram for PerTargetDatagram {
             frame.put_u16(data.len() as u16);
         }
         frame.put_slice(data);
-        let mut frame = frame.freeze();
+        let frame = frame.freeze();
 
-        let mut conns = self.conns.lock().await;
-        if let Some(conn) = conns.by_target.get(target) {
-            match conn.frames.try_send(frame) {
-                // A full queue drops the packet, as a congested UDP path would.
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
-                Err(mpsc::error::TrySendError::Closed(returned)) => {
-                    frame = returned;
-                    conns.by_target.remove(target);
-                    conns.order.retain(|t| t != target);
-                }
+        let mut conns = self.conns.lock().unwrap();
+        if let Some(link) = conns.by_target.get(target) {
+            if link.send(frame.clone()) {
+                conns.used(target);
+                return Ok(());
+            }
+            let failure = link.take_failure();
+            conns.forget(target);
+            // The stream never opened, so what was queued on it is gone: say
+            // so, and let the next packet try again.
+            if let Some(e) = failure {
+                return Err(e);
             }
         }
-        let stream = (self.connect)(target.clone()).await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let (frames, queue) = mpsc::channel(QUEUE);
-        let _ = frames.try_send(frame);
-        let tasks = Tasks(vec![
-            spawn_writer(writer, queue),
-            spawn_len_prefixed_reader(reader, target.clone(), self.inbox_tx.clone()),
-        ]);
         if conns.order.len() >= MAX_STREAMS {
-            if let Some(oldest) = conns.order.pop_front() {
-                conns.by_target.remove(&oldest);
+            if let Some(idlest) = conns.order.pop_front() {
+                conns.by_target.remove(&idlest);
             }
         }
+        let link = Link::open(
+            (self.connect)(target.clone()),
+            frame,
+            Incoming::LenPrefixed(target.clone()),
+            self.inbox_tx.clone(),
+        );
         conns.order.push_back(target.clone());
-        conns.by_target.insert(target.clone(), Conn { frames, _tasks: tasks });
+        conns.by_target.insert(target.clone(), link);
         Ok(())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
         recv_into(&self.inbox, buf).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::DuplexStream;
+
+    /// What the far end of a tunnelled stream sees: the destination and the stream.
+    type ServerSide = (Target, DuplexStream);
+
+    /// A datagram whose streams are in-memory pipes. Streams to `slow_port`
+    /// take `delay` to open; streams to port 9 fail to open.
+    fn datagram(slow: Option<(u16, Duration)>) -> (PerTargetDatagram, mpsc::UnboundedReceiver<ServerSide>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        let connect = move |target: Target| {
+            let (tx, count) = (tx.clone(), count.clone());
+            Box::pin(async move {
+                if let Some((port, delay)) = slow {
+                    if target.port == port {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                if target.port == 9 {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "no server"));
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let (ours, theirs) = tokio::io::duplex(1 << 16);
+                let _ = tx.send((target, theirs));
+                Ok(Box::new(ours) as BoxStream)
+            }) as Connecting
+        };
+        (PerTargetDatagram::new(Box::new(connect), true), rx, opened)
+    }
+
+    async fn read_packet(stream: &mut DuplexStream) -> io::Result<Vec<u8>> {
+        let len = stream.read_u16().await? as usize;
+        let mut packet = vec![0u8; len];
+        stream.read_exact(&mut packet).await?;
+        Ok(packet)
+    }
+
+    async fn write_packet(stream: &mut DuplexStream, packet: &[u8]) {
+        stream.write_all(&(packet.len() as u16).to_be_bytes()).await.unwrap();
+        stream.write_all(packet).await.unwrap();
+    }
+
+    /// True if the client has closed the stream. Discards unread packets.
+    async fn closed(stream: &mut DuplexStream) -> bool {
+        let mut sink = [0u8; 256];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(1), stream.read(&mut sink)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return true,
+                Ok(Ok(_)) => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn target(port: u16) -> Target {
+        Target::from_host_port("10.0.0.1", port)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_after_two_quiet_minutes_still_arrives_while_the_client_keeps_sending() {
+        let (dg, mut servers, opened) = datagram(None);
+        dg.send_to(b"hello", &target(5000)).await.unwrap();
+        let (_, mut server) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut server).await.unwrap(), b"hello");
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(26)).await;
+            dg.send_to(b"keepalive", &target(5000)).await.unwrap();
+            assert_eq!(read_packet(&mut server).await.unwrap(), b"keepalive");
+        }
+        // 156 s without a single packet from the server.
+        write_packet(&mut server, b"late reply").await;
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(1), dg.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!((&buf[..n], from), (&b"late reply"[..], target(5000)));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receive_only_flow_is_not_cut_and_a_silent_stream_is_closed() {
+        let (dg, mut servers, opened) = datagram(None);
+        dg.send_to(b"subscribe", &target(5000)).await.unwrap();
+        let (_, mut server) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut server).await.unwrap(), b"subscribe");
+        let mut buf = [0u8; 64];
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(!closed(&mut server).await, "the client closed a stream that is still receiving");
+            write_packet(&mut server, b"tick").await;
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), dg.recv_from(&mut buf)).await.unwrap().unwrap();
+            assert_eq!(&buf[..n], b"tick");
+        }
+        // Nothing either way: the stream goes after STREAM_IDLE, and the next
+        // packet opens a new one.
+        tokio::time::sleep(STREAM_IDLE + Duration::from_secs(1)).await;
+        assert!(closed(&mut server).await);
+        dg.send_to(b"again", &target(5000)).await.unwrap();
+        let (_, mut server) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut server).await.unwrap(), b"again");
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_the_server_closed_is_replaced_by_the_next_packet() {
+        let (dg, mut servers, _) = datagram(None);
+        dg.send_to(b"one", &target(5000)).await.unwrap();
+        let (_, mut server) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut server).await.unwrap(), b"one");
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        dg.send_to(b"two", &target(5000)).await.unwrap();
+        let (_, mut server) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut server).await.unwrap(), b"two");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_stream_does_not_hold_up_other_destinations() {
+        let (dg, mut servers, _) = datagram(Some((6000, Duration::from_secs(7))));
+        dg.send_to(b"a0", &target(5000)).await.unwrap();
+        let (_, mut fast) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut fast).await.unwrap(), b"a0");
+
+        let start = Instant::now();
+        dg.send_to(b"b0", &target(6000)).await.unwrap();
+        dg.send_to(b"a1", &target(5000)).await.unwrap();
+        dg.send_to(b"b1", &target(6000)).await.unwrap();
+        assert_eq!(read_packet(&mut fast).await.unwrap(), b"a1");
+        assert!(start.elapsed() < Duration::from_millis(100), "send_to waited for a connect");
+
+        // The packets sent meanwhile go out, in order, once the stream is open.
+        let (to, mut slow) = servers.recv().await.unwrap();
+        assert_eq!(to, target(6000));
+        assert_eq!(read_packet(&mut slow).await.unwrap(), b"b0");
+        assert_eq!(read_packet(&mut slow).await.unwrap(), b"b1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_cannot_open_is_reported_and_retried() {
+        let (dg, _servers, _) = datagram(None);
+        // The first packet only starts the attempt.
+        dg.send_to(b"lost", &target(9)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let error = dg.send_to(b"x", &target(9)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        // The failure is reported once; the packet after it tries again.
+        dg.send_to(b"retry", &target(9)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(dg.send_to(b"x", &target(9)).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_in_use_survives_when_the_limit_is_reached() {
+        let (dg, mut servers, opened) = datagram(None);
+        dg.send_to(b"busy", &target(5000)).await.unwrap();
+        let (_, mut busy) = servers.recv().await.unwrap();
+        assert_eq!(read_packet(&mut busy).await.unwrap(), b"busy");
+        let (_, mut first_other) = {
+            dg.send_to(b"x", &target(7000)).await.unwrap();
+            servers.recv().await.unwrap()
+        };
+        for i in 1..MAX_STREAMS as u16 {
+            dg.send_to(b"busy", &target(5000)).await.unwrap();
+            assert_eq!(read_packet(&mut busy).await.unwrap(), b"busy");
+            dg.send_to(b"x", &target(7000 + i)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // 65 destinations: the one dropped is the one unused for longest.
+        assert!(!closed(&mut busy).await, "the busy stream was evicted");
+        assert!(closed(&mut first_other).await);
+        dg.send_to(b"busy", &target(5000)).await.unwrap();
+        assert_eq!(read_packet(&mut busy).await.unwrap(), b"busy");
+        assert_eq!(opened.load(Ordering::SeqCst), MAX_STREAMS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_domain_too_long_for_the_wire_is_refused() {
+        let (dg, _servers, opened) = datagram(None);
+        let error = dg.send_to(b"x", &Target::domain("a".repeat(256), 53)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 }

@@ -15,7 +15,7 @@ use tokio::net::UdpSocket;
 
 use crate::crypto::{evp_bytes_to_key, fast_random, hkdf_sha1, random_bytes, AeadKey, AeadKind, NonceCounter, TAG_LEN};
 use crate::framed::{Codec, Decoded, FramedStream};
-use crate::transport::{invalid, options, unsupported, Transport};
+use crate::transport::{check_target, invalid, options, unsupported, Transport};
 
 /// Largest payload of one classic AEAD chunk.
 const MAX_CHUNK: usize = 0x3FFF;
@@ -127,6 +127,7 @@ impl Outbound for Shadowsocks {
     }
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
         let stream = self.transport.connect().await?;
         Ok(match self.edition {
             Edition::Classic => Box::new(FramedStream::new(stream, ClassicCodec::new(self.kind, self.key.clone(), target))),
@@ -284,6 +285,7 @@ struct ClassicDatagram {
 impl OutboundDatagram for ClassicDatagram {
     async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
         // salt | sealed(address | payload), fresh subkey per packet, zero nonce.
+        check_target(target)?;
         let salt_len = self.kind.key_len();
         let mut packet = BytesMut::with_capacity(salt_len + target.socks_len() + data.len() + TAG_LEN);
         packet.resize(salt_len, 0);

@@ -4,6 +4,13 @@
 //! HTTP API on 127.0.0.1:9790. It may already be running as the root service;
 //! in that case this app only talks to it. Otherwise the app starts it as a
 //! child and stops it again on quit.
+//!
+//! The two modes keep separate data. The child uses the user's own data
+//! directory. The service uses a directory only root can write to (a root
+//! process must not work in a directory other programs can tamper with), and
+//! from there this app can read just the API secret and the saved settings.
+//! Subscriptions are carried over through the API when the service is
+//! installed.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -14,6 +21,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const DEFAULT_API: &str = "127.0.0.1:9790";
+/// Where the root service keeps its data, and the file that says it is installed.
+const SERVICE_DIR: &str = "/Library/Application Support/Ferry";
+const SERVICE_PLIST: &str = "/Library/LaunchDaemons/com.ferry.core.plist";
+
+fn service_installed() -> bool {
+    std::path::Path::new(SERVICE_PLIST).exists()
+}
 const QUICK: Duration = Duration::from_millis(800);
 /// Turning TUN on creates a device and rewrites routes; give it room.
 pub const SLOW: Duration = Duration::from_secs(15);
@@ -67,7 +81,8 @@ impl Core {
             .unwrap_or_else(|| DEFAULT_API.parse().expect("default API address"));
         // Before the core has answered once, go by what it last saved. This
         // covers a core that crashed with the proxy on and now cannot start.
-        let saved: serde_json::Value = std::fs::read(data_dir.join("settings.json"))
+        let settings_dir = if service_installed() { PathBuf::from(SERVICE_DIR) } else { data_dir.clone() };
+        let saved: serde_json::Value = std::fs::read(settings_dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -93,10 +108,20 @@ impl Core {
         self.candidates.iter().find(|p| p.is_file()).cloned()
     }
 
-    /// The API secret the core wrote to `<data_dir>/secret`; empty until the
-    /// core has started once.
+    /// The directory of whichever core is in charge: the service's when it is
+    /// installed, otherwise the user's.
+    pub fn active_dir(&self) -> PathBuf {
+        if service_installed() {
+            PathBuf::from(SERVICE_DIR)
+        } else {
+            self.data_dir.clone()
+        }
+    }
+
+    /// The API secret the core in charge wrote to its `secret` file; empty
+    /// until that core has started once.
     pub fn secret(&self) -> String {
-        std::fs::read_to_string(self.data_dir.join("secret"))
+        std::fs::read_to_string(self.active_dir().join("secret"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     }
@@ -126,6 +151,12 @@ impl Core {
         if self.answering() {
             self.failures.store(0, Ordering::SeqCst);
             *self.error.lock().unwrap() = None;
+            return;
+        }
+        if service_installed() {
+            // launchd keeps the service running; starting a child as well
+            // would only fight it for the port and use the wrong data.
+            *self.error.lock().unwrap() = Some("系统服务已安装但没有响应，可在设置里卸载后重新安装".into());
             return;
         }
         let mut guard = self.child.lock().unwrap();
@@ -252,11 +283,11 @@ impl Core {
     pub fn service(&self, install: bool) -> Result<(), String> {
         let bin = self.binary().ok_or_else(|| "找不到内核程序 ferry".to_string())?;
         let command = if install {
-            format!(
-                "{} service install --dir {}",
-                sh_quote(&bin.to_string_lossy()),
-                sh_quote(&self.data_dir.to_string_lossy())
-            )
+            // The service hands its API secret to this user.
+            use std::os::unix::fs::MetadataExt;
+            std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+            let uid = std::fs::metadata(&self.data_dir).map_err(|e| e.to_string())?.uid();
+            format!("{} service install --uid {uid}", sh_quote(&bin.to_string_lossy()))
         } else {
             format!("{} service uninstall", sh_quote(&bin.to_string_lossy()))
         };
@@ -289,9 +320,69 @@ impl Core {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
+        if result.is_ok() && install {
+            if let Err(e) = self.carry_over_to_service() {
+                eprintln!("could not carry subscriptions over to the service: {e}");
+            }
+        }
         self.busy.store(false, Ordering::SeqCst);
         self.retry();
         result
+    }
+
+    /// Gives a freshly installed service the user's subscriptions, port and
+    /// mode, through its API. Does nothing if the service already has
+    /// subscriptions (a reinstall).
+    #[cfg(target_os = "macos")]
+    fn carry_over_to_service(&self) -> Result<(), String> {
+        use serde_json::{json, Value};
+        let call = |method: &str, path: &str, body: Option<&Value>| -> Result<Value, String> {
+            let text = body.map(Value::to_string);
+            let (status, reply) = self.http(method, path, text.as_deref(), SLOW).map_err(|e| e.to_string())?;
+            if status >= 300 {
+                return Err(format!("{method} {path} -> {status}: {reply}"));
+            }
+            Ok(serde_json::from_str(&reply).unwrap_or(Value::Null))
+        };
+        if call("GET", "/ferry/profiles", None)?.as_array().is_some_and(|list| !list.is_empty()) {
+            return Ok(());
+        }
+        let read_json = |path: PathBuf| -> Value {
+            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+        };
+        let settings = read_json(self.data_dir.join("settings.json"));
+        let index = read_json(self.data_dir.join("profiles").join("index.json"));
+        let was_active = settings["activeProfile"].as_str().unwrap_or_default();
+
+        let mut activate = None;
+        for meta in index.as_array().into_iter().flatten() {
+            let Some(id) = meta["id"].as_str().filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric())) else {
+                continue;
+            };
+            let Ok(content) = std::fs::read_to_string(self.data_dir.join("profiles").join(format!("{id}.yaml"))) else {
+                continue;
+            };
+            let body = json!({ "name": meta["name"], "url": meta["url"], "content": content });
+            match call("POST", "/ferry/profiles", Some(&body)) {
+                Ok(created) if id == was_active => activate = created["id"].as_str().map(String::from),
+                Ok(_) => {}
+                Err(e) => eprintln!("subscription {id} was not carried over: {e}"),
+            }
+        }
+        if let Some(id) = activate {
+            call("PUT", &format!("/ferry/profiles/{id}/activate"), None)?;
+        }
+        let mut configs = serde_json::Map::new();
+        if let Some(port) = settings["mixedPort"].as_u64().filter(|p| *p != 7890) {
+            configs.insert("mixed-port".into(), json!(port));
+        }
+        if let Some(mode) = settings["mode"].as_str().filter(|m| *m != "rule") {
+            configs.insert("mode".into(), json!(mode));
+        }
+        if !configs.is_empty() {
+            call("PATCH", "/configs", Some(&Value::Object(configs)))?;
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]

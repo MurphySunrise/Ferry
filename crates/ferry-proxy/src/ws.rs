@@ -237,9 +237,10 @@ impl Codec for WsCodec {
         }
     }
 
-    fn encode_close(&mut self, dst: &mut BytesMut) {
-        // Status 1000, normal closure.
-        write_frame(0x8, &1000u16.to_be_bytes(), dst);
+    /// A Close frame ends both directions, and so does closing the stream
+    /// underneath, so a WebSocket cannot be shut down for writing only.
+    fn half_close(&self) -> bool {
+        false
     }
 }
 
@@ -287,6 +288,63 @@ mod tests {
             while let Decoded::Progress = codec.decode(&mut first, &mut out, &mut reply).unwrap() {}
             assert_eq!(&out[..], &payload[..], "len {len}");
         }
+    }
+
+    /// A peer that pings without ever reading must not make the client
+    /// queue pongs without limit.
+    #[tokio::test]
+    async fn pongs_for_a_peer_that_never_reads_are_bounded() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let mut client = FramedStream::new(Box::new(ours) as BoxStream, WsCodec::default());
+        const PINGS: usize = 200_000;
+        let peer = tokio::spawn(async move {
+            let block: Vec<u8> = std::iter::repeat_n([0x89u8, 0x00], 1000).flatten().collect();
+            for _ in 0..PINGS / 1000 {
+                theirs.write_all(&block).await.unwrap();
+            }
+            // One byte of data, so that the client's read returns.
+            theirs.write_all(&[0x82, 0x01, b'x']).await.unwrap();
+            theirs
+        });
+        let mut one = [0u8; 1];
+        client.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"x");
+        let mut theirs = peer.await.unwrap();
+
+        // Only now does the peer read; count what the client had queued.
+        let drained = tokio::spawn(async move {
+            let (mut total, mut buf) = (0usize, vec![0u8; 65536]);
+            while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(300), theirs.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        client.flush().await.unwrap();
+        let queued = drained.await.unwrap();
+        assert!(queued >= 6, "at least one pong is sent");
+        assert!(queued <= 80 * 1024, "{queued} bytes of pongs were queued for {PINGS} pings");
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_no_close_frame() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let mut client = FramedStream::new(Box::new(ours) as BoxStream, WsCodec::default());
+        client.write_all(b"hi").await.unwrap();
+        client.shutdown().await.unwrap();
+        // The data frame arrives and nothing else: no Close, no end of stream.
+        let mut frame = [0u8; 8];
+        theirs.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame[..2], [0x82, 0x80 | 2]);
+        let mut more = [0u8; 1];
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), theirs.read(&mut more)).await.is_err());
+        // The other direction still works.
+        theirs.write_all(&[0x82, 0x02, b'o', b'k']).await.unwrap();
+        let mut answer = [0u8; 2];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"ok");
     }
 
     #[test]

@@ -208,7 +208,21 @@ impl Upstream {
         Ok(ip)
     }
 
+    /// One exchange with the server at `ip`. Whatever the transport, the
+    /// response is only returned if it is about the question in `query`.
+    /// (Over UDP, `udp_exchange` has checked the transaction id as well.)
     async fn exchange_ip(&self, ip: IpAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+        let response = self.exchange_unchecked(ip, query).await?;
+        if !message::same_question(query, &response) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} sent a response that does not answer the question", self.label),
+            ));
+        }
+        Ok(response)
+    }
+
+    async fn exchange_unchecked(&self, ip: IpAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         let addr = SocketAddr::new(ip, self.port);
         let timed_out = || io::Error::new(io::ErrorKind::TimedOut, format!("{} timed out", self.label));
         match &self.transport {
@@ -316,7 +330,7 @@ where
 }
 
 async fn udp_exchange(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
-    let sock = net::bind_udp(addr.is_ipv6())?;
+    let sock = net::bind_udp_for(addr)?;
     sock.connect(addr).await?;
     let mut buf = vec![0u8; 4096];
     let mut wait = UDP_FIRST_WAIT;
@@ -327,8 +341,9 @@ async fn udp_exchange(addr: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
         loop {
             match tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await {
                 Ok(Ok(n)) => {
-                    // Ignore anything that is not the answer to this query.
-                    if n >= 12 && buf[..2] == query[..2] && buf[2] & 0x80 != 0 {
+                    // Ignore anything that is not the answer to this query:
+                    // keep waiting for the real one.
+                    if message::answers(query, &buf[..n]) {
                         buf.truncate(n);
                         return Ok(buf);
                     }

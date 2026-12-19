@@ -37,6 +37,11 @@ const MAX_TTL: u32 = 3600;
 /// How long an answer without records (NXDOMAIN, empty NOERROR) is cached.
 const NEGATIVE_TTL: u32 = 30;
 const FALLBACK_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
+/// Queries from applications that may be waiting for an upstream at once.
+/// Each one holds a socket per upstream for up to a few seconds, so without
+/// a limit a burst of them (or a program sending them on purpose) uses up
+/// the process's file descriptors, and every other connection fails.
+const FORWARD_LIMIT: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct DnsConfig {
@@ -116,6 +121,7 @@ pub struct Dns {
     filter: DomainFilter,
     ipv6: bool,
     cache: Mutex<LruCache<Question, CacheEntry>>,
+    forward_slots: tokio::sync::Semaphore,
 }
 
 impl Dns {
@@ -161,6 +167,7 @@ impl Dns {
             filter: DomainFilter::new(&cfg.fake_ip_filter),
             ipv6: cfg.ipv6,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(CACHE_ENTRIES).unwrap())),
+            forward_slots: tokio::sync::Semaphore::new(FORWARD_LIMIT),
         }))
     }
 
@@ -255,7 +262,16 @@ impl Dns {
                 _ => {}
             }
         }
-        match self.lookup(q.clone()).await {
+        // What is in the cache costs nothing; anything else needs a free slot.
+        // With none free the client is told at once, and asks again.
+        let answer = match self.cached(q) {
+            Some(resp) => Ok(resp),
+            None => match self.forward_slots.try_acquire() {
+                Ok(_slot) => self.lookup(q.clone()).await,
+                Err(_) => Err(io::Error::other("too many queries are waiting for an upstream")),
+            },
+        };
+        match answer {
             Ok(resp) => Some(reply_from(&resp, packet, &query)),
             Err(e) => {
                 tracing::debug!(name = %q.name, qtype = q.qtype, "DNS forward failed: {e}");
@@ -290,16 +306,18 @@ impl Dns {
         }))
     }
 
+    /// The cached response for a question, if there is a fresh one.
+    fn cached(&self, q: &Question) -> Option<Arc<[u8]>> {
+        let mut cache = self.cache.lock().unwrap();
+        let entry = cache.get(q)?;
+        (entry.expires > Instant::now()).then(|| entry.response.clone())
+    }
+
     /// The raw upstream response for a question, from the cache when fresh.
     /// The transaction id in the returned bytes is arbitrary.
     async fn lookup(&self, q: Question) -> io::Result<Arc<[u8]>> {
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(entry) = cache.get(&q) {
-                if entry.expires > Instant::now() {
-                    return Ok(entry.response.clone());
-                }
-            }
+        if let Some(response) = self.cached(&q) {
+            return Ok(response);
         }
         let query = message::build_query(rand::random(), &q)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid name: {}", q.name)))?;

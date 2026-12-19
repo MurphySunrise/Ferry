@@ -2,6 +2,13 @@
 //! mode can create its device and change routes. `install` and `uninstall`
 //! must themselves run as root; the GUI gets there through the macOS
 //! administrator prompt.
+//!
+//! The service keeps its data in a directory only root can write to. It must
+//! not use the user's own data directory: a root process writing where an
+//! ordinary process can plant links or swap files can be steered into
+//! overwriting anything on the system. The one thing the desktop app needs
+//! from that directory is the API secret, which is handed to the installing
+//! user.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -15,12 +22,14 @@ pub const LABEL: &str = "com.ferry.core";
 const HELPER: &str = "/Library/PrivilegedHelperTools/com.ferry.core";
 const PLIST: &str = "/Library/LaunchDaemons/com.ferry.core.plist";
 const LOG: &str = "/var/log/ferry-core.log";
+/// Data directory of the service, owned by root.
+pub const DATA_DIR: &str = "/Library/Application Support/Ferry";
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-pub fn plist(helper: &str, dir: &str) -> String {
+pub fn plist(helper: &str, dir: &str, owner_uid: u32) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +43,8 @@ pub fn plist(helper: &str, dir: &str) -> String {
         <string>run</string>
         <string>--dir</string>
         <string>{dir}</string>
+        <string>--owner-uid</string>
+        <string>{owner_uid}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -68,11 +79,10 @@ fn launchctl(args: &[&str]) -> Result<bool> {
     Ok(status.success())
 }
 
-pub fn install(dir: &Path) -> Result<()> {
+/// Installs and starts the service. `owner_uid` is the user whose desktop app
+/// will talk to it.
+pub fn install(owner_uid: u32) -> Result<()> {
     require_root()?;
-    if !dir.is_absolute() {
-        bail!("数据目录要用绝对路径");
-    }
     let exe = std::env::current_exe().context("找不到当前程序的路径")?;
 
     // Stop a previous copy before replacing its binary.
@@ -84,7 +94,12 @@ pub fn install(dir: &Path) -> Result<()> {
     std::os::unix::fs::chown(helper, Some(0), Some(0))?;
     std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o755))?;
 
-    std::fs::write(PLIST, plist(HELPER, &dir.to_string_lossy()))?;
+    let data = Path::new(DATA_DIR);
+    std::fs::create_dir_all(data)?;
+    std::os::unix::fs::chown(data, Some(0), Some(0))?;
+    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o755))?;
+
+    std::fs::write(PLIST, plist(HELPER, DATA_DIR, owner_uid))?;
     std::os::unix::fs::chown(PLIST, Some(0), Some(0))?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
 
@@ -106,6 +121,18 @@ pub fn uninstall() -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("无法删除 {path}")),
         }
     }
+    // If the service died with TUN on, its record of what to undo (system
+    // DNS) is in the data directory; act on it before deleting it.
+    #[cfg(feature = "full")]
+    if let Err(e) = ferry_tun::recover(Path::new(DATA_DIR)) {
+        eprintln!("没能恢复 TUN 改过的系统 DNS 设置：{e}");
+    }
+    // The service's copies of the subscriptions (their URLs carry tokens).
+    match std::fs::remove_dir_all(DATA_DIR) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("无法删除 {DATA_DIR}")),
+    }
     println!("服务已卸载");
     Ok(())
 }
@@ -120,8 +147,9 @@ mod tests {
 
     #[test]
     fn plist_escapes_paths() {
-        let text = plist(HELPER, "/Users/a&b/Library/Application Support/Ferry");
-        assert!(text.contains("<string>/Users/a&amp;b/Library/Application Support/Ferry</string>"));
+        let text = plist(HELPER, "/Library/A&B/Ferry", 501);
+        assert!(text.contains("<string>/Library/A&amp;B/Ferry</string>"));
+        assert!(text.contains("<string>--owner-uid</string>\n        <string>501</string>"));
         assert!(text.contains("<string>com.ferry.core</string>"));
         assert_eq!(text.matches("<string>run</string>").count(), 1);
     }

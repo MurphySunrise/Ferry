@@ -44,7 +44,7 @@ fn core_state(core: State<'_, Core>) -> CoreState {
         running: core.answering(),
         spawned: core.spawned(),
         core_path: core.binary().map(|p| p.to_string_lossy().into_owned()),
-        data_dir: core.data_dir.to_string_lossy().into_owned(),
+        data_dir: core.active_dir().to_string_lossy().into_owned(),
         error: core.error(),
     }
 }

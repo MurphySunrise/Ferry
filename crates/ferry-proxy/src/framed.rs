@@ -29,6 +29,11 @@ const HEADER_DELAY: Duration = Duration::from_millis(50);
 
 const READ_CHUNK: usize = 16 * 1024;
 
+/// Once this much is waiting to be written, replies the read side would add
+/// (WebSocket pongs) are dropped instead: the peer is not reading, and a peer
+/// that keeps pinging without reading must not make the buffer grow forever.
+const MAX_REPLY_BACKLOG: usize = 64 * 1024;
+
 pub enum Decoded {
     /// Not enough input to make progress.
     NeedMore,
@@ -57,6 +62,13 @@ pub trait Codec: Send + Unpin + 'static {
 
     /// Called once when the writer shuts down, to emit an in-band end marker.
     fn encode_close(&mut self, _dst: &mut BytesMut) {}
+
+    /// False for a layer that cannot close one direction on its own. Shutting
+    /// such a stream down for writing only flushes it; the connection closes
+    /// when the stream is dropped.
+    fn half_close(&self) -> bool {
+        true
+    }
 
     /// True once writes need no transformation and can go straight through.
     fn write_passthrough(&self) -> bool {
@@ -218,8 +230,12 @@ impl<C: Codec> AsyncRead for FramedStream<C> {
                 match this.codec.decode(&mut this.rbuf, &mut this.pbuf, &mut this.wbuf)? {
                     Decoded::Progress => {
                         if this.wbuf.len() > before {
-                            this.reader_wrote = true;
-                            this.drain_as_reader(cx)?;
+                            if before > MAX_REPLY_BACKLOG {
+                                this.wbuf.truncate(before);
+                            } else {
+                                this.reader_wrote = true;
+                                this.drain_as_reader(cx)?;
+                            }
                         }
                         continue;
                     }
@@ -272,6 +288,12 @@ impl<C: Codec> AsyncWrite for FramedStream<C> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.codec.half_close() {
+            // The peer would take a close of our side as the end of the whole
+            // connection and cut off whatever it still has to send.
+            ready!(this.poll_drain_as_writer(cx))?;
+            return Pin::new(&mut this.inner).poll_flush(cx);
+        }
         if !this.close_sent {
             this.close_sent = true;
             this.codec.encode_close(&mut this.wbuf);

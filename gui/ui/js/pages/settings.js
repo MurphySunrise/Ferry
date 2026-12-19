@@ -113,7 +113,7 @@ export default {
       group('订阅', row('自动更新订阅', '按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       group('TUN 服务',
-        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
+        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', h('div', { class: 'service-state' }, serviceDot, serviceState)], serviceButton),
       ),
       group('关于', Object.values(facts).map((f) => f.el)),
     );

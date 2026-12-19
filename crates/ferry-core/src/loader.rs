@@ -185,13 +185,16 @@ pub fn load(profile: &Profile, ctx: &LoadContext<'_>) -> Loaded {
         }
         match cfg.kind.to_ascii_lowercase().as_str() {
             "inline" => set.load_lines(cfg.payload.iter().map(String::as_str), ctx.geoip.as_ref()),
-            "file" => {
-                let path = cfg.path.as_deref().map(|p| ctx.dir.join(p));
-                match path.as_deref().map(std::fs::read_to_string) {
-                    Some(Ok(text)) => fill_set(&set, &text, format.as_deref(), ctx.geoip.as_ref(), &mut warnings),
-                    _ => warnings.push(format!("规则集 {name} 的本地文件读不到")),
-                }
-            }
+            "file" => match cfg.path.as_deref().map(|p| inside(ctx.dir, p)) {
+                Some(Some(path)) => match std::fs::read_to_string(&path) {
+                    Ok(text) => fill_set(&set, &text, format.as_deref(), ctx.geoip.as_ref(), &mut warnings),
+                    Err(_) => warnings.push(format!("规则集 {name} 的本地文件读不到")),
+                },
+                Some(None) => warnings.push(format!(
+                    "规则集 {name} 的路径指向数据目录之外，已忽略（只能用数据目录里的相对路径）"
+                )),
+                None => warnings.push(format!("规则集 {name} 没有写文件路径")),
+            },
             "http" => match cfg.url.as_ref().filter(|u| !u.is_empty()) {
                 Some(url) => {
                     let cache = set_cache_path(ctx.dir, name, url);
@@ -291,6 +294,16 @@ fn group_members(
     members
 }
 
+/// Resolves a path taken from a profile against the data directory, refusing
+/// anything that would leave it. A profile comes from a subscription server;
+/// it must not be able to make the core open files elsewhere on the disk.
+fn inside(dir: &Path, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(relative);
+    let stays = path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (stays && !relative.is_empty()).then(|| dir.join(path))
+}
+
 fn set_cache_path(dir: &Path, name: &str, url: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
@@ -339,6 +352,16 @@ mod tests {
 
     fn ctx<'a>(dir: &'a Path, selected: &'a HashMap<String, String>) -> LoadContext<'a> {
         LoadContext { dir, dialer: Dialer::system(), geoip: None, selected }
+    }
+
+    #[test]
+    fn provider_paths_cannot_leave_the_data_directory() {
+        let dir = Path::new("/data");
+        assert_eq!(inside(dir, "rules/a.yaml"), Some(PathBuf::from("/data/rules/a.yaml")));
+        assert_eq!(inside(dir, "./rules/a.yaml"), Some(PathBuf::from("/data/./rules/a.yaml")));
+        for bad in ["/etc/passwd", "../secret", "rules/../../etc/passwd", "", "rules/.."] {
+            assert_eq!(inside(dir, bad), None, "{bad}");
+        }
     }
 
     #[test]

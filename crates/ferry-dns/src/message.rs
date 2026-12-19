@@ -121,21 +121,46 @@ fn skip_name(packet: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// Parses a query packet. Returns `None` for responses, packets without a
-/// question, or anything malformed.
-pub fn parse_query(packet: &[u8]) -> Option<Query> {
-    if packet.len() < HEADER_LEN {
-        return None;
-    }
-    let id = be16(packet, 0)?;
-    let flags = be16(packet, 2)?;
-    if flags & FLAG_QR != 0 || be16(packet, 4)? == 0 {
+/// The first question of a query or a response, and the offset just past it.
+fn first_question(packet: &[u8]) -> Option<(Question, usize)> {
+    if packet.len() < HEADER_LEN || be16(packet, 4)? == 0 {
         return None;
     }
     let (name, pos) = read_name(packet, HEADER_LEN)?;
     let qtype = be16(packet, pos)?;
     let qclass = be16(packet, pos + 2)?;
-    Some(Query { id, flags, question: Question { name, qtype, qclass }, question_end: pos + 4 })
+    Some((Question { name, qtype, qclass }, pos + 4))
+}
+
+/// Parses a query packet. Returns `None` for responses, packets without a
+/// question, or anything malformed.
+pub fn parse_query(packet: &[u8]) -> Option<Query> {
+    let id = be16(packet, 0)?;
+    let flags = be16(packet, 2)?;
+    if flags & FLAG_QR != 0 {
+        return None;
+    }
+    let (question, question_end) = first_question(packet)?;
+    Some(Query { id, flags, question, question_end })
+}
+
+/// Whether `response` is a response that repeats the question `query` asked
+/// (compared without regard to letter case). Without this check an answer
+/// about some other name would be accepted, and cached, under the name that
+/// was asked for.
+pub fn same_question(query: &[u8], response: &[u8]) -> bool {
+    let is_response = be16(response, 2).is_some_and(|flags| flags & FLAG_QR != 0);
+    is_response
+        && match (first_question(query), first_question(response)) {
+            (Some((asked, _)), Some((answered, _))) => asked == answered,
+            _ => false,
+        }
+}
+
+/// Whether `response` is the answer to `query` on a transport where anyone
+/// can send packets (UDP): the same question and the same transaction id.
+pub fn answers(query: &[u8], response: &[u8]) -> bool {
+    be16(query, 0).is_some() && be16(query, 0) == be16(response, 0) && same_question(query, response)
 }
 
 fn write_name(out: &mut Vec<u8>, name: &str) -> Option<()> {
@@ -339,6 +364,40 @@ mod tests {
         // Truncated packets.
         assert!(read_name(&p[..20], 12).is_none());
         assert!(parse_response(&[0u8; 5]).is_none());
+    }
+
+    #[test]
+    fn an_answer_must_repeat_the_id_and_the_question() {
+        let query = build_query(0x1234, &q("www.example.com", TYPE_A)).unwrap();
+        let parsed = parse_query(&query).unwrap();
+        let good = build_response(&query, &parsed, RCODE_NOERROR, &["1.2.3.4".parse().unwrap()], 60);
+        assert!(answers(&query, &good));
+        // The server may spell the name in another case.
+        let mut shouting = good.clone();
+        shouting[13..16].make_ascii_uppercase();
+        assert!(answers(&query, &shouting));
+
+        // Not a response at all.
+        assert!(!answers(&query, &query));
+        // Another id: fine on a stream, where the connection ties the answer
+        // to the query (a DoH server may normalise it), but not over UDP.
+        let mut other_id = good.clone();
+        other_id[0] ^= 0xff;
+        assert!(!answers(&query, &other_id));
+        assert!(same_question(&query, &other_id));
+        assert!(!same_question(&query, &query));
+        // Another name, another type.
+        for (name, qtype) in [("www.example.org", TYPE_A), ("www.example.com", TYPE_AAAA)] {
+            let other = build_query(0x1234, &q(name, qtype)).unwrap();
+            let other_parsed = parse_query(&other).unwrap();
+            assert!(!answers(&query, &build_response(&other, &other_parsed, RCODE_NOERROR, &[], 60)));
+        }
+        // No question section, or cut short.
+        let mut no_question = good[..12].to_vec();
+        no_question[5] = 0;
+        assert!(!answers(&query, &no_question));
+        assert!(!answers(&query, &good[..14]));
+        assert!(!answers(&query, &[]));
     }
 
     #[test]

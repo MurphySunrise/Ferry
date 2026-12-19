@@ -5,21 +5,19 @@
 //! `addr | u16 length | CRLF | payload` in both directions.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use ferry_common::{BoxDatagram, BoxStream, Dialer, Outbound, OutboundDatagram, ProxyConfig, Target};
 use serde::Deserialize;
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 use crate::crypto::hex;
 use crate::framed::{Codec, Decoded, FramedStream};
-use crate::transport::{invalid, options, unsupported, StreamOpts, Transport};
-use crate::udp::{recv_into, spawn_writer, Inbox, Tasks, STREAM_IDLE};
+use crate::transport::{check_target, invalid, options, unsupported, StreamOpts, Transport};
+use crate::udp::{recv_into, Connecting, Inbox, Incoming, Link};
 
 const CMD_CONNECT: u8 = 1;
 const CMD_UDP: u8 = 3;
@@ -97,6 +95,7 @@ impl Outbound for Trojan {
     }
 
     async fn connect_tcp(&self, target: &Target) -> io::Result<BoxStream> {
+        check_target(target)?;
         let stream = self.transport.connect().await?;
         let header = request_header(&self.auth, CMD_CONNECT, target);
         Ok(Box::new(FramedStream::new(stream, HeaderCodec { header: Some(header) })))
@@ -106,17 +105,15 @@ impl Outbound for Trojan {
         if !self.udp {
             return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} does not support UDP", self.name)));
         }
+        // Connect now, so a server that cannot be reached is reported here.
         let stream = self.transport.connect().await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let (frames, queue) = mpsc::channel(128);
         let (inbox_tx, inbox) = mpsc::channel(128);
-        let tasks = Tasks(vec![spawn_writer(writer, queue), spawn_reader(reader, inbox_tx)]);
         Ok(Box::new(TrojanDatagram {
+            transport: self.transport.clone(),
             auth: self.auth,
-            first: AtomicBool::new(true),
-            frames,
-            inbox: Mutex::new(inbox),
-            _tasks: tasks,
+            tunnel: Mutex::new(Tunnel { ready: Some(stream), link: None }),
+            inbox_tx,
+            inbox: tokio::sync::Mutex::new(inbox),
         }))
     }
 }
@@ -154,65 +151,57 @@ impl Codec for HeaderCodec {
     }
 }
 
-fn spawn_reader<R>(mut reader: R, inbox: Inbox) -> tokio::task::AbortHandle
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        loop {
-            let packet = async {
-                let from = Target::read_socks(&mut reader).await?;
-                let len = reader.read_u16().await? as usize;
-                let mut crlf = [0u8; 2];
-                reader.read_exact(&mut crlf).await?;
-                let mut payload = BytesMut::zeroed(len);
-                reader.read_exact(&mut payload).await?;
-                Ok::<_, io::Error>((payload.freeze(), from))
-            };
-            match tokio::time::timeout(STREAM_IDLE, packet).await {
-                Ok(Ok(packet)) => {
-                    if inbox.send(Ok(packet)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Err(e)) => {
-                    let _ = inbox.send(Err(e)).await;
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-    })
-    .abort_handle()
+struct Tunnel {
+    /// The stream `connect_udp` opened, until the first packet claims it.
+    ready: Option<BoxStream>,
+    link: Option<Link>,
 }
 
 struct TrojanDatagram {
+    transport: Transport,
     auth: [u8; 56],
-    /// The request header goes out in front of the first packet.
-    first: AtomicBool,
-    frames: mpsc::Sender<Bytes>,
-    inbox: Mutex<mpsc::Receiver<io::Result<(Bytes, Target)>>>,
-    _tasks: Tasks,
+    tunnel: Mutex<Tunnel>,
+    inbox_tx: Inbox,
+    inbox: tokio::sync::Mutex<mpsc::Receiver<(Bytes, Target)>>,
 }
 
 #[async_trait]
 impl OutboundDatagram for TrojanDatagram {
     async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+        check_target(target)?;
         if data.len() > u16::MAX as usize {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "UDP packet too large"));
         }
-        let closed = || io::Error::new(io::ErrorKind::ConnectionAborted, "UDP tunnel closed");
-        if self.first.swap(false, Ordering::AcqRel) {
-            // Queued without awaiting (the queue is empty), so a cancelled
-            // `send_to` can never lose the request header.
-            let mut frame = request_header(&self.auth, CMD_UDP, target);
-            frame.reserve(target.socks_len() + 4 + data.len());
-            udp_frame(data, target, &mut frame);
-            return self.frames.try_send(frame.freeze()).map_err(|_| closed());
-        }
         let mut frame = BytesMut::with_capacity(target.socks_len() + 4 + data.len());
         udp_frame(data, target, &mut frame);
-        self.frames.send(frame.freeze()).await.map_err(|_| closed())
+        let frame = frame.freeze();
+
+        let mut tunnel = self.tunnel.lock().unwrap();
+        if let Some(link) = &tunnel.link {
+            if link.send(frame.clone()) {
+                return Ok(());
+            }
+            let failure = link.take_failure();
+            tunnel.link = None;
+            // The stream never opened, so what was queued on it is gone: say
+            // so, and let the next packet try again.
+            if let Some(e) = failure {
+                return Err(e);
+            }
+        }
+        // A new stream (the first, or one replacing a stream that ended)
+        // starts with the request header, in the same write as this packet.
+        let mut first = request_header(&self.auth, CMD_UDP, target);
+        first.extend_from_slice(&frame);
+        let connecting: Connecting = match tunnel.ready.take() {
+            Some(stream) => Box::pin(async move { Ok(stream) }),
+            None => {
+                let transport = self.transport.clone();
+                Box::pin(async move { transport.connect().await })
+            }
+        };
+        tunnel.link = Some(Link::open(connecting, first.freeze(), Incoming::Addressed, self.inbox_tx.clone()));
+        Ok(())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {

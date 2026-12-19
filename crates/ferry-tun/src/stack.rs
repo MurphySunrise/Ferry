@@ -38,9 +38,13 @@ const TCP_RX_BUFFER: usize = 64 * 1024;
 const TCP_TX_BUFFER: usize = 64 * 1024;
 const MAX_TCP_CONNS: usize = 4096;
 const MAX_UDP_ASSOCS: usize = 4096;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a connection whose handler has gone may take to finish closing.
-const LINGER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The other end of every handshake is this machine's own kernel, which
+/// answers within milliseconds; a connection still half-open after this long
+/// has been abandoned.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A connection whose handler has finished is reset after this long even if
+/// the application still has not taken everything that was sent to it.
+const LINGER_HARD_LIMIT: Duration = Duration::from_secs(300);
 const TO_APP_CHUNKS: usize = 8;
 const FROM_APP_CHUNKS: usize = 4;
 const MAX_WRITE_CHUNK: usize = 32 * 1024;
@@ -56,6 +60,10 @@ pub(crate) struct StackConfig {
     pub mtu: usize,
     pub dns_hijack: bool,
     pub udp_idle: Duration,
+    /// How long a connection whose handler has finished, and whose data has
+    /// all been taken by the application, may stay half-open before it is
+    /// reset.
+    pub linger: Duration,
 }
 
 // ---------------------------------------------------------------------------
@@ -206,9 +214,12 @@ struct TunUdp<D: PacketDevice> {
     peer: SocketAddrV4,
     mtu: usize,
     idle: Duration,
+    /// The stack's epoch.
     epoch: Instant,
     /// Milliseconds since `epoch` of the last packet in either direction.
-    last_active: AtomicU64,
+    /// Shared with the stack, which uses it to pick the association to drop
+    /// when the table is full.
+    last_active: Arc<AtomicU64>,
     ident: Arc<AtomicU16>,
 }
 
@@ -295,7 +306,11 @@ struct Io {
     /// A chunk from the handler that did not fit the send buffer yet.
     pending: Option<Bytes>,
     app_gone: bool,
+    /// When the handler was first seen to have finished with the connection.
     done_since: Option<Instant>,
+    /// Since when, after that, nothing has been waiting to be sent to the
+    /// application.
+    drained_since: Option<Instant>,
 }
 
 enum Phase {
@@ -323,12 +338,18 @@ struct Stack<D: PacketDevice> {
     conns: Vec<Conn>,
     /// Every live connection by address pair.
     flows: HashMap<Flow, SocketHandle>,
-    udp: HashMap<SocketAddrV4, mpsc::Sender<(Bytes, SocketAddrV4)>>,
+    udp: HashMap<SocketAddrV4, UdpEntry>,
     wake: Arc<Notify>,
     txbuf: Vec<u8>,
     scratch: BytesMut,
     epoch: Instant,
     ident: Arc<AtomicU16>,
+}
+
+struct UdpEntry {
+    tx: mpsc::Sender<(Bytes, SocketAddrV4)>,
+    /// See [`TunUdp::last_active`].
+    last_active: Arc<AtomicU64>,
 }
 
 enum Event {
@@ -384,7 +405,7 @@ pub(crate) async fn run<D: PacketDevice>(
         }
         if last_sweep.elapsed() >= MAX_IDLE_WAIT {
             last_sweep = Instant::now();
-            stack.udp.retain(|_, tx| !tx.is_closed());
+            stack.udp.retain(|_, entry| !entry.tx.is_closed());
         }
     };
     stack.shutdown();
@@ -475,13 +496,14 @@ impl<D: PacketDevice> Stack<D> {
             if !matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
                 return;
             }
-            if let Some(index) = self.conns.iter().position(|c| c.handle == handle) {
-                self.conns.swap_remove(index);
+            match self.conns.iter().position(|c| c.handle == handle) {
+                Some(index) => self.remove_conn(index),
+                None => {
+                    self.flows.remove(&flow);
+                }
             }
-            self.sockets.remove(handle);
-            self.flows.remove(&flow);
         }
-        if self.conns.len() >= MAX_TCP_CONNS {
+        if self.conns.len() >= MAX_TCP_CONNS && !self.evict_conn() {
             tracing::warn!("TUN connection limit reached, refusing {} -> {}", flow.0, flow.1);
             return; // smoltcp answers with a reset
         }
@@ -503,6 +525,47 @@ impl<D: PacketDevice> Stack<D> {
         self.flows.insert(flow, handle);
     }
 
+    /// Forgets the connection at `index` together with its socket.
+    fn remove_conn(&mut self, index: usize) {
+        let conn = self.conns.swap_remove(index);
+        self.sockets.remove(conn.handle);
+        if self.flows.get(&conn.flow) == Some(&conn.handle) {
+            self.flows.remove(&conn.flow);
+        }
+    }
+
+    /// Makes room in a full table, so that one program opening connections
+    /// it never completes cannot lock every other program out. Gives up a
+    /// connection that is over on both sides and only waiting out its
+    /// TIME-WAIT; failing that, the longest-waiting half-open one. Returns
+    /// false if there is neither.
+    fn evict_conn(&mut self) -> bool {
+        let mut finished = None;
+        let mut oldest_pending: Option<(usize, Instant)> = None;
+        for (index, conn) in self.conns.iter().enumerate() {
+            match conn.phase {
+                Phase::Pending | Phase::Dying => {
+                    if oldest_pending.is_none_or(|(_, created)| conn.created < created) {
+                        oldest_pending = Some((index, conn.created));
+                    }
+                }
+                Phase::Active(_) => {
+                    if self.sockets.get::<tcp::Socket>(conn.handle).state() == tcp::State::TimeWait {
+                        finished = Some(index);
+                        break;
+                    }
+                }
+            }
+        }
+        match finished.or(oldest_pending.map(|(index, _)| index)) {
+            Some(index) => {
+                self.remove_conn(index);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Moves data between every socket and its handler, and retires finished
     /// connections.
     fn pump(&mut self) {
@@ -511,11 +574,7 @@ impl<D: PacketDevice> Stack<D> {
             if self.pump_one(i) {
                 i += 1;
             } else {
-                let conn = self.conns.swap_remove(i);
-                self.sockets.remove(conn.handle);
-                if self.flows.get(&conn.flow) == Some(&conn.handle) {
-                    self.flows.remove(&conn.flow);
-                }
+                self.remove_conn(i);
             }
         }
     }
@@ -569,6 +628,7 @@ impl<D: PacketDevice> Stack<D> {
                         pending: None,
                         app_gone: false,
                         done_since: None,
+                        drained_since: None,
                     });
                     // Data may already be waiting (it can ride on the final ACK).
                     self.wake.notify_one();
@@ -647,12 +707,25 @@ impl<D: PacketDevice> Stack<D> {
                     }
                 }
 
-                if socket.state() == tcp::State::Closed {
+                // A closed socket can still hold data the application sent
+                // before it closed; the connection stays until the handler
+                // has been given all of it (or has gone).
+                if socket.state() == tcp::State::Closed && !(io.to_app.is_some() && socket.can_recv()) {
                     return false;
                 }
                 if io.app_gone || (io.to_app.is_none() && io.from_app.is_none() && io.pending.is_none()) {
-                    let since = *io.done_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > LINGER_TIMEOUT {
+                    // The handler is done. Give the application time to close
+                    // its side, but count that time only while nothing is
+                    // waiting to be sent to it: one that reads slowly, or has
+                    // paused, must not lose the end of what it was sent.
+                    let done = *io.done_since.get_or_insert_with(Instant::now);
+                    if socket.send_queue() > 0 {
+                        io.drained_since = None;
+                    }
+                    let drained = (socket.send_queue() == 0).then(|| *io.drained_since.get_or_insert_with(Instant::now));
+                    if drained.is_some_and(|since| since.elapsed() > self.cfg.linger)
+                        || done.elapsed() > LINGER_HARD_LIMIT
+                    {
                         socket.abort();
                         conn.phase = Phase::Dying;
                     }
@@ -715,7 +788,7 @@ impl<D: PacketDevice> Stack<D> {
         self.scratch.extend_from_slice(payload);
         let data = self.scratch.split().freeze();
         let data = match self.udp.get(&src) {
-            Some(tx) => match tx.try_send((data, dst)) {
+            Some(entry) => match entry.tx.try_send((data, dst)) {
                 Ok(()) | Err(TrySendError::Full(_)) => return, // a full queue is packet loss
                 // The previous association ended; start a new one.
                 Err(TrySendError::Closed((data, _))) => data,
@@ -728,23 +801,30 @@ impl<D: PacketDevice> Stack<D> {
 
     fn start_association(&mut self, src: SocketAddrV4, dst: SocketAddrV4, first: Bytes) {
         if self.udp.len() >= MAX_UDP_ASSOCS {
-            self.udp.retain(|_, tx| !tx.is_closed());
+            self.udp.retain(|_, entry| !entry.tx.is_closed());
             if self.udp.len() >= MAX_UDP_ASSOCS {
-                tracing::warn!("TUN UDP association limit reached, dropping packet from {src}");
-                return;
+                // Full of live associations: the one that has been quiet the
+                // longest makes room, so that one program using thousands of
+                // sockets cannot keep every other program from using UDP.
+                let quietest = self.udp.iter().min_by_key(|(_, entry)| entry.last_active.load(Ordering::Relaxed));
+                if let Some(victim) = quietest.map(|(addr, _)| *addr) {
+                    tracing::debug!("TUN UDP association limit reached, dropping the association of {victim}");
+                    self.udp.remove(&victim);
+                }
             }
         }
         let (tx, rx) = mpsc::channel(UDP_QUEUE);
         let _ = tx.try_send((first, dst));
-        self.udp.insert(src, tx);
+        let last_active = Arc::new(AtomicU64::new(self.epoch.elapsed().as_millis() as u64));
+        self.udp.insert(src, UdpEntry { tx, last_active: last_active.clone() });
         let assoc = TunUdp {
             rx: tokio::sync::Mutex::new(rx),
             dev: self.device.clone(),
             peer: src,
             mtu: self.cfg.mtu,
             idle: self.cfg.udp_idle,
-            epoch: Instant::now(),
-            last_active: AtomicU64::new(0),
+            epoch: self.epoch,
+            last_active,
             ident: self.ident.clone(),
         };
         let session = Session::new(Network::Udp, InboundKind::Tun, SocketAddr::V4(src), SocketAddr::V4(dst).into());

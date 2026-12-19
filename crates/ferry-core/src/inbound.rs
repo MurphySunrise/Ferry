@@ -269,6 +269,11 @@ fn split_host_port(authority: &str, default_port: u16) -> io::Result<Target> {
     if host.is_empty() {
         return Err(invalid("请求里没有主机名"));
     }
+    // DNS names are at most 253 bytes, and the proxy protocols carry the
+    // length in one byte; a longer "name" cannot be a real destination.
+    if host.len() > 253 {
+        return Err(invalid("主机名过长"));
+    }
     Ok(Target::from_host_port(host, port))
 }
 
@@ -389,6 +394,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse_request(b"GET /not-a-proxy-request HTTP/1.1\r\n\r\n").is_err());
+        let long = format!("CONNECT {}:443 HTTP/1.1\r\n\r\n", "a".repeat(254));
+        assert!(parse_request(long.as_bytes()).is_err());
+        let ok = format!("CONNECT {}:443 HTTP/1.1\r\n\r\n", "a".repeat(253));
+        assert!(parse_request(ok.as_bytes()).is_ok());
         assert!(parse_request(b"garbage\r\n\r\n").is_err());
     }
 

@@ -10,7 +10,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use ferry_common::{
-    BoxStream, Host, InboundHandler, Network, OutboundDatagram, Resolver, Session, Target, UdpAssociation,
+    BoxStream, Host, InboundHandler, InboundKind, Network, OutboundDatagram, Resolver, Session, Target,
+    UdpAssociation,
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -22,12 +23,22 @@ use crate::rules::{MatchInput, RuleEngine};
 use crate::stats::Stats;
 
 /// Relay buffers start small, so the many connections that sit idle or only
-/// exchange keep-alives cost little, and grow while a transfer keeps filling
-/// them, so bulk transfers still move in large chunks.
+/// exchange keep-alives cost little. They grow while a transfer keeps filling
+/// them, so bulk transfers move in large chunks, and shrink again as soon as
+/// the transfer pauses: with thousands of connections, what matters is that
+/// only the ones moving data right now hold a large buffer.
 const RELAY_BUF_MIN: usize = 4 * 1024;
 const RELAY_BUF_MAX: usize = 64 * 1024;
+/// Full reads in a row before a buffer grows to the next size.
+const RELAY_GROW_AFTER: u8 = 4;
+/// A grown buffer that sees no data for this long goes back to the minimum.
+const RELAY_SHRINK_AFTER: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Most destinations one UDP association remembers reply addresses for.
+const UDP_ORIGINS_MAX: usize = 1024;
+/// Pause before trying again to open a UDP tunnel that just failed to open.
+const UDP_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How long the surviving direction may stay silent after the other one ended.
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
 
@@ -183,6 +194,41 @@ impl Dispatcher {
         }
     }
 
+    /// With "allow LAN" on, other machines can use the mixed port. They must
+    /// not be able to use it to reach services that listen only on this
+    /// machine's loopback interface (the control API among them), which is
+    /// what a direct connection to 127.0.0.1 or to a name resolving there
+    /// would do. Local applications are not restricted, and neither is TUN,
+    /// whose traffic always originates on this machine.
+    async fn forbidden_for_remote_client(&self, session: &Session, route: &Route) -> bool {
+        if session.inbound == InboundKind::Tun || session.source.ip().to_canonical().is_loopback() {
+            return false;
+        }
+        if route.node.outbound.kind() != "Direct" {
+            return false; // the far end of a proxy has its own loopback
+        }
+        let local = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        };
+        match &session.target.host {
+            Host::Ip(ip) => local(*ip),
+            Host::Domain(name) => {
+                if let Some(ip) = session.resolved_ip {
+                    if local(ip) {
+                        return true;
+                    }
+                }
+                let resolver = self.names.load().resolver.clone();
+                match tokio::time::timeout(RESOLVE_TIMEOUT, resolver.resolve(name)).await {
+                    Ok(Ok(ips)) => ips.into_iter().any(local),
+                    // Unresolvable here means the direct dial fails too.
+                    _ => false,
+                }
+            }
+        }
+    }
+
     fn log_route(session: &Session, route: &Route) {
         let via = route.chains.iter().rev().cloned().collect::<Vec<_>>().join(" → ");
         let rule = if route.payload.is_empty() {
@@ -221,6 +267,10 @@ impl InboundHandler for Dispatcher {
         if route.node.outbound.kind() == "Reject" {
             return;
         }
+        if self.forbidden_for_remote_client(&session, &route).await {
+            warn!("[TCP] 拒绝局域网设备 {} 访问本机服务 {}", session.source, session.target);
+            return;
+        }
 
         let outbound = route.node.outbound.clone();
         let target = session.target.clone();
@@ -254,7 +304,14 @@ impl InboundHandler for Dispatcher {
         let assoc: Arc<dyn UdpAssociation> = Arc::from(assoc);
         // Destination as sent to the outbound -> destination as the app addressed it.
         let origins: Arc<Mutex<HashMap<Target, Target>>> = Arc::default();
-        let mut sockets: HashMap<String, Arc<dyn OutboundDatagram>> = HashMap::new();
+        // One tunnel per outbound, with a flag its reply task clears when the
+        // tunnel dies. A dead tunnel is replaced on the next packet, so a
+        // proxy server restart or a network blip does not black-hole the
+        // application's socket for as long as it keeps sending.
+        let mut sockets: HashMap<String, (Arc<dyn OutboundDatagram>, Arc<AtomicBool>)> = HashMap::new();
+        // After a failed attempt, packets for that outbound are dropped for a
+        // moment instead of each one waiting on a new connection attempt.
+        let mut retry_at: HashMap<String, tokio::time::Instant> = HashMap::new();
         let mut readers = tokio::task::JoinSet::new();
         let mut conn = None;
 
@@ -277,6 +334,9 @@ impl InboundHandler for Dispatcher {
             if route.node.outbound.kind() == "Reject" {
                 continue;
             }
+            if self.forbidden_for_remote_client(&packet_session, &route).await {
+                continue;
+            }
             if !route.node.outbound.supports_udp() {
                 debug!("[UDP] {} 不支持 UDP，丢弃发往 {} 的数据", route.node.name, out_target);
                 continue;
@@ -292,31 +352,58 @@ impl InboundHandler for Dispatcher {
                 ))
             });
 
-            let socket = match sockets.get(&route.node.name) {
-                Some(s) => s.clone(),
+            let name = &route.node.name;
+            if sockets.get(name).is_some_and(|(_, alive)| !alive.load(Ordering::Acquire)) {
+                sockets.remove(name);
+            }
+            let (socket, alive) = match sockets.get(name) {
+                Some(entry) => entry.clone(),
                 None => {
+                    if retry_at.get(name).is_some_and(|t| tokio::time::Instant::now() < *t) {
+                        continue;
+                    }
                     let opened = tokio::time::timeout(CONNECT_TIMEOUT, route.node.outbound.connect_udp()).await;
                     let socket: Arc<dyn OutboundDatagram> = match opened {
                         Ok(Ok(s)) => Arc::from(s),
-                        Ok(Err(e)) => {
-                            warn!("[UDP] 经 {} 建立通道失败：{}", route.node.name, e);
-                            continue;
-                        }
-                        Err(_) => {
-                            warn!("[UDP] 经 {} 建立通道超时", route.node.name);
+                        failed => {
+                            match failed {
+                                Ok(Err(e)) => warn!("[UDP] 经 {name} 建立通道失败：{e}"),
+                                _ => warn!("[UDP] 经 {name} 建立通道超时"),
+                            }
+                            retry_at.insert(name.clone(), tokio::time::Instant::now() + UDP_RETRY_AFTER);
                             continue;
                         }
                     };
-                    sockets.insert(route.node.name.clone(), socket.clone());
-                    readers.spawn(udp_replies(socket.clone(), assoc.clone(), origins.clone(), conn.clone()));
-                    socket
+                    retry_at.remove(name);
+                    let alive = Arc::new(AtomicBool::new(true));
+                    sockets.insert(name.clone(), (socket.clone(), alive.clone()));
+                    readers.spawn(udp_replies(
+                        socket.clone(),
+                        alive.clone(),
+                        assoc.clone(),
+                        origins.clone(),
+                        conn.clone(),
+                    ));
+                    (socket, alive)
                 }
             };
 
-            origins.lock().insert(out_target.clone(), dst);
+            {
+                // A socket that talks to ever more peers (DHT, P2P) must not
+                // grow this without end. Starting over only costs replies
+                // from long-silent peers their address rewrite.
+                let mut map = origins.lock();
+                if map.len() >= UDP_ORIGINS_MAX && !map.contains_key(&out_target) {
+                    map.clear();
+                }
+                map.insert(out_target.clone(), dst);
+            }
             match socket.send_to(&data, &out_target).await {
                 Ok(()) => conn.add_upload(data.len()),
-                Err(e) => debug!("[UDP] 发往 {} 失败：{}", out_target, e),
+                Err(e) => {
+                    debug!("[UDP] 经 {name} 发往 {out_target} 失败，下个包重建通道：{e}");
+                    alive.store(false, Ordering::Release);
+                }
             }
             if conn.is_closed() {
                 break;
@@ -326,9 +413,11 @@ impl InboundHandler for Dispatcher {
     }
 }
 
-/// Copies replies from one outbound socket back to the application.
+/// Copies replies from one outbound socket back to the application. Clears
+/// `alive` when the socket stops delivering, which makes the sender replace it.
 async fn udp_replies(
     socket: Arc<dyn OutboundDatagram>,
+    alive: Arc<AtomicBool>,
     assoc: Arc<dyn UdpAssociation>,
     origins: Arc<Mutex<HashMap<Target, Target>>>,
     conn: Arc<crate::stats::ConnGuard>,
@@ -337,7 +426,10 @@ async fn udp_replies(
     loop {
         let (n, from) = match socket.recv_from(&mut buf).await {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => {
+                alive.store(false, Ordering::Release);
+                return;
+            }
         };
         // The app must see the reply coming from the address it sent to. A
         // proxy answers a domain target with the resolved IP, so fall back to
@@ -390,6 +482,15 @@ async fn relay(local: BoxStream, remote: BoxStream, conn: &crate::stats::Conn) -
     tokio::try_join!(up, down).map(|_| ())
 }
 
+/// What one wait in [`pump`] ended with.
+enum Step {
+    Read(usize),
+    /// The other direction finished; re-check how to wait.
+    Woken,
+    /// The other direction is done and this one stayed silent too long.
+    Expired,
+}
+
 async fn pump<R, W>(
     mut reader: R,
     writer: &mut W,
@@ -402,26 +503,53 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; RELAY_BUF_MIN];
+    let mut full_reads = 0u8;
     loop {
-        let n = if peer_done.load(Ordering::Acquire) {
-            match tokio::time::timeout(HALF_CLOSE_IDLE, reader.read(&mut buf)).await {
-                Ok(r) => r?,
-                Err(_) => return Ok(()),
-            }
-        } else {
-            tokio::select! {
-                r = reader.read(&mut buf) => r?,
-                _ = wake.notified() => continue,
+        let grown = buf.len() > RELAY_BUF_MIN;
+        let step = async {
+            if peer_done.load(Ordering::Acquire) {
+                match tokio::time::timeout(HALF_CLOSE_IDLE, reader.read(&mut buf)).await {
+                    Ok(r) => r.map(Step::Read),
+                    Err(_) => Ok(Step::Expired),
+                }
+            } else {
+                tokio::select! {
+                    r = reader.read(&mut buf) => r.map(Step::Read),
+                    _ = wake.notified() => Ok(Step::Woken),
+                }
             }
         };
-        if n == 0 {
-            return Ok(());
-        }
+        let step = if grown {
+            // A grown buffer is only worth keeping while data keeps coming.
+            match tokio::time::timeout(RELAY_SHRINK_AFTER, step).await {
+                Ok(step) => step?,
+                Err(_) => {
+                    buf = vec![0u8; RELAY_BUF_MIN];
+                    full_reads = 0;
+                    continue;
+                }
+            }
+        } else {
+            step.await?
+        };
+        let n = match step {
+            Step::Read(0) | Step::Expired => return Ok(()),
+            Step::Read(n) => n,
+            Step::Woken => continue,
+        };
         writer.write_all(&buf[..n]).await?;
         writer.flush().await?;
         count(n);
+
+        // Grow only for a sustained transfer: several full reads in a row.
         if n == buf.len() && buf.len() < RELAY_BUF_MAX {
-            buf.resize(buf.len() * 4, 0);
+            full_reads += 1;
+            if full_reads >= RELAY_GROW_AFTER {
+                buf.resize(buf.len() * 4, 0);
+                full_reads = 0;
+            }
+        } else {
+            full_reads = 0;
         }
     }
 }
@@ -430,7 +558,7 @@ where
 mod tests {
     use super::*;
     use crate::proxies::{Group, GroupKind};
-    use ferry_common::{InboundKind, Outbound, SystemResolver};
+    use ferry_common::{Outbound, SystemResolver};
     use tokio::io::duplex;
 
     /// Echoes whatever is sent, prefixed by its own name, so tests can tell
@@ -523,6 +651,151 @@ mod tests {
         assert_eq!(talk(&d, Target::domain("blocked.test", 80)).await, "node-b|blocked.test:80|ping");
         d.set_mode(Mode::Direct);
         assert_eq!(talk(&d, Target::domain("x.proxied.test", 443)).await, "DIRECT|x.proxied.test:443|ping");
+    }
+
+    async fn talk_from(d: &Arc<Dispatcher>, source: &str, inbound: InboundKind, target: Target) -> String {
+        let (mut app, core_side) = duplex(4096);
+        let session = Session::new(Network::Tcp, inbound, source.parse().unwrap(), target);
+        let d2 = d.clone();
+        let task = tokio::spawn(async move { d2.handle_tcp(Box::new(core_side), session).await });
+        let _ = app.shutdown().await;
+        let mut out = Vec::new();
+        let _ = app.read_to_end(&mut out).await;
+        task.await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn lan_clients_cannot_reach_loopback_services_through_the_proxy() {
+        let d = dispatcher();
+        let lan = "192.168.1.50:40000";
+        let api = || Target::from_host_port("127.0.0.1", 9790);
+        // A machine on the LAN: loopback targets are refused, by address and by name.
+        assert_eq!(talk_from(&d, lan, InboundKind::Http, api()).await, "");
+        assert_eq!(talk_from(&d, lan, InboundKind::Socks5, Target::from_host_port("::1", 80)).await, "");
+        assert_eq!(talk_from(&d, lan, InboundKind::Http, Target::from_host_port("0.0.0.0", 80)).await, "");
+        assert_eq!(talk_from(&d, lan, InboundKind::Http, Target::domain("localhost", 9790)).await, "");
+        // Everything else still works for it, including proxied names.
+        assert_eq!(talk_from(&d, lan, InboundKind::Http, Target::from_host_port("8.8.8.8", 53)).await, "DIRECT|8.8.8.8:53|");
+        assert_eq!(
+            talk_from(&d, lan, InboundKind::Http, Target::domain("x.proxied.test", 443)).await,
+            "node-a|x.proxied.test:443|"
+        );
+        // Local applications and TUN are not restricted.
+        assert_eq!(talk_from(&d, "127.0.0.1:40000", InboundKind::Http, api()).await, "DIRECT|127.0.0.1:9790|");
+        assert_eq!(talk_from(&d, "198.18.0.1:40000", InboundKind::Tun, api()).await, "DIRECT|127.0.0.1:9790|");
+        assert_eq!(talk_from(&d, "[::ffff:127.0.0.1]:40000", InboundKind::Http, api()).await, "DIRECT|127.0.0.1:9790|");
+    }
+
+    /// A UDP outbound that echoes, whose tunnels each die after two packets.
+    struct FlakyUdp {
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct FlakyTunnel {
+        sent: std::sync::atomic::AtomicUsize,
+        replies: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, Target)>>,
+        tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Target)>>>,
+    }
+
+    #[async_trait]
+    impl OutboundDatagram for FlakyTunnel {
+        async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+            if self.sent.fetch_add(1, Ordering::SeqCst) >= 2 {
+                self.tx.lock().take(); // the tunnel is gone: receivers see the end too
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if let Some(tx) = self.tx.lock().as_ref() {
+                let _ = tx.send((data.to_vec(), target.clone()));
+            }
+            Ok(())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
+            match self.replies.lock().await.recv().await {
+                Some((data, from)) => {
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok((data.len(), from))
+                }
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Outbound for FlakyUdp {
+        fn name(&self) -> &str {
+            "DIRECT"
+        }
+        fn kind(&self) -> &'static str {
+            "Direct"
+        }
+        fn supports_udp(&self) -> bool {
+            true
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        async fn connect_udp(&self) -> io::Result<ferry_common::BoxDatagram> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Ok(Box::new(FlakyTunnel {
+                sent: Default::default(),
+                replies: tokio::sync::Mutex::new(rx),
+                tx: Mutex::new(Some(tx)),
+            }))
+        }
+    }
+
+    /// The application side of a UDP association, driven by the test.
+    struct TestAssoc {
+        outgoing: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(bytes::Bytes, Target)>>,
+        incoming: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    #[async_trait]
+    impl UdpAssociation for TestAssoc {
+        async fn recv(&self) -> io::Result<(bytes::Bytes, Target)> {
+            self.outgoing.lock().await.recv().await.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        }
+        async fn send(&self, data: &[u8], _from: &Target) -> io::Result<()> {
+            self.incoming.send(data.to_vec()).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_udp_tunnel_is_replaced_on_the_next_packet() {
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = Registry::default();
+        registry.add_node(Arc::new(FlakyUdp { opened: opened.clone() }));
+        let (rules, _) = RuleEngine::build(&["MATCH,DIRECT".to_string()], &HashMap::new(), None, |_| true);
+        let d = Arc::new(Dispatcher::new(
+            Names { resolver: Arc::new(SystemResolver), fake: None },
+            Arc::new(Stats::default()),
+        ));
+        d.runtime.store(Arc::new(Runtime { registry, rules }));
+
+        let (app_tx, outgoing) = tokio::sync::mpsc::unbounded_channel();
+        let (incoming, mut app_rx) = tokio::sync::mpsc::unbounded_channel();
+        let assoc = TestAssoc { outgoing: tokio::sync::Mutex::new(outgoing), incoming };
+        let target = Target::from_host_port("9.9.9.9", 53);
+        let session = Session::new(Network::Udp, InboundKind::Socks5, "127.0.0.1:40000".parse().unwrap(), target.clone());
+        let d2 = d.clone();
+        let task = tokio::spawn(async move { d2.handle_udp(Box::new(assoc), session).await });
+
+        let mut echoed = Vec::new();
+        for i in 0..7u8 {
+            app_tx.send((bytes::Bytes::from(vec![i]), target.clone())).unwrap();
+            if let Ok(Some(reply)) = tokio::time::timeout(Duration::from_millis(200), app_rx.recv()).await {
+                echoed.push(reply[0]);
+            }
+        }
+        drop(app_tx);
+        task.await.unwrap();
+        // Each tunnel carries two packets and fails the third; that packet is
+        // lost (UDP), and the one after it goes through a fresh tunnel.
+        assert_eq!(echoed, [0, 1, 3, 4, 6]);
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
+        assert_eq!(d.stats.count(), 0);
     }
 
     #[tokio::test]

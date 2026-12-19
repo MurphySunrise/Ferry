@@ -40,6 +40,19 @@ pub fn server_of(cfg: &ProxyConfig) -> io::Result<Target> {
     Ok(Target::from_host_port(cfg.server.trim(), cfg.port))
 }
 
+/// Refuses a destination the wire formats cannot carry: Shadowsocks, Trojan,
+/// VLESS, VMess and SOCKS5 all store a domain's length in one byte, and a
+/// name cut to fit would be a different host.
+pub fn check_target(target: &Target) -> io::Result<()> {
+    match target.domain_str() {
+        Some(domain) if domain.len() > 255 => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a domain name of {} bytes is too long to proxy", domain.len()),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Accepts `true`, `"true"`, `1` and their negatives; subscriptions are sloppy.
 pub fn lenient_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(match Value::deserialize(d)? {

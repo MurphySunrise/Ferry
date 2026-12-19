@@ -65,7 +65,7 @@ impl Target {
         match &self.host {
             Host::Ip(IpAddr::V4(_)) => 1 + 4 + 2,
             Host::Ip(IpAddr::V6(_)) => 1 + 16 + 2,
-            Host::Domain(d) => 1 + 1 + d.len() + 2,
+            Host::Domain(d) => 1 + 1 + d.len().min(255) + 2,
         }
     }
 

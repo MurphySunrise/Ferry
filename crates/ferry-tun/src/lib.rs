@@ -18,6 +18,7 @@ mod sys;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,12 +64,21 @@ pub struct TunHandle {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
     system: Option<Arc<sys::System>>,
+    running: Arc<AtomicBool>,
 }
 
 impl TunHandle {
     /// The device name, e.g. `utun7`.
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// False once the stack has stopped, whether it was told to or failed.
+    /// After a failure the host changes have already been undone; the handle
+    /// is then only good for dropping (or `shutdown`, which does nothing
+    /// more), and TUN mode has to be started afresh.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
     }
 
     /// Restores routes and DNS, stops the stack (resetting open connections),
@@ -110,11 +120,57 @@ pub fn default_interface() -> io::Result<(String, u32)> {
     Ok((name, index))
 }
 
+/// Whether `error`, as returned by [`start`] or [`default_interface`], means
+/// that the machine has no default route (it is offline, or the network is
+/// not up yet). Nothing was changed in that case and starting again later
+/// may well succeed.
+pub fn is_no_default_route(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<sys::NoDefaultRoute>())
+}
+
 /// Undoes whatever a previous run left behind (reads the state file in
 /// `state_dir`). Safe to call always; does nothing when there is no file.
 /// Restoring the DNS setting needs root, like [`start`].
 pub fn recover(state_dir: &Path) -> io::Result<()> {
     sys::recover_with(&SystemRunner, state_dir)
+}
+
+/// Runs the stack to its end and cleans up after it. If the stack stops for
+/// any reason other than being told to (the device failed, or the task
+/// panicked), the routes and the DNS takeover point at something that no
+/// longer answers and would cut the whole machine off, so they are undone
+/// here, right away. In every case the monitor is stopped as well and
+/// `running` turns false.
+async fn supervise<F>(
+    stack: F,
+    monitor: JoinHandle<()>,
+    system: Arc<sys::System>,
+    cancel: CancellationToken,
+    running: Arc<AtomicBool>,
+) where
+    F: std::future::Future<Output = io::Result<()>> + Send + 'static,
+{
+    // A task of its own, so that a panic comes back here as an error.
+    let failure = match tokio::spawn(stack).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) if e.is_panic() => Some("the stack task panicked".to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    running.store(false, Ordering::Relaxed);
+    // The monitor must be gone before the pin is removed, or it would put it back.
+    cancel.cancel();
+    let _ = monitor.await;
+    if let Some(reason) = failure {
+        tracing::error!("TUN stack stopped: {reason}; restoring the network");
+        let undone = tokio::task::spawn_blocking(move || system.rollback())
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(e) = undone {
+            tracing::error!("could not undo TUN network changes: {e}");
+        }
+        net::set_outbound_interface(None);
+    }
 }
 
 /// Starts TUN mode. Returns `PermissionDenied` when not running as root.
@@ -138,6 +194,8 @@ pub async fn start(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "TUN MTU must be at least 576"));
     }
 
+    // If this fails the record stays on disk; `System::install` takes it
+    // over, so what was there before Ferry is still restored at shutdown.
     let state_dir = opts.state_dir.clone();
     let recovered = tokio::task::spawn_blocking(move || recover(&state_dir)).await;
     if let Ok(Err(e)) = recovered {
@@ -187,22 +245,19 @@ pub async fn start(
         mtu: opts.mtu as usize,
         dns_hijack: opts.dns_hijack,
         udp_idle: Duration::from_secs(60),
+        linger: Duration::from_secs(30),
     };
-    let stack_task = {
-        let (cancel, system) = (cancel.clone(), system.clone());
-        tokio::spawn(async move {
-            if let Err(e) = stack::run(device, cfg, handler, dns, cancel).await {
-                // The device is gone; routes that point at it would black-hole
-                // the whole machine, so take them out right away.
-                tracing::error!("TUN stack stopped: {e}; restoring the network");
-                let _ = tokio::task::spawn_blocking(move || system.rollback()).await;
-                net::set_outbound_interface(None);
-            }
-        })
-    };
+    let running = Arc::new(AtomicBool::new(true));
     let monitor_task = tokio::spawn(monitor::run(system.clone(), runner, cancel.clone()));
+    let stack_task = tokio::spawn(supervise(
+        stack::run(device, cfg, handler, dns, cancel.clone()),
+        monitor_task,
+        system.clone(),
+        cancel.clone(),
+        running.clone(),
+    ));
 
-    Ok(TunHandle { name, cancel, tasks: vec![stack_task, monitor_task], system: Some(system) })
+    Ok(TunHandle { name, cancel, tasks: vec![stack_task], system: Some(system), running })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -386,6 +441,74 @@ mod host_tests {
         assert!(!is_relevant(&route_message(libc::RTM_GET, gateway)));
         assert!(!is_relevant(&[0, 0, 5]));
         assert!(!is_relevant(&route_message(libc::RTM_ADD, gateway)[..10]));
+    }
+
+    /// What `start` hands to `supervise`, with a fake stack and fake commands.
+    async fn supervised(
+        tag: &str,
+        stack: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) -> (Arc<sys::tests::FakeRunner>, CancellationToken, Arc<AtomicBool>, bool) {
+        let dir = sys::tests::temp_dir(tag);
+        let runner = sys::tests::runner_with_wifi();
+        let system = Arc::new(sys::System::new(runner.clone(), &dir, "utun7", Ipv4Addr::new(198, 18, 0, 2)));
+        system.install("en0").unwrap();
+        runner.take_log();
+        let cancel = CancellationToken::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let monitor = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { cancel.cancelled().await })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(stack, monitor, system, cancel.clone(), running.clone()),
+        )
+        .await
+        .expect("the supervisor (and with it the monitor) must finish");
+        let state_left = dir.join(sys::STATE_FILE).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (runner, cancel, running, state_left)
+    }
+
+    const UNDO: [&str; 4] = [
+        "route -n delete -net 0.0.0.0/1 -interface utun7",
+        "route -n delete -net 128.0.0.0/1 -interface utun7",
+        "networksetup -getdnsservers Wi-Fi",
+        "networksetup -setdnsservers Wi-Fi Empty",
+    ];
+
+    #[tokio::test]
+    async fn a_failed_stack_undoes_the_host_changes() {
+        let (runner, cancel, running, state_left) =
+            supervised("stack-error", async { Err(io::Error::other("device gone")) }).await;
+        assert_eq!(runner.take_log()[..4], UNDO);
+        assert!(cancel.is_cancelled(), "the monitor is told to stop");
+        assert!(!running.load(Ordering::Relaxed));
+        assert!(!state_left);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_stack_undoes_the_host_changes() {
+        let (runner, cancel, running, state_left) = supervised("stack-panic", async {
+            if true {
+                panic!("simulated stack bug (expected in this test)");
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(runner.take_log()[..4], UNDO);
+        assert!(cancel.is_cancelled());
+        assert!(!running.load(Ordering::Relaxed));
+        assert!(!state_left);
+    }
+
+    #[tokio::test]
+    async fn a_stack_that_was_told_to_stop_leaves_the_rollback_to_shutdown() {
+        let (runner, cancel, running, state_left) = supervised("stack-stopped", async { Ok(()) }).await;
+        assert!(runner.take_log().is_empty());
+        assert!(cancel.is_cancelled());
+        assert!(!running.load(Ordering::Relaxed));
+        assert!(state_left);
     }
 
     #[tokio::test]

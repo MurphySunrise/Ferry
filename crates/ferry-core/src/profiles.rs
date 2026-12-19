@@ -117,15 +117,23 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Largest download accepted. Profiles, rule sets and the GeoIP database are
+/// all far below this; a server that sends more is broken or hostile, and the
+/// body would otherwise be held in memory in full.
+pub const MAX_DOWNLOAD: usize = 64 * 1024 * 1024;
+
 /// Downloads `url`, directly or through the local mixed port.
 pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Result<Downloaded> {
     let mut builder = reqwest::Client::builder().user_agent(USER_AGENT).timeout(timeout).no_proxy();
     if let Some(port) = via_port {
         builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?);
     }
-    let response = builder.build()?.get(url).send().await?;
+    let mut response = builder.build()?.get(url).send().await?;
     if !response.status().is_success() {
         bail!("服务器返回 {}", response.status());
+    }
+    if response.content_length().is_some_and(|n| n > MAX_DOWNLOAD as u64) {
+        bail!("文件超过 {} MB 的上限", MAX_DOWNLOAD / 1024 / 1024);
     }
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
     let info = SubscriptionInfo {
@@ -133,7 +141,15 @@ pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Re
         update_interval_hours: header("profile-update-interval").and_then(|v| v.trim().parse().ok()).filter(|h| *h > 0),
         filename: header("content-disposition").as_deref().and_then(parse_filename),
     };
-    Ok(Downloaded { body: response.bytes().await?.to_vec(), info })
+    // The declared length can be absent or wrong, so count what arrives.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_DOWNLOAD {
+            bail!("文件超过 {} MB 的上限", MAX_DOWNLOAD / 1024 / 1024);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Downloaded { body, info })
 }
 
 /// Tries a direct download first and falls back to going through the proxy,
