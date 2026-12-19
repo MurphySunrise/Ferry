@@ -23,13 +23,21 @@
 //!   answer. When they belong to different programs, the answer is
 //!   [`Identity::Ambiguous`] with all of them, and nothing is guessed.
 //!
-//! Nothing is cached between lookups: every lookup reads the table again and
-//! asks the kernel about each process afresh. A process id can be reused
-//! once its process has exited, so the process found for an id is also
-//! checked to have started before the table was read; one that started
-//! after it cannot own a socket that was in it.
+//! The socket table is read at most once for lookups that need it at the
+//! same time (11.3, 11.4): each lookup says from when on a reading of the
+//! table will do for it ([`identify_since`]), normally the moment its
+//! connection arrived. The application's socket existed before its first
+//! packet did, so a table read after that moment answers exactly what a
+//! fresh read would; nothing older is ever used. A burst of connections
+//! then costs one table read instead of one each, and strict mode's scan
+//! shares those reads too. Processes are not cached: each lookup asks the
+//! kernel about each candidate afresh. A process id can be reused once its
+//! process has exited, so the process found for an id is also checked to
+//! have started before the table was read; one that started after it cannot
+//! own a socket that was in it.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
 use ferry_common::Network;
 
@@ -90,9 +98,18 @@ pub enum Identity {
 }
 
 /// Who owns the socket a connection came from. See the module docs for
-/// what counts as a match.
+/// what counts as a match. Uses a reading of the table made from now on.
 pub fn identify(query: &Query) -> Identity {
-    imp::identify(query)
+    imp::identify(query, Instant::now())
+}
+
+/// Like [`identify`], with any reading of the table made at or after
+/// `since` (none made before it). Pass the moment the connection was seen:
+/// its socket was in the table from then on, so such a reading is as good
+/// as a fresh one, and lookups for connections that arrive together share
+/// one reading.
+pub fn identify_since(query: &Query, since: Instant) -> Identity {
+    imp::identify(query, since)
 }
 
 /// The process whose socket is bound to `local`, if it can be told without
@@ -136,7 +153,13 @@ pub fn sockets() -> Vec<OwnedSocket> {
 /// other users' processes come with an empty name when even the short name
 /// is off limits.
 pub fn sockets_where(keep: impl Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
-    imp::sockets_where(&keep)
+    imp::sockets_where(&keep, Instant::now())
+}
+
+/// [`sockets_where`] with any reading of the tables made at or after
+/// `since`; see [`identify_since`].
+pub fn sockets_where_since(keep: impl Fn(Network, SocketAddr) -> bool, since: Instant) -> Vec<OwnedSocket> {
+    imp::sockets_where(&keep, since)
 }
 
 /// A TCP socket that holds a port without being connected (a listener).
@@ -163,6 +186,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::CStr;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{Arc, Condvar, Mutex};
 
     // Each socket in `net.inet.{tcp,udp}.pcblist_n` is a run of records, every
     // one starting with its length and a kind tag and padded to 8 bytes. Walking
@@ -219,7 +243,52 @@ mod imp {
         }
     }
 
-    fn sysctl(name: &CStr) -> Option<Vec<u8>> {
+    /// Memory for one reading of a table, mapped from the kernel and
+    /// unmapped when dropped. A table with a few thousand sockets is several
+    /// megabytes; taken from the allocator, every such buffer would stay
+    /// with the process after it is freed (the allocator keeps large freed
+    /// blocks for reuse), so a burst of lookups left it hundreds of
+    /// megabytes larger.
+    struct Mapped {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl Mapped {
+        fn new(len: usize) -> Option<Mapped> {
+            // SAFETY: an anonymous private mapping at an address of the
+            // kernel's choosing.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            (p != libc::MAP_FAILED).then(|| Mapped { ptr: p.cast(), len })
+        }
+
+        fn bytes(&self, len: usize) -> &[u8] {
+            // SAFETY: the mapping is readable for `self.len` bytes (zeros
+            // where nothing was written) and lives as long as `self`.
+            unsafe { std::slice::from_raw_parts(self.ptr, len.min(self.len)) }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: the mapping made in `new`.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+
+    /// Reads a table and parses it.
+    fn sysctl_entries(name: &CStr) -> Option<Vec<Entry>> {
         // The table can grow between asking for its size and reading it.
         for _ in 0..3 {
             let mut len: libc::size_t = 0;
@@ -230,15 +299,14 @@ mod imp {
             if rc != 0 {
                 return None;
             }
-            let mut buf = vec![0u8; len + len / 8 + 4096];
-            let mut got: libc::size_t = buf.len();
+            let buf = Mapped::new(len + len / 8 + 4096)?;
+            let mut got: libc::size_t = buf.len;
             // SAFETY: `buf` is writable for `got` bytes.
             let rc = unsafe {
-                libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut got, std::ptr::null_mut(), 0)
+                libc::sysctlbyname(name.as_ptr(), buf.ptr.cast(), &mut got, std::ptr::null_mut(), 0)
             };
             if rc == 0 {
-                buf.truncate(got);
-                return Some(buf);
+                return Some(parse(buf.bytes(got)));
             }
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
                 return None;
@@ -422,7 +490,77 @@ mod imp {
             Network::Tcp => c"net.inet.tcp.pcblist_n",
             Network::Udp => c"net.inet.udp.pcblist_n",
         };
-        sysctl(name).map(|buf| parse(&buf)).unwrap_or_default()
+        sysctl_entries(name).unwrap_or_default()
+    }
+
+    /// One reading of a socket table.
+    pub(super) struct Table {
+        /// When the reading began. Every socket in it existed at some point
+        /// at or after this.
+        pub read_at: Instant,
+        /// The same moment as wall-clock microseconds, for telling reused
+        /// process ids apart (see [`describe`]).
+        pub scanned_at: u64,
+        pub entries: Vec<Entry>,
+    }
+
+    /// The latest reading of one table, and whether one is under way.
+    #[derive(Default)]
+    struct Slot {
+        latest: Option<Arc<Table>>,
+        reading: bool,
+    }
+
+    struct Tables {
+        slots: [Mutex<Slot>; 2],
+        read: [Condvar; 2],
+    }
+
+    static TABLES: Tables = Tables {
+        slots: [Mutex::new(Slot { latest: None, reading: false }), Mutex::new(Slot { latest: None, reading: false })],
+        read: [Condvar::new(), Condvar::new()],
+    };
+
+    /// Clears the "reading" mark even if the reading panics, so that the
+    /// lookups waiting for it do not wait forever.
+    struct Reading(usize);
+
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            let mut slot = TABLES.slots[self.0].lock().unwrap_or_else(|e| e.into_inner());
+            slot.reading = false;
+            TABLES.read[self.0].notify_all();
+        }
+    }
+
+    /// A reading of `network`'s table that began at or after `since`: the
+    /// latest one if it qualifies, otherwise a new one. One reading at a
+    /// time; lookups that arrive while one is under way wait for it, and
+    /// read again only if it began too early for them.
+    pub(super) fn table(network: Network, since: Instant) -> Arc<Table> {
+        let i = match network {
+            Network::Tcp => 0,
+            Network::Udp => 1,
+        };
+        let mut slot = TABLES.slots[i].lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(table) = slot.latest.as_ref().filter(|t| t.read_at >= since) {
+                return table.clone();
+            }
+            if !slot.reading {
+                break;
+            }
+            slot = TABLES.read[i].wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+        slot.reading = true;
+        drop(slot);
+        let reading = Reading(i);
+        let read_at = Instant::now();
+        let scanned_at = now_micros();
+        let table = Arc::new(Table { read_at, scanned_at, entries: entries(network) });
+        TABLES.slots[i].lock().unwrap_or_else(|e| e.into_inner()).latest = Some(table.clone());
+        drop(reading);
+        table
     }
 
     /// Turns the fitting sockets into an answer, asking `describe` about
@@ -463,10 +601,10 @@ mod imp {
         }
     }
 
-    pub fn identify(query: &Query) -> Identity {
-        let scanned_at = now_micros();
-        let found = candidates(&entries(query.network), query);
-        decide(&found, |pid| describe(pid, scanned_at))
+    pub fn identify(query: &Query, since: Instant) -> Identity {
+        let table = table(query.network, since);
+        let found = candidates(&table.entries, query);
+        decide(&found, |pid| describe(pid, table.scanned_at))
     }
 
     /// The local address of a table entry: IPv4 when the socket carries
@@ -480,29 +618,31 @@ mod imp {
         SocketAddr::new(ip, entry.port)
     }
 
-    pub fn sockets_where(keep: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
+    pub fn sockets_where(keep: &dyn Fn(Network, SocketAddr) -> bool, since: Instant) -> Vec<OwnedSocket> {
         // One scan: a pid is looked up once, and cannot be reused by another
         // process within it in any way that matters.
-        let scanned_at = now_micros();
-        let mut known: HashMap<u32, (String, String)> = HashMap::new();
-        let mut describe_once = |pid: u32| -> (String, String) {
+        // The two tables may have been read at different moments; a process
+        // is checked against the reading its socket was found in.
+        let tables = [table(Network::Tcp, since), table(Network::Udp, since)];
+        let mut known: HashMap<(u32, u64), (String, String)> = HashMap::new();
+        let mut describe_once = |pid: u32, scanned_at: u64| -> (String, String) {
             known
-                .entry(pid)
+                .entry((pid, scanned_at))
                 .or_insert_with(|| {
                     describe(pid, scanned_at).map(|d| (d.info.name, d.info.path)).unwrap_or_default()
                 })
                 .clone()
         };
         let mut out = Vec::new();
-        for network in [Network::Tcp, Network::Udp] {
-            for entry in entries(network) {
+        for (network, table) in [Network::Tcp, Network::Udp].into_iter().zip(&tables) {
+            for entry in table.entries.iter().copied() {
                 let local = local_of(&entry);
                 if !keep(network, local) {
                     continue;
                 }
-                let (name, path) = describe_once(entry.pid);
+                let (name, path) = describe_once(entry.pid, table.scanned_at);
                 let origin = (entry.origin != 0)
-                    .then(|| describe_once(entry.origin))
+                    .then(|| describe_once(entry.origin, table.scanned_at))
                     .filter(|(name, _)| !name.is_empty());
                 out.push(OwnedSocket { network, local, pid: entry.pid, name, path, origin });
             }
@@ -540,11 +680,11 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn identify(_: &Query) -> Identity {
+    pub fn identify(_: &Query, _: Instant) -> Identity {
         Identity::Unknown
     }
 
-    pub fn sockets_where(_: &dyn Fn(Network, SocketAddr) -> bool) -> Vec<OwnedSocket> {
+    pub fn sockets_where(_: &dyn Fn(Network, SocketAddr) -> bool, _: Instant) -> Vec<OwnedSocket> {
         Vec::new()
     }
 
@@ -1006,6 +1146,23 @@ pub(crate) mod tests {
         // Used again here, it is this process's again.
         socket.send(b"y").unwrap();
         assert!(matches!(identify(&q), Identity::Found(info) if info.pid == std::process::id()));
+    }
+
+    /// 11.3: a reading of the table serves every lookup that may use it,
+    /// and never one for a connection that arrived after it began.
+    #[test]
+    fn table_readings_are_shared_but_never_older_than_asked() {
+        use std::time::Instant;
+        let first = super::imp::table(Network::Udp, Instant::now());
+        let again = super::imp::table(Network::Udp, first.read_at);
+        assert!(again.read_at >= first.read_at);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let since = Instant::now();
+        let fresh = super::imp::table(Network::Udp, since);
+        assert!(fresh.read_at >= since, "a reading from before the socket existed is not used");
+        assert!(fresh.entries.iter().any(|e| e.port == port), "the new socket is in it");
+        assert!(matches!(identify_since(&query(Network::Udp, socket.local_addr().unwrap(), None), since), Identity::Found(_)));
     }
 
     #[test]

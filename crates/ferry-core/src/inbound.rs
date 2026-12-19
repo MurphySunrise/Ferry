@@ -135,6 +135,7 @@ pub async fn start_with(
                     let options = options.load_full();
                     tokio::spawn(async move {
                         let _ = stream.set_nodelay(true);
+                        keep_alive(&stream);
                         if let Err(e) = serve(stream, peer, handler, options).await {
                             debug!("入站连接 {peer} 握手失败：{e}");
                         }
@@ -149,6 +150,39 @@ pub async fn start_with(
         }
     });
     Ok(MixedListener { addr, task: Some(task) })
+}
+
+/// Probes an idle client connection so that one whose client vanished (a
+/// LAN device that left, a machine that went to sleep) is noticed and its
+/// resources released, instead of lasting until the far end of the relay
+/// gives up: after 60 s without traffic, every 15 s, closed after 4
+/// unanswered probes. A client that is merely quiet answers the probes from
+/// its kernel and is kept as long as it likes.
+fn keep_alive(stream: &TcpStream) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| {
+            // SAFETY: setsockopt on a socket this function borrows, with an
+            // int option value of the right size.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    (&value as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        };
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 60);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = stream;
 }
 
 async fn serve(stream: TcpStream, peer: SocketAddr, handler: Arc<dyn InboundHandler>, options: Arc<InboundOptions>) -> io::Result<()> {

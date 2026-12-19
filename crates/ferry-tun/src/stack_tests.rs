@@ -345,6 +345,33 @@ impl Client {
         self.sockets.add(socket)
     }
 
+    /// Like [`Client::connect`], with `buf` bytes for each of the client's
+    /// own socket buffers (the benchmarks keep the client's share small).
+    fn connect_sized(&mut self, local_port: u16, remote: impl Into<SocketAddr>, buf: usize) -> SocketHandle {
+        let remote = remote.into();
+        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; buf]), tcp::SocketBuffer::new(vec![0u8; buf]));
+        socket.connect(self.iface.context(), (IpAddress::from(remote.ip()), remote.port()), local_port).unwrap();
+        self.sockets.add(socket)
+    }
+
+    /// One exchange without the fixed pause of [`Client::step`]: the stack
+    /// and handler tasks get a few turns of the (single-threaded) runtime.
+    async fn step_fast(&mut self, h: &mut Harness) {
+        let now = SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64);
+        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+        for p in self.dev.tx.drain(..) {
+            h.dev.inject(p);
+        }
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
+        while let Ok(p) = h.out.try_recv() {
+            self.dev.rx.push_back(p);
+        }
+        let now = SmolInstant::from_micros(self.epoch.elapsed().as_micros() as i64);
+        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+    }
+
     fn socket(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut(handle)
     }
@@ -1702,4 +1729,168 @@ async fn malformed_ipv6_packets_do_not_panic() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks (11.1, 11.6, 11.15): throughput, memory and CPU of the stack with
+// the in-memory device. Run one at a time, in release mode:
+//
+//   cargo test --release -p ferry-tun --lib -- --ignored --nocapture --test-threads=1 bench_
+//
+// The client (a second smoltcp) and the echo handler run in the same process
+// and on the same thread, so every figure includes their share; the numbers
+// are for comparing versions of the stack, not absolute costs.
+// ---------------------------------------------------------------------------
+
+/// This process's physical footprint, the figure Activity Monitor shows.
+fn footprint() -> u64 {
+    // SAFETY: the buffer is a zeroed rusage_info_v2, which is what flavor
+    // RUSAGE_INFO_V2 writes; the call only fills it.
+    unsafe {
+        let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+        let ptr = &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t;
+        if libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, ptr) == 0 {
+            return info.ri_phys_footprint;
+        }
+    }
+    0
+}
+
+/// CPU time (user + system) this process has used.
+fn cpu_time() -> Duration {
+    // SAFETY: getrusage fills the zeroed struct it is given.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        tv(usage.ru_utime) + tv(usage.ru_stime)
+    }
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Moves `total` bytes each way through the echo handler on one connection.
+#[tokio::test(flavor = "current_thread")]
+#[ignore]
+async fn bench_throughput() {
+    let mut h = harness();
+    let mut c = Client::new();
+    let s = c.connect(45000, remote(PORT_ECHO));
+    c.until(&mut h, "handshake", |c| c.socket(s).may_send()).await;
+    c.session(&mut h).await;
+    let total: usize = 256 << 20;
+    let chunk = pattern(64 * 1024);
+    let (mut sent, mut got) = (0usize, 0usize);
+    let started = Instant::now();
+    let cpu = cpu_time();
+    while got < total {
+        let sock = c.socket(s);
+        while sent < total && sock.can_send() {
+            let n = sock.send_slice(&chunk[..(total - sent).min(chunk.len())]).unwrap();
+            sent += n;
+            if n == 0 {
+                break;
+            }
+        }
+        while sock.can_recv() {
+            got += sock.recv(|d| (d.len(), d.len())).unwrap();
+        }
+        c.step_fast(&mut h).await;
+        assert!(started.elapsed() < Duration::from_secs(120), "stalled at {got}");
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "BENCH throughput: {} MiB each way in {:.2} s = {:.0} MiB/s per direction; CPU {:.2} s; footprint {:.1} MiB",
+        total >> 20,
+        secs,
+        (total >> 20) as f64 / secs,
+        (cpu_time() - cpu).as_secs_f64(),
+        mib(footprint())
+    );
+}
+
+/// 1000 connections: established with a small exchange, then a bulk
+/// exchange on every one, then idle, then closed. Footprint after each.
+#[tokio::test(flavor = "current_thread")]
+#[ignore]
+async fn bench_memory_1000() {
+    const N: u16 = 1000;
+    const CLIENT_BUF: usize = 4096;
+    const BULK: usize = 128 * 1024;
+    let mut h = harness();
+    let mut c = Client::new();
+    let base = footprint();
+    let handles: Vec<SocketHandle> = (0..N).map(|i| c.connect_sized(20000 + i, remote(PORT_ECHO), CLIENT_BUF)).collect();
+    c.until(&mut h, "all handshakes", |c| handles.iter().all(|s| c.socket(*s).may_send())).await;
+
+    // Everything the handler sends back, per connection.
+    async fn echo_all(c: &mut Client, h: &mut Harness, handles: &[SocketHandle], data: &[u8]) {
+        let mut sent = vec![0usize; handles.len()];
+        let mut got = vec![0usize; handles.len()];
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while got.iter().any(|g| *g < data.len()) {
+            for (i, handle) in handles.iter().enumerate() {
+                let s = c.socket(*handle);
+                if sent[i] < data.len() && s.can_send() {
+                    sent[i] += s.send_slice(&data[sent[i]..]).unwrap();
+                }
+                while s.can_recv() {
+                    got[i] += s.recv(|d| (d.len(), d.len())).unwrap();
+                }
+            }
+            c.step_fast(h).await;
+            assert!(Instant::now() < deadline, "stalled");
+        }
+    }
+    let started = Instant::now();
+    echo_all(&mut c, &mut h, &handles, &pattern(100)).await;
+    let small = footprint();
+    let cpu = cpu_time();
+    echo_all(&mut c, &mut h, &handles, &pattern(BULK)).await;
+    let bulk_secs = started.elapsed().as_secs_f64();
+    let bulk_cpu = (cpu_time() - cpu).as_secs_f64();
+    let after_bulk = footprint();
+
+    // Idle: nothing sent for a while; the client keeps answering.
+    let cpu = cpu_time();
+    let idle_from = Instant::now();
+    while idle_from.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        c.step(&mut h).await;
+    }
+    let idle_cpu = (cpu_time() - cpu).as_secs_f64();
+    let idle = footprint();
+
+    for handle in &handles {
+        c.socket(*handle).close();
+    }
+    c.until(&mut h, "all closed", |c| {
+        handles.iter().all(|s| matches!(c.socket(*s).state(), tcp::State::TimeWait | tcp::State::Closed))
+    })
+    .await;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.step(&mut h).await;
+    }
+    let closed = footprint();
+    let per = |x: u64| (x.saturating_sub(base)) as f64 / N as f64 / 1024.0;
+    println!(
+        "BENCH memory {N} conns (client buffers {CLIENT_BUF} B each way, in the same process): \
+         base {:.1} MiB; after small exchange {:.1} MiB ({:.1} KiB/conn); after {} KiB echo each {:.1} MiB ({:.1} KiB/conn, \
+         {:.1} s, CPU {:.1} s); idle 10 s {:.1} MiB ({:.1} KiB/conn, CPU {:.3} s); after close {:.1} MiB",
+        mib(base),
+        mib(small),
+        per(small),
+        BULK / 1024,
+        mib(after_bulk),
+        per(after_bulk),
+        bulk_secs,
+        bulk_cpu,
+        mib(idle),
+        per(idle),
+        idle_cpu,
+        mib(closed)
+    );
 }

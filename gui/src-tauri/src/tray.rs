@@ -101,7 +101,7 @@ fn send(app: &AppHandle, method: &'static str, path: &'static str, body: Value) 
             ),
             Err(_) => Some("无法连接内核".into()),
         };
-        refresh(&app, true);
+        let _ = refresh(&app, true);
         let _ = app.emit("ferry://changed", ());
         if let Some(message) = failure {
             crate::notify(&app, message);
@@ -111,7 +111,8 @@ fn send(app: &AppHandle, method: &'static str, path: &'static str, body: Value) 
 
 /// Reads the core's state and updates the check marks. `force` redraws even
 /// when nothing changed, which undoes the check mark macOS flips on click.
-pub fn refresh(app: &AppHandle, force: bool) {
+/// Returns whether the core answered.
+pub fn refresh(app: &AppHandle, force: bool) -> bool {
     let core = app.state::<Core>();
     let tray = app.state::<Tray>();
     let get = |path: &str| -> Option<Value> {
@@ -135,9 +136,10 @@ pub fn refresh(app: &AppHandle, force: bool) {
         _ => Shown::default(),
     };
 
+    let reachable = now.reachable;
     let mut shown = tray.shown.lock().unwrap();
     if !force && *shown == now {
-        return;
+        return reachable;
     }
     let _ = tray.sys_proxy.set_enabled(now.reachable);
     let _ = tray.tun.set_enabled(now.reachable);
@@ -148,4 +150,5 @@ pub fn refresh(app: &AppHandle, force: bool) {
         let _ = item.set_checked(now.reachable && now.mode == id);
     }
     *shown = now;
+    reachable
 }

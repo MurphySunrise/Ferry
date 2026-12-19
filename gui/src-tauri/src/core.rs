@@ -149,10 +149,16 @@ impl Core {
 
     /// Starts the core as a child unless one is already answering or starting.
     pub fn ensure(&self) {
+        self.ensure_known(false);
+    }
+
+    /// [`Core::ensure`] when the caller has just had an answer from the
+    /// core (`answered`); otherwise the core is asked first.
+    pub fn ensure_known(&self, answered: bool) {
         if self.busy.load(Ordering::SeqCst) {
             return;
         }
-        if self.answering() {
+        if answered || self.answering() {
             self.failures.store(0, Ordering::SeqCst);
             *self.error.lock().unwrap() = None;
             return;

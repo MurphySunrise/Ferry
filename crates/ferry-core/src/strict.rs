@@ -319,13 +319,21 @@ pub fn build_scope(
     Scope { sockets: owners.keys().copied().collect(), targets, owners }
 }
 
+/// How old a reading of the socket tables, made for a connection's lookup,
+/// may be and still serve a scan. A socket opened since is picked up by the
+/// next scan, as it would be if it had opened just after this one.
+const SCAN_REUSE: Duration = Duration::from_millis(500);
+
 /// Reads the socket tables for the programs in `apps`. Blocking; about
-/// 0.2 ms with a couple of hundred sockets.
+/// 0.2 ms with a couple of hundred sockets, nothing when a lookup read them
+/// within the last [`SCAN_REUSE`].
 pub fn scan(apps: &[String], targets: &[Target], tunnel: Option<(Ipv4Addr, u8)>) -> Scope {
     if apps.is_empty() {
         return build_scope(apps, targets, &[], tunnel, std::process::id());
     }
-    let sockets = crate::process::sockets_where(|_, local| steerable(local, tunnel).is_some());
+    let now = std::time::Instant::now();
+    let since = now.checked_sub(SCAN_REUSE).unwrap_or(now);
+    let sockets = crate::process::sockets_where_since(|_, local| steerable(local, tunnel).is_some(), since);
     build_scope(apps, targets, &sockets, tunnel, std::process::id())
 }
 

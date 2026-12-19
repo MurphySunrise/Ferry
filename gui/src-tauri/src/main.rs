@@ -57,14 +57,14 @@ fn retry_core(core: State<'_, Core>) {
 #[tauri::command(async)]
 fn install_service(app: AppHandle, core: State<'_, Core>) -> Result<(), String> {
     let result = core.service(true);
-    tray::refresh(&app, true);
+    let _ = tray::refresh(&app, true);
     result
 }
 
 #[tauri::command(async)]
 fn uninstall_service(app: AppHandle, core: State<'_, Core>) -> Result<(), String> {
     let result = core.service(false);
-    tray::refresh(&app, true);
+    let _ = tray::refresh(&app, true);
     result
 }
 
@@ -167,9 +167,11 @@ fn main() {
             // Keeps a core running, the tray's check marks current, and the
             // system proxy from pointing at a core that is no longer there.
             let watcher = handle.clone();
+            // One status poll per round serves both: the tray, and telling
+            // whether a core answers (no separate probe).
             std::thread::spawn(move || loop {
-                watcher.state::<Core>().ensure();
-                tray::refresh(&watcher, false);
+                let answered = tray::refresh(&watcher, false);
+                watcher.state::<Core>().ensure_known(answered);
                 if let Some(message) = watcher.state::<Core>().guard_system_proxy() {
                     notify_quietly(&watcher, message);
                 }

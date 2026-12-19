@@ -465,8 +465,13 @@ impl Dispatcher {
     /// Returns false for a connection that must not be carried at all: one
     /// that Ferry itself opened and that came back in through TUN. Relaying
     /// it would open another connection that comes back the same way.
+    ///
+    /// `since`: a reading of the socket table made at or after this moment
+    /// will do (see [`crate::process::identify_since`]); the moment the
+    /// connection was seen, so that connections arriving together share one
+    /// reading of the table.
     #[must_use]
-    fn identify(&self, rt: &Runtime, session: &mut Session, remote: Option<SocketAddr>) -> bool {
+    fn identify(&self, rt: &Runtime, session: &mut Session, remote: Option<SocketAddr>, since: Instant) -> bool {
         let decides_route = self.mode() == Mode::Rule && session.special_proxy.is_none() && rt.rules.uses_process();
         session.process = None;
         session.process_path = None;
@@ -484,12 +489,14 @@ impl Dispatcher {
             // at all, which the session does not carry.
             (_, Network::Udp) => None,
         };
-        let mut found = crate::process::identify(&Query { network: session.network, local: session.source, remote });
+        let mut found =
+            crate::process::identify_since(&Query { network: session.network, local: session.source, remote }, since);
         if found == Identity::Unknown && session.network == Network::Udp {
             // A SOCKS5 UDP association is also known by its TCP control
             // connection: the application that asked for it.
             if let Some(control) = session.control_source {
-                found = crate::process::identify(&Query { network: Network::Tcp, local: control, remote: session.inbound_addr });
+                let query = Query { network: Network::Tcp, local: control, remote: session.inbound_addr };
+                found = crate::process::identify_since(&query, since);
             }
         }
         let me = std::process::id();
@@ -601,6 +608,8 @@ impl Dispatcher {
 #[async_trait]
 impl InboundHandler for Dispatcher {
     async fn handle_tcp(&self, mut stream: BoxStream, mut session: Session) {
+        // The application's socket was in the kernel's table by now.
+        let seen = Instant::now();
         // Where the application's socket is connected, as it addressed it.
         let addressed = session.target.socket_addr();
         match self.restore_domain(&session.target) {
@@ -614,7 +623,7 @@ impl InboundHandler for Dispatcher {
         let rt = self.runtime.load_full();
         // Before sniffing: a program that sends its request and closes at
         // once may be gone from the socket table a moment later.
-        if !self.identify(&rt, &mut session, addressed) {
+        if !self.identify(&rt, &mut session, addressed, seen) {
             debug!("[TCP] {} → {} 是 Ferry 自己的连接又回到了虚拟网卡，丢弃", session.source, session.target);
             return;
         }
@@ -670,10 +679,11 @@ impl InboundHandler for Dispatcher {
     }
 
     async fn handle_udp(&self, assoc: Box<dyn UdpAssociation>, mut session: Session) {
+        let seen = Instant::now();
         let assoc: Arc<dyn UdpAssociation> = Arc::from(assoc);
         session.network = Network::Udp;
         let addressed = session.target.socket_addr();
-        if !self.identify(&self.runtime.load_full(), &mut session, addressed) {
+        if !self.identify(&self.runtime.load_full(), &mut session, addressed, seen) {
             debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
             return;
         }
@@ -721,12 +731,21 @@ impl InboundHandler for Dispatcher {
             // taken by another program (or its pid reused) while this
             // association lives. Look again rather than keep a stale owner.
             let moved = assoc.source().filter(|source| *source != session.source);
-            if moved.is_some() || identified_at.elapsed() >= self.udp_reidentify_every() {
-                if let Some(source) = moved {
-                    session.source = source;
-                }
+            let every = self.udp_reidentify_every();
+            if moved.is_some() || identified_at.elapsed() >= every {
+                // A new socket must be looked for in a reading made after
+                // its packet arrived. The periodic check is satisfied by a
+                // reading from the last fifth of the period, so that many
+                // associations checking at about the same time share one.
+                let since = match moved {
+                    Some(source) => {
+                        session.source = source;
+                        Instant::now()
+                    }
+                    None => identified_at + every - every / 5,
+                };
                 let before = owner(&session);
-                if !self.identify(&rt, &mut session, dst.socket_addr()) {
+                if !self.identify(&rt, &mut session, dst.socket_addr(), since) {
                     debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
                     break;
                 }
@@ -1427,7 +1446,7 @@ mod tests {
         let plain = dispatcher();
         let rt = plain.runtime.load_full();
         let mut session = Session::new(Network::Tcp, InboundKind::Socks5, mine, Target::domain("other.test", 80));
-        assert!(plain.identify(&rt, &mut session, None));
+        assert!(plain.identify(&rt, &mut session, None, Instant::now()));
         assert_eq!(session.process_state, ProcessState::Ok);
         assert_eq!(session.process.as_deref(), Some(name.as_str()));
         assert_eq!(session.process_path.as_deref().map(std::path::Path::new), Some(me.as_path()));

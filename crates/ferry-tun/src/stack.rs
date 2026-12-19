@@ -21,13 +21,14 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use ferry_common::{InboundHandler, InboundKind, Network, Session, Target, UdpAssociation};
 use ferry_dns::Dns;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
@@ -37,7 +38,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use crate::device::PacketDevice;
@@ -47,6 +48,9 @@ use crate::packet::{self, ICMPV6_ECHO_REQUEST, PROTO_ICMP, PROTO_ICMPV6, PROTO_T
 const TCP_RX_BUFFER: usize = 64 * 1024;
 /// Bytes we may have in flight towards the local application.
 const TCP_TX_BUFFER: usize = 64 * 1024;
+/// A send buffer with nothing in it for this long is handed back to the
+/// system; it is faulted in again, page by page, by the next write.
+const TX_RELEASE_AFTER: Duration = Duration::from_secs(2);
 const MAX_TCP_CONNS: usize = 4096;
 const MAX_UDP_ASSOCS: usize = 4096;
 /// The other end of every handshake is this machine's own kernel, which
@@ -56,10 +60,21 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A connection whose handler has finished is reset after this long even if
 /// the application still has not taken everything that was sent to it.
 const LINGER_HARD_LIMIT: Duration = Duration::from_secs(300);
-const TO_APP_CHUNKS: usize = 8;
+/// Data taken out of a socket for its handler is queued in chunks of at
+/// most `TO_APP_CHUNK` bytes, at most `TO_APP_CHUNKS` of them: what a slow
+/// handler can make the stack hold for one connection, beyond the socket's
+/// own buffer, is bounded by their product (64 KiB). Likewise for the
+/// other direction.
+const TO_APP_CHUNKS: usize = 4;
+const TO_APP_CHUNK: usize = 16 * 1024;
 const FROM_APP_CHUNKS: usize = 4;
-const MAX_WRITE_CHUNK: usize = 32 * 1024;
+const MAX_WRITE_CHUNK: usize = 16 * 1024;
+/// Packets queued for one UDP association. Fragments are dropped on the way
+/// in, so a packet carries at most one MTU.
 const UDP_QUEUE: usize = 64;
+/// DNS queries being answered at once; more are dropped (the application
+/// asks again), so a flood of queries cannot pile up tasks.
+const DNS_INFLIGHT: usize = 256;
 /// Packets taken from the device before sockets are serviced again.
 const RX_BATCH: usize = 64;
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(1);
@@ -336,6 +351,100 @@ fn send_udp<D: PacketDevice>(
 }
 
 // ---------------------------------------------------------------------------
+// Socket buffer memory
+// ---------------------------------------------------------------------------
+
+/// The receive and send buffers of one TCP connection, mapped straight from
+/// the kernel rather than taken from the allocator:
+///
+/// - pages become resident only when something is written to them, so a
+///   connection that only ever holds a little data costs a page or two, not
+///   the full 128 KiB (11.1: the buffers grow with use, up to their size);
+/// - a send buffer that has been empty for [`TX_RELEASE_AFTER`] is replaced
+///   by fresh, untouched pages, so a connection that moved a lot of data
+///   once and is now idle stops holding it;
+/// - everything goes back to the system the moment the connection is
+///   removed. Memory freed to the allocator is kept by it for reuse (the
+///   macOS allocator does not hand it back), so after a burst of thousands
+///   of connections the process would otherwise stay at its peak size.
+///
+/// The receive buffer is never replaced while the connection lives: smoltcp
+/// keeps out-of-order segments in its free part, which cannot be told from
+/// outside.
+struct SocketMemory {
+    base: NonNull<u8>,
+}
+
+// SAFETY: plain memory, owned by this value; the stack task is the only one
+// to touch it.
+unsafe impl Send for SocketMemory {}
+
+impl SocketMemory {
+    const LEN: usize = TCP_RX_BUFFER + TCP_TX_BUFFER;
+
+    fn new() -> io::Result<SocketMemory> {
+        // SAFETY: an anonymous private mapping at an address of the kernel's
+        // choosing; nothing else is affected.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Self::LEN,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(SocketMemory { base: NonNull::new(p.cast()).expect("mmap does not return null on success") })
+    }
+
+    /// The receive and the send buffer.
+    ///
+    /// # Safety
+    ///
+    /// The slices must not be used after `self` is dropped: the socket they
+    /// are given to has to be removed from its set first.
+    unsafe fn buffers(&self) -> (&'static mut [u8], &'static mut [u8]) {
+        let rx = std::slice::from_raw_parts_mut(self.base.as_ptr(), TCP_RX_BUFFER);
+        let tx = std::slice::from_raw_parts_mut(self.base.as_ptr().add(TCP_RX_BUFFER), TCP_TX_BUFFER);
+        (rx, tx)
+    }
+
+    /// Replaces the send buffer's pages with untouched ones. Only for a send
+    /// buffer that holds nothing: its contents become zeros.
+    fn release_tx(&self) {
+        // SAFETY: remaps exactly the send buffer's range, which this value
+        // mapped and owns; MAP_FIXED over our own mapping drops its pages.
+        // smoltcp reads the send buffer only for queued data, of which
+        // there is none, and is not running while this is called (the stack
+        // task owns both).
+        unsafe {
+            let tx = self.base.as_ptr().add(TCP_RX_BUFFER);
+            libc::mmap(
+                tx.cast(),
+                TCP_TX_BUFFER,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+        }
+    }
+}
+
+impl Drop for SocketMemory {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `new`; its socket is gone by now.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), Self::LEN);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The stack
 // ---------------------------------------------------------------------------
 
@@ -358,6 +467,15 @@ struct Io {
     drained_since: Option<Instant>,
 }
 
+/// The send buffer's memory, as far as giving it back goes.
+#[derive(Default)]
+struct TxMemory {
+    /// Since when the send buffer has been empty.
+    empty_since: Option<Instant>,
+    /// Its pages were handed back and nothing has been written since.
+    released: bool,
+}
+
 enum Phase {
     /// Waiting for the three-way handshake.
     Pending,
@@ -371,6 +489,10 @@ struct Conn {
     flow: Flow,
     created: Instant,
     phase: Phase,
+    tx_memory: TxMemory,
+    /// The socket's buffers. Declared last: the socket is removed from the
+    /// set before a `Conn` is dropped (see [`Stack::remove_conn`]).
+    memory: SocketMemory,
 }
 
 struct Stack<D: PacketDevice> {
@@ -378,7 +500,10 @@ struct Stack<D: PacketDevice> {
     cfg: StackConfig,
     handler: Arc<dyn InboundHandler>,
     dns: Arc<Dns>,
+    dns_inflight: Arc<Semaphore>,
     iface: Interface,
+    /// Declared before `conns`, so that it is dropped first: its sockets
+    /// borrow the memory the connections own.
     sockets: SocketSet<'static>,
     conns: Vec<Conn>,
     /// Every live connection by address pair.
@@ -386,7 +511,6 @@ struct Stack<D: PacketDevice> {
     udp: HashMap<SocketAddr, UdpEntry>,
     wake: Arc<Notify>,
     txbuf: Vec<u8>,
-    scratch: BytesMut,
     epoch: Instant,
     ident: Arc<AtomicU16>,
 }
@@ -486,6 +610,7 @@ impl<D: PacketDevice> Stack<D> {
             cfg,
             handler,
             dns,
+            dns_inflight: Arc::new(Semaphore::new(DNS_INFLIGHT)),
             iface,
             sockets: SocketSet::new(Vec::new()),
             conns: Vec::new(),
@@ -493,7 +618,6 @@ impl<D: PacketDevice> Stack<D> {
             udp: HashMap::new(),
             wake: Arc::new(Notify::new()),
             txbuf,
-            scratch: BytesMut::with_capacity(TCP_RX_BUFFER),
             epoch: Instant::now(),
             ident: Arc::new(AtomicU16::new(seed() as u16)),
         }
@@ -625,10 +749,18 @@ impl<D: PacketDevice> Stack<D> {
             tracing::warn!("TUN connection limit reached, refusing {} -> {}", flow.0, flow.1);
             return; // smoltcp answers with a reset
         }
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUFFER]),
-            tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUFFER]),
-        );
+        let memory = match SocketMemory::new() {
+            Ok(memory) => memory,
+            Err(e) => {
+                tracing::warn!("no memory for a TUN connection, refusing {} -> {}: {e}", flow.0, flow.1);
+                return; // smoltcp answers with a reset
+            }
+        };
+        // SAFETY: the socket lives in `self.sockets` and is removed from it
+        // before its `Conn`, which owns `memory`, is dropped (`remove_conn`,
+        // `shutdown`, and field order for the stack as a whole).
+        let (rx, tx) = unsafe { memory.buffers() };
+        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(rx), tcp::SocketBuffer::new(tx));
         socket.set_nagle_enabled(false);
         // Probe idle connections, and give up on one whose peer has not
         // answered anything (data or probe) for three minutes.
@@ -639,17 +771,26 @@ impl<D: PacketDevice> Stack<D> {
             return; // port 0
         }
         let handle = self.sockets.add(socket);
-        self.conns.push(Conn { handle, flow, created: Instant::now(), phase: Phase::Pending });
+        self.conns.push(Conn {
+            handle,
+            flow,
+            created: Instant::now(),
+            phase: Phase::Pending,
+            tx_memory: TxMemory::default(),
+            memory,
+        });
         self.flows.insert(flow, handle);
     }
 
     /// Forgets the connection at `index` together with its socket.
     fn remove_conn(&mut self, index: usize) {
         let conn = self.conns.swap_remove(index);
-        self.sockets.remove(conn.handle);
+        // The socket first: it borrows `conn.memory`.
+        drop(self.sockets.remove(conn.handle));
         if self.flows.get(&conn.flow) == Some(&conn.handle) {
             self.flows.remove(&conn.flow);
         }
+        drop(conn);
     }
 
     /// Makes room in a full table, so that one program opening connections
@@ -770,6 +911,7 @@ impl<D: PacketDevice> Stack<D> {
                         break;
                     }
                     let chunk = io.pending.as_mut().expect("set above");
+                    conn.tx_memory.released = false;
                     match socket.send_slice(chunk) {
                         Ok(n) if n == chunk.len() => io.pending = None,
                         Ok(n) => {
@@ -790,12 +932,16 @@ impl<D: PacketDevice> Stack<D> {
                     while !drop_tx && socket.can_recv() {
                         match tx.try_reserve() {
                             Ok(permit) => {
-                                let scratch = &mut self.scratch;
+                                // A copy of its own for each chunk: a slice of
+                                // a shared buffer would keep all of that buffer
+                                // alive for as long as any chunk of it waits.
+                                let mut chunk = Bytes::new();
                                 let _ = socket.recv(|data| {
-                                    scratch.extend_from_slice(data);
-                                    (data.len(), ())
+                                    let n = data.len().min(TO_APP_CHUNK);
+                                    chunk = Bytes::copy_from_slice(&data[..n]);
+                                    (n, ())
                                 });
-                                permit.send(scratch.split().freeze());
+                                permit.send(chunk);
                             }
                             Err(TrySendError::Full(())) => break,
                             Err(TrySendError::Closed(())) => drop_tx = true,
@@ -823,6 +969,17 @@ impl<D: PacketDevice> Stack<D> {
                 // has been given all of it (or has gone).
                 if socket.state() == tcp::State::Closed && !(io.to_app.is_some() && socket.can_recv()) {
                     return false;
+                }
+
+                // An idle connection gives its send buffer's pages back.
+                if socket.send_queue() == 0 {
+                    let since = *conn.tx_memory.empty_since.get_or_insert_with(Instant::now);
+                    if !conn.tx_memory.released && since.elapsed() >= TX_RELEASE_AFTER {
+                        conn.memory.release_tx();
+                        conn.tx_memory.released = true;
+                    }
+                } else {
+                    conn.tx_memory.empty_since = None;
                 }
                 if io.app_gone || (io.to_app.is_none() && io.from_app.is_none() && io.pending.is_none()) {
                     // The handler is done. Give the application time to close
@@ -880,12 +1037,17 @@ impl<D: PacketDevice> Stack<D> {
         let dst = SocketAddr::new(dst_ip, dst_port);
 
         if self.cfg.dns_hijack && dst_port == 53 {
+            let Ok(permit) = self.dns_inflight.clone().try_acquire_owned() else {
+                tracing::debug!("too many DNS queries in flight, dropping one from {src}");
+                return;
+            };
             let dns = self.dns.clone();
             let dev = self.device.clone();
             let ident = self.ident.clone();
             let mtu = self.cfg.mtu;
             let query = Bytes::copy_from_slice(payload);
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Some(answer) = dns.handle_query(&query).await {
                     // The answer must appear to come from the server that was asked.
                     if let Err(e) = send_udp(&*dev, mtu, dst, src, &answer, &ident) {
@@ -896,8 +1058,7 @@ impl<D: PacketDevice> Stack<D> {
             return;
         }
 
-        self.scratch.extend_from_slice(payload);
-        let data = self.scratch.split().freeze();
+        let data = Bytes::copy_from_slice(payload);
         let data = match self.udp.get(&src) {
             Some(entry) => match entry.tx.try_send((data, dst)) {
                 Ok(()) | Err(TrySendError::Full(_)) => return, // a full queue is packet loss
@@ -950,7 +1111,9 @@ impl<D: PacketDevice> Stack<D> {
             self.sockets.get_mut::<tcp::Socket>(conn.handle).abort();
         }
         self.egress();
-        self.conns.clear();
+        while !self.conns.is_empty() {
+            self.remove_conn(self.conns.len() - 1);
+        }
         self.udp.clear();
     }
 }

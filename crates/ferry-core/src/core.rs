@@ -2158,12 +2158,31 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
     // A group whose members all failed their test refuses connections (or
     // goes direct, if its policy says so). The failure may have been the
     // network and not the nodes, so such a group is tested again soon,
-    // whatever its interval, until something answers.
+    // whatever its interval, until something answers: after 15 s, then
+    // ever less often (30, 60, 120 s, then every 4 minutes), so that a
+    // machine without a network is not testing hundreds of nodes every 15 s
+    // for hours. A network change starts the series over.
     const RETEST_DEAD_AFTER: Duration = Duration::from_secs(15);
+    const RETEST_DEAD_DOUBLINGS: u32 = 4;
+    let mut dead_rounds: Vec<u32> = vec![0; groups.len()];
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut due: Vec<Option<Instant>> = vec![Some(Instant::now()); groups.len()];
     let mut retest: Vec<Option<Instant>> = vec![None; groups.len()];
+    // After a network change the groups in use are tested again a few
+    // seconds later (once the new network is up), whatever their interval:
+    // the choice of server addresses was dropped and needs new figures.
+    const AFTER_NETWORK_CHANGE: Duration = Duration::from_secs(3);
+    let mut generation = core.dialer.network_generation();
     loop {
+        let now_generation = core.dialer.network_generation();
+        if now_generation != generation {
+            generation = now_generation;
+            let soon = Instant::now() + AFTER_NETWORK_CHANGE;
+            for d in &mut due {
+                *d = Some(d.map_or(soon, |t| t.min(soon)));
+            }
+            dead_rounds.iter_mut().for_each(|r| *r = 0);
+        }
         let roots = match core.dispatcher.mode() {
             Mode::Rule => rule_targets.clone(),
             Mode::Global => vec![crate::proxies::GLOBAL],
@@ -2188,9 +2207,13 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
             }
             // Also notices a group that a test asked for by hand left dead.
             if runtime.registry.all_dead(group) {
-                retest[i].get_or_insert_with(|| Instant::now() + RETEST_DEAD_AFTER);
+                if retest[i].is_none() {
+                    retest[i] = Some(Instant::now() + RETEST_DEAD_AFTER * (1 << dead_rounds[i].min(RETEST_DEAD_DOUBLINGS)));
+                    dead_rounds[i] = dead_rounds[i].saturating_add(1);
+                }
             } else {
                 retest[i] = None;
+                dead_rounds[i] = 0;
             }
         }
         if tested {
