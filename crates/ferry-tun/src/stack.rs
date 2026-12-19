@@ -64,6 +64,21 @@ pub(crate) struct StackConfig {
     /// all been taken by the application, may stay half-open before it is
     /// reset.
     pub linger: Duration,
+    /// Told about flows whose source is not the device's own address.
+    pub observer: Option<Arc<dyn FlowObserver>>,
+}
+
+/// Hears of traffic that reached the device with a source address other
+/// than the device's own. What the routes send into the tunnel has the
+/// device's address as its source; anything else was put there some other
+/// way, which for a physical interface's address means strict mode's
+/// `route-to` rules.
+///
+/// Called on the stack's own task, for every such UDP packet and for every
+/// packet that opens such a TCP connection: it must be quick and must not
+/// block.
+pub(crate) trait FlowObserver: Send + Sync {
+    fn foreign_source(&self, source: Ipv4Addr, destination: Ipv4Addr);
 }
 
 // ---------------------------------------------------------------------------
@@ -460,18 +475,31 @@ impl<D: PacketDevice> Stack<D> {
             return;
         }
         match ip.protocol {
-            PROTO_UDP => self.udp_in(ip.src, ip.dst, ip.payload),
+            PROTO_UDP => {
+                self.observe(ip.src, ip.dst);
+                self.udp_in(ip.src, ip.dst, ip.payload)
+            }
             PROTO_TCP => {
                 let Some((src_port, dst_port, syn)) = packet::parse_tcp(ip.payload) else {
                     return;
                 };
                 if syn {
+                    self.observe(ip.src, ip.dst);
                     self.ensure_listener((SocketAddrV4::new(ip.src, src_port), SocketAddrV4::new(ip.dst, dst_port)));
                 }
                 self.feed(packet);
             }
             PROTO_ICMP => self.feed(packet),
             _ => {}
+        }
+    }
+
+    /// Reports a flow that did not come from the device's own address.
+    fn observe(&self, source: Ipv4Addr, destination: Ipv4Addr) {
+        if source != self.cfg.address {
+            if let Some(observer) = &self.cfg.observer {
+                observer.foreign_source(source, destination);
+            }
         }
     }
 

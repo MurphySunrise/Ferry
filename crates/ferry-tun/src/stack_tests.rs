@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::PacketDevice;
 use crate::packet::{self, tests::udp_packet};
-use crate::stack::{self, StackConfig};
+use crate::stack::{self, FlowObserver, StackConfig};
 
 const APP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 10);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
@@ -188,6 +188,15 @@ fn harness_with(dns_hijack: bool, udp_idle: Duration) -> Harness {
 }
 
 fn harness_full(dns_hijack: bool, udp_idle: Duration, linger: Duration) -> Harness {
+    harness_observed(dns_hijack, udp_idle, linger, None)
+}
+
+fn harness_observed(
+    dns_hijack: bool,
+    udp_idle: Duration,
+    linger: Duration,
+    observer: Option<Arc<dyn FlowObserver>>,
+) -> Harness {
     let (out_tx, out) = mpsc::unbounded_channel();
     let dev = Arc::new(MemDevice { inbound: Mutex::new(VecDeque::new()), ready: Notify::new(), outbound: out_tx });
     let (tcp, tcp_sessions) = mpsc::unbounded_channel();
@@ -197,8 +206,15 @@ fn harness_full(dns_hijack: bool, udp_idle: Duration, linger: Duration) -> Harne
     let handler = Arc::new(TestHandler { tcp, udp, udp_ended: ended, late_read: late });
     let dns = Dns::new(DnsConfig::default()).unwrap();
     let cancel = CancellationToken::new();
-    let cfg =
-        StackConfig { address: Ipv4Addr::new(198, 18, 0, 1), prefix: 16, mtu: 1500, dns_hijack, udp_idle, linger };
+    let cfg = StackConfig {
+        address: Ipv4Addr::new(198, 18, 0, 1),
+        prefix: 16,
+        mtu: 1500,
+        dns_hijack,
+        udp_idle,
+        linger,
+        observer,
+    };
     let task = tokio::spawn(stack::run(dev.clone(), cfg, handler, dns.clone(), cancel.clone()));
     Harness { dev, out, tcp_sessions, udp_sessions, udp_ended, late_read, dns, cancel, task }
 }
@@ -913,4 +929,53 @@ async fn noise_is_ignored_and_the_stack_survives() {
     assert_eq!(check_udp(&h.next_out().await).2, b"alive");
     assert!(!h.task.is_finished());
     let _ = packet::parse_ipv4(&[]);
+}
+
+// ---------------------------------------------------------------------------
+// Flows from foreign source addresses (strict mode's record of steered flows)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SeenFlows(Mutex<Vec<(Ipv4Addr, Ipv4Addr)>>);
+
+impl FlowObserver for SeenFlows {
+    fn foreign_source(&self, source: Ipv4Addr, destination: Ipv4Addr) {
+        self.0.lock().unwrap().push((source, destination));
+    }
+}
+
+#[tokio::test]
+async fn flows_from_foreign_sources_are_reported() {
+    let seen = Arc::new(SeenFlows::default());
+    let mut h = harness_observed(true, Duration::from_secs(60), Duration::from_secs(30), Some(seen.clone()));
+    let own = Ipv4Addr::new(198, 18, 0, 1);
+    let udp_dst = SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 9999);
+
+    // Routed traffic has the device's own address as its source: not
+    // reported.
+    h.dev.inject(udp_packet(SocketAddrV4::new(own, 5000), udp_dst, b"routed"));
+    assert_eq!(check_udp(&h.next_out().await).2, b"routed");
+    assert!(seen.0.lock().unwrap().is_empty());
+
+    // A packet with another source (as a route-to rule delivers it): every
+    // UDP packet is reported.
+    let foreign = SocketAddrV4::new(APP, 5000);
+    h.dev.inject(udp_packet(foreign, udp_dst, b"one"));
+    assert_eq!(check_udp(&h.next_out().await).2, b"one");
+    h.dev.inject(udp_packet(foreign, udp_dst, b"two"));
+    assert_eq!(check_udp(&h.next_out().await).2, b"two");
+    assert_eq!(*seen.0.lock().unwrap(), vec![(APP, *udp_dst.ip()); 2]);
+    seen.0.lock().unwrap().clear();
+
+    // TCP: the opening segment is reported, the rest is not.
+    let src = SocketAddrV4::new(APP, 51000);
+    let dst = remote(PORT_ECHO);
+    h.dev.inject(tcp_packet(src, dst, TcpControl::Syn, 1000, None));
+    let reply = h.next_out().await;
+    let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+    let server_seq = TcpPacket::new_checked(ip.payload()).unwrap().seq_number().0;
+    h.dev.inject(tcp_packet(src, dst, TcpControl::None, 1001, Some(server_seq.wrapping_add(1))));
+    tokio::time::timeout(Duration::from_secs(3), h.tcp_sessions.recv()).await.unwrap().unwrap();
+    assert_eq!(*seen.0.lock().unwrap(), vec![(APP, REMOTE)]);
+    h.cancel.cancel();
 }

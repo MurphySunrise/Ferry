@@ -11,8 +11,10 @@
 //! dropping the handle, or after a crash by [`recover`].
 //!
 //! The one exception is strict mode ([`TunOptions::strict`]), pf rules that
-//! steer traffic into the tunnel when it would go round it: only
-//! [`TunHandle::shutdown`] and [`strict_clear`] remove those.
+//! steer selected traffic into the tunnel when it would go round it: only
+//! [`TunHandle::shutdown`] and [`strict_clear`] remove those. What is
+//! steered is a scope the caller sets ([`StrictScope`]); whether the rules
+//! are really in effect is asked of pf ([`TunHandle::strict_status`]).
 
 pub mod device;
 mod packet;
@@ -32,7 +34,9 @@ use ferry_dns::Dns;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub use strict::{strict_active, strict_clear};
+pub use strict::{
+    strict_active, strict_clear, strict_loaded, SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus,
+};
 pub use sys::{CommandRunner, SystemRunner};
 
 #[derive(Clone, Debug)]
@@ -49,19 +53,35 @@ pub struct TunOptions {
     /// Directory for `tun-state.json`, the record used to undo host changes
     /// after a crash. Must be the same on every run.
     pub state_dir: PathBuf,
-    /// Strict mode: pf rules that steer into the TUN device the IPv4 TCP and
-    /// UDP traffic that would otherwise leave through a physical interface,
-    /// which is what happens to a socket bound to that interface's address
-    /// (WebRTC). Inbound connections, local networks, Ferry itself (anything
-    /// root owns) and whatever leaves through another tunnel are left alone;
-    /// non-local IPv6 on the physical interfaces is refused.
+    /// Strict mode: pf rules that steer into the TUN device IPv4 TCP and UDP
+    /// traffic that would otherwise leave through a physical interface past
+    /// the tunnel, which is what happens to a socket bound to that
+    /// interface's address (WebRTC). Off by default.
+    ///
+    /// Only what [`strict_scope`](Self::strict_scope) names is steered: the
+    /// sockets of selected programs and the destinations the user listed.
+    /// With an empty scope nothing is steered and pf is not touched, so
+    /// turning this on does nothing by itself; the scope is set here and
+    /// kept up to date with [`TunHandle::strict_set_scope`]. Everything
+    /// else on the machine, other firewall rules included, is left as it
+    /// is. What is really in effect is reported by
+    /// [`TunHandle::strict_status`].
+    ///
+    /// [`start`] fails if strict mode is asked for and cannot be set up
+    /// (the main pf ruleset does not evaluate `com.apple/*`, the scope is
+    /// unusable, or the rules do not take effect); it never starts with
+    /// strict mode silently missing.
     ///
     /// The rules stay loaded if Ferry dies, pointing at a device that is
-    /// gone, until TUN mode is started again, [`TunHandle::shutdown`] is
-    /// called on a handle, or [`strict_clear`] is.
+    /// gone, until TUN mode is started again with strict mode,
+    /// [`TunHandle::shutdown`] is called on a handle, or [`strict_clear`]
+    /// is.
     ///
     /// When false, [`start`] removes rules that an earlier run left behind.
     pub strict: bool,
+    /// What strict mode steers from the start. Ignored unless `strict` is
+    /// true. Empty by default.
+    pub strict_scope: StrictScope,
 }
 
 impl Default for TunOptions {
@@ -73,6 +93,7 @@ impl Default for TunOptions {
             dns_hijack: true,
             state_dir: std::env::temp_dir().join("ferry"),
             strict: false,
+            strict_scope: StrictScope::default(),
         }
     }
 }
@@ -88,7 +109,7 @@ pub struct TunHandle {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
     system: Option<Arc<sys::System>>,
-    /// Set while strict mode rules of this run are loaded.
+    /// Set if strict mode was asked for on this tunnel.
     strict: Option<Arc<strict::Strict>>,
     running: Arc<AtomicBool>,
 }
@@ -105,6 +126,53 @@ impl TunHandle {
     /// more), and TUN mode has to be started afresh.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// Replaces what strict mode steers. Meant to be called often, with the
+    /// selected programs' sockets as they are at the moment: pfctl runs only
+    /// when the rules come out different from the ones loaded, and otherwise
+    /// this costs one look at the interface list. When pfctl does run this
+    /// blocks for as long as that takes, so call it from a blocking context.
+    ///
+    /// The status returned is as of the last look at pf (the last load, or
+    /// the monitor's last check); [`strict_status`](Self::strict_status)
+    /// asks pf now.
+    ///
+    /// Errors: strict mode is not on for this tunnel, the tunnel has
+    /// stopped, a target names neither a destination nor a port (nothing is
+    /// changed then), or the rules could not be loaded or did not take
+    /// effect. In the last case nothing of them is left loaded and the
+    /// reason is also in `strict_status().error`. A scope that worked
+    /// before is not kept in that case: nothing is steered until a load
+    /// succeeds, which is tried again by the next call that comes ten
+    /// seconds or more later and by the monitor.
+    pub fn strict_set_scope(&self, scope: StrictScope) -> io::Result<StrictStatus> {
+        let Some(strict) = &self.strict else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "strict mode is not on for this tunnel (TunOptions::strict)",
+            ));
+        };
+        if !self.is_running() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "the tunnel has stopped"));
+        }
+        strict.set_scope(&scope)
+    }
+
+    /// Asks pf what is loaded and compares it with what the scope calls for.
+    /// Runs pfctl (a few short commands, so call it from a blocking context)
+    /// and changes nothing. If strict mode was not asked for on this tunnel,
+    /// `requested` is false and so is everything else.
+    pub fn strict_status(&self) -> StrictStatus {
+        let Some(strict) = &self.strict else {
+            return StrictStatus::default();
+        };
+        let mut status = strict.status();
+        if !self.is_running() && status.error.is_none() {
+            status.in_effect = false;
+            status.error = Some("the tunnel has stopped; rules that are still loaded point at a device that is gone".to_string());
+        }
+        status
     }
 
     /// Removes the strict mode rules (and the pf states of the flows they
@@ -289,8 +357,8 @@ pub async fn start(
     // crashed run come out.
     let strict = if opts.strict {
         let strict = Arc::new(strict::Strict::new(runner.clone(), &opts.state_dir, &name, address));
-        let applying = strict.clone();
-        let applied = tokio::task::spawn_blocking(move || applying.apply())
+        let (applying, scope) = (strict.clone(), opts.strict_scope.clone());
+        let applied = tokio::task::spawn_blocking(move || applying.start(&scope).map(drop))
             .await
             .unwrap_or_else(|e| Err(io::Error::other(e)));
         if let Err(e) = applied {
@@ -325,6 +393,8 @@ pub async fn start(
         dns_hijack: opts.dns_hijack,
         udp_idle: Duration::from_secs(60),
         linger: Duration::from_secs(30),
+        // Strict mode's cleanup needs to know which flows were steered.
+        observer: strict.clone().map(|strict| strict as Arc<dyn stack::FlowObserver>),
     };
     let running = Arc::new(AtomicBool::new(true));
     let monitor_task = tokio::spawn(monitor::run(system.clone(), strict.clone(), runner, cancel.clone()));
@@ -350,8 +420,11 @@ pub async fn start(
 
 /// Watches for the default route moving to another interface and re-pins
 /// outgoing sockets (and the DNS takeover) when it does. Strict mode's rules
-/// name the physical interfaces and the networks the machine is connected
-/// to, so they are checked at the same time.
+/// name the physical interfaces, their addresses and the networks the
+/// machine is connected to, so they are brought up to date at the same time,
+/// and pf is asked whether it still holds them and acts on them: on every
+/// network change and at least every [`FALLBACK_INTERVAL`], which is also
+/// what catches a wake from sleep and somebody else's change to pf.
 #[cfg(target_os = "macos")]
 mod monitor {
     use std::io;
@@ -364,13 +437,17 @@ mod monitor {
     use tokio::io::Interest;
     use tokio_util::sync::CancellationToken;
 
-    use crate::strict::Strict;
+    use crate::strict::{Check, Strict};
     use crate::sys::{self, CommandRunner, System};
 
     /// Checked this often even without a routing event, in case one was missed.
     const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
     /// Routing changes come in bursts; wait for them to settle.
     const SETTLE: Duration = Duration::from_secs(1);
+    /// New steered flows are written to the strict mode record this long
+    /// after the first of them was seen, so that a burst makes one write and
+    /// the record is written at most this often.
+    const FLOW_RECORD_DELAY: Duration = Duration::from_secs(2);
 
     fn open_route_socket() -> io::Result<AsyncFd<OwnedFd>> {
         // SAFETY: plain libc calls on a descriptor we own.
@@ -445,12 +522,14 @@ mod monitor {
         }
     }
 
-    fn refresh(runner: &dyn CommandRunner, system: &System, strict: Option<&Strict>) {
+    pub(super) fn refresh(runner: &dyn CommandRunner, system: &System, strict: Option<&Strict>) {
         if let Some(strict) = strict {
-            match strict.refresh() {
-                Ok(true) => tracing::info!("interfaces or connected networks changed; strict mode rules loaded again"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!("could not bring the strict mode rules up to date: {e}"),
+            match strict.check() {
+                Check::Fine => {}
+                Check::Updated => tracing::info!("interfaces or connected networks changed; strict mode rules loaded again"),
+                Check::Repaired(why) => tracing::warn!("strict mode was not in effect ({why}); it has been put back"),
+                Check::Failing { why, news: true } => tracing::warn!("strict mode is not in effect: {why}"),
+                Check::Failing { why, news: false } => tracing::debug!("strict mode is still not in effect: {why}"),
             }
         }
         // Offline: keep the old pin; the next event brings us back here.
@@ -465,7 +544,38 @@ mod monitor {
         }
     }
 
+    /// Keeps the strict mode record's list of steered flows up to date.
+    /// The stack only notes them in memory; the file is written here.
+    pub(super) async fn record_flows(strict: Arc<Strict>, cancel: CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = strict.flow_seen() => {}
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(FLOW_RECORD_DELAY) => {}
+            }
+            let strict = strict.clone();
+            let _ = tokio::task::spawn_blocking(move || strict.record_flows()).await;
+        }
+    }
+
     pub(super) async fn run(
+        system: Arc<System>,
+        strict: Option<Arc<Strict>>,
+        runner: Arc<dyn CommandRunner>,
+        cancel: CancellationToken,
+    ) {
+        match strict.clone() {
+            Some(recorded) => {
+                tokio::join!(watch(system, strict, runner, cancel.clone()), record_flows(recorded, cancel));
+            }
+            None => watch(system, strict, runner, cancel).await,
+        }
+    }
+
+    async fn watch(
         system: Arc<System>,
         strict: Option<Arc<Strict>>,
         runner: Arc<dyn CommandRunner>,

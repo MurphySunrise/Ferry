@@ -1,56 +1,195 @@
-//! Strict mode: pf rules that put traffic back into the tunnel when it
-//! would go round it.
+//! Strict mode: pf rules that put selected traffic back into the tunnel when
+//! it would go round it.
 //!
 //! The routes that point the machine at the TUN device do not catch
 //! everything. A program that binds its socket to the physical interface's
 //! own address (WebRTC does, for every ICE candidate) is sent straight out of
-//! that interface by macOS, past those routes. Strict mode loads a pf ruleset
-//! that steers such packets into the TUN device with `route-to`, whatever
-//! socket or port they come from, and leaves alone what has to stay direct:
-//! inbound connections and their replies, local networks, and Ferry itself
-//! (see [`rules`]). IPv6, which the tunnel does not carry, is refused on
-//! those interfaces so that programs fall back to IPv4. Only the physical
-//! interfaces are watched: what leaves through another tunnel (a company
-//! VPN, Tailscale) is not touched.
+//! that interface by macOS, past those routes. A pf `route-to` rule that
+//! points at the TUN device carries such a flow through the tunnel, in both
+//! directions. Strict mode loads such rules, and only for what its scope
+//! names.
 //!
-//! What it touches, and what it never does:
+//! # Scope
+//!
+//! The caller says what is steered ([`StrictScope`]); with an empty scope
+//! nothing is, and pf is not touched at all. There are two kinds of entry.
+//!
+//! * **Sockets of selected programs** ([`SteerSocket`]). pf cannot tell
+//!   programs apart (see *Limits* below), so the caller, which can look
+//!   sockets up by program, hands over the sockets of the programs the user
+//!   chose that are bound to a physical interface's IPv4 address, and keeps
+//!   that list up to date. Each socket becomes one rule that names its exact
+//!   source address and port, on the interface that owns the address:
+//!
+//!   ```text
+//!   pass out quick on en0 route-to (utun7 198.18.0.1) inet proto udp from 203.0.113.7 port = 49980 to ! <ferry_local> keep state
+//!   ```
+//!
+//!   A source port that changes is simply another socket in the next list:
+//!   nobody has to type a port anywhere.
+//! * **Static targets** ([`SteerTarget`]): a protocol, destination networks
+//!   and destination ports, steered whatever program sends to them, on every
+//!   physical interface:
+//!
+//!   ```text
+//!   pass out quick on en0 route-to (utun7 198.18.0.1) inet proto udp from any to 20.222.121.0/24 port = 3478 keep state
+//!   ```
+//!
+//!   A target has to name a destination network or a port. One that names
+//!   neither would steer everything, and is refused.
+//!
+//! The anchor holds these steering rules and nothing else: no rule passes
+//! inbound traffic, loopback, the tunnel or local networks, none matches on
+//! the owner of a socket, none blocks anything. What no steering rule matches
+//! is not decided here at all and goes on to whatever other rules the machine
+//! has. `<ferry_local>` is a table in the same anchor with the destinations
+//! that stay direct even for a steered socket: the networks the machine is
+//! directly connected to, the private and link-local ranges, multicast and
+//! broadcast. A target without networks excludes them too.
+//!
+//! For TCP only the packet that opens a connection matches (`flags S/SA`),
+//! so a connection that is older than its rule carries on as it is instead of
+//! breaking.
+//!
+//! # Ferry's own traffic
+//!
+//! A rule that would steer Ferry's own connections would loop them back into
+//! its own tunnel. The rules for sockets do not: each names the address and
+//! port of a socket that belongs to another program, and while that socket
+//! is open no socket of Ferry can have the same ones, so no exemption is
+//! needed. (The rules before this design exempted every socket owned by root
+//! instead; nothing here matches on `user` any more.) The one exception is
+//! the moment after a selected program closes its socket and before the
+//! caller's next scope drops the rule (see *Limits*): should Ferry happen to
+//! be given that very port in between, that one connection meets the guard
+//! described next.
+//!
+//! Static targets are not tied to a program. If Ferry itself connects to
+//! such a target without a proxy in between (a DIRECT rule, or a proxy server
+//! whose own address and port fall inside the target), that connection is
+//! steered into the tunnel too. `ferry-core` recognises its own connections
+//! when they arrive through the TUN and drops them, so there is no loop, but
+//! there is no connection either: a static target should only name
+//! destinations that are reached through a proxy.
+//!
+//! # What it touches, and what it never does
 //!
 //! * The rules are loaded into an anchor of their own, [`ANCHOR`]. The main
 //!   ruleset is never replaced or edited; the stock one evaluates
 //!   `anchor "com.apple/*"`, which is what brings the anchor into play. If
 //!   that reference is missing, strict mode refuses to start instead.
-//! * Taking the rules out for good also kills the pf states that begin at
-//!   the physical interfaces' own addresses (see [`clear_with`]): a state
-//!   made by a `route-to` rule goes on steering after the rule is gone.
-//!   The state table as a whole is never flushed.
+//! * Other anchors, their rules and their tables are never read or written.
 //! * pf is switched on with `pfctl -E`, which hands out a reference token;
 //!   clearing releases that token with `pfctl -X`. pf is never switched off
-//!   with `pfctl -d`, because other software may rely on it being on.
+//!   with `pfctl -d`, because other software may rely on it being on. All of
+//!   this waits for the first rule: while the scope is empty, pf is neither
+//!   loaded nor enabled.
+//! * The state table is never flushed, and states are never killed by a
+//!   whole interface address. See *Cleaning up*.
 //! * Nothing is ever written under `/etc`. Rules and the enabled state of pf
 //!   live in kernel memory only, so a restart of the machine always returns
 //!   it to normal, whatever happened to Ferry. The only things on disk are a
 //!   small record in the state directory ([`STRICT_FILE`]) and, for the
 //!   moment of loading, a temporary rule file next to it.
 //!
-//! A crash leaves the rules loaded: [`crate::recover`] does not touch them,
-//! and they go away only with [`crate::TunHandle::shutdown`] or
-//! [`strict_clear`]. They then name a TUN device that no longer exists. What
-//! pf does with a packet it is told to route to a missing interface could not
-//! be tried when this was written (it needs root): most likely the packet is
-//! dropped, which would keep that traffic from going direct until Ferry is
-//! back, but nothing here relies on that and no outcome is promised. Should
-//! another program be given the same device name in the meantime, the packets
-//! would go to it. When Ferry starts again it loads the anchor anew, which
-//! replaces the old rules in one step.
+//! # Whether it is really in effect
+//!
+//! The record on disk only says what to clean up. Whether the rules work is
+//! asked of pf itself ([`Strict::status`]): pf must be enabled, the main
+//! ruleset must still evaluate `com.apple/*`, the anchor must list exactly
+//! the rules that were loaded (compared in pfctl's own spelling, taken from a
+//! dry run of the same text with `pfctl -n`), and the table must hold the
+//! addresses it was given. This is checked after every load, and a load that
+//! does not pass is an error: it is taken out again and reported, never
+//! shown as on.
+//!
+//! The monitor in `lib.rs` asks again whenever the network changes and every
+//! thirty seconds (which also covers waking from sleep), and puts back what
+//! is missing: an anchor somebody flushed, rules that differ, pf switched
+//! off. It cannot put back the main ruleset's reference to `com.apple/*`;
+//! that is reported and left alone.
+//!
+//! # Cleaning up
+//!
+//! Removing strict mode flushes [`ANCHOR`] (its rules and its table:
+//! `pfctl -a <anchor> -F all` empties only the named anchor; the states,
+//! statistics and the rest that `-F all` also covers are flushed only when
+//! no anchor is named, which is never done here) and releases the pf
+//! reference. A state made by a `route-to` rule goes on
+//! steering after the rule is gone, so the states of steered flows have to
+//! go as well. Every steered packet arrives at the TUN device with a
+//! physical interface's address as its source (routed traffic has the
+//! device's own), which is how the stack recognises them: it reports the
+//! (source address, destination address) pair of each such flow, the last
+//! [`MAX_FLOWS`] are kept in the record, and clearing runs
+//! `pfctl -k <source> -k <destination>` for each. Nothing wider is killed.
+//!
+//! pfctl here cannot kill by rule, anchor, port or protocol, so a pair of
+//! hosts is as narrow as it gets: should another connection run between the
+//! same two addresses that some other ruleset keeps a state for, that state
+//! is removed with the steered one and its packets are judged by the rules
+//! again. If more than [`MAX_FLOWS`] pairs were steered, the oldest are no
+//! longer known; their states expire by themselves once their programs stop
+//! sending.
+//!
+//! A crash leaves rules and record in place, pointing at a TUN device that
+//! is gone. What pf does with a packet it is told to route to a missing
+//! interface could not be tried when this was written (it needs root): most
+//! likely the packet is dropped. The next [`Strict::start`] removes what the
+//! crashed run left (rules, recorded states, reference) before it does
+//! anything else, and [`strict_clear`] does the same without starting.
+//!
+//! # Limits
+//!
+//! pf matches packets, not programs. It can match the user or group that
+//! owns a socket, which is how the earlier rules exempted Ferry and why they
+//! exempted every root process with it, but never the process. "By program"
+//! is therefore done from outside: the caller reads the kernel's socket
+//! table at intervals and passes the sockets of the chosen programs. That
+//! leaves gaps, and they are not papered over by steering more:
+//!
+//! * Between a socket's first packet and the caller's next look there is no
+//!   rule for it. A UDP socket's first packets go direct, with the physical
+//!   interface's address; the flow moves into the tunnel when the rule
+//!   arrives. A TCP connection opened in that window stays direct for its
+//!   whole life, because only an opening packet matches.
+//! * Likewise a rule outlives its socket until the caller's next look. A
+//!   different program that binds the same address and port in between is
+//!   steered until then.
+//! * A rule that goes leaves its states behind. A socket taken out of the
+//!   scope while it is still talking (the user deselects its program) keeps
+//!   the flows it has in the tunnel until they fall quiet long enough for
+//!   pf to expire their states, or until strict mode is removed. Killing
+//!   them earlier would take the narrowest kill pfctl has, a pair of hosts,
+//!   and with it flows that are still in the scope.
+//! * Only IPv4 is steered. The tunnel does not carry IPv6, and IPv6 is no
+//!   longer refused on the physical interfaces: a selected program that
+//!   uses IPv6 goes direct.
+//!
+//! The native ways to capture by program are NetworkExtension's
+//! `NETransparentProxyProvider` and `NEAppProxyProvider`, which hand a
+//! provider every flow together with the program that opened it. They need
+//! an Apple Developer ID and the network-extension entitlement in a
+//! provisioning profile, which an ad-hoc signed application cannot have, so
+//! they are not available to Ferry as it is built now. Socket-filter kernel
+//! extensions could do it as well and are deprecated; loading one needs the
+//! user to lower the machine's security settings. A rule on a dedicated
+//! group (`group <gid>`, with the programs started under that group) is
+//! possible in pf, but it needs the programs to be launched specially and
+//! has not been tried.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
+use crate::stack::FlowObserver;
 use crate::sys::{self, CommandRunner, Peek, SystemRunner};
 
 /// The record of loaded rules, in the state directory. Separate from the
@@ -72,6 +211,260 @@ pub(crate) const ANCHOR: &str = "com.apple/250.Ferry";
 /// The anchor reference the main ruleset must hold for [`ANCHOR`] to count.
 const MAIN_ANCHOR: &str = "com.apple/*";
 
+/// The table, inside [`ANCHOR`], of destinations that stay direct.
+const TABLE: &str = "ferry_local";
+
+/// How many (source, destination) pairs of steered flows are remembered for
+/// the cleanup. Each costs one `pfctl -k` when strict mode is removed.
+pub(crate) const MAX_FLOWS: usize = 256;
+
+/// The most rules written for sockets. Further sockets are left out and
+/// reported.
+const MAX_SOCKET_RULES: usize = 512;
+
+/// The most rules the static targets of one scope may come to on one
+/// interface (protocols times networks times port ranges). A scope beyond
+/// that is refused.
+const MAX_TARGET_RULES: usize = 256;
+
+/// After a load that failed, the same text is not tried again for this
+/// long, so that a caller that sets the scope every second does not run
+/// pfctl every second for nothing.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// The scope and the status, as the caller sees them
+// ---------------------------------------------------------------------------
+
+/// A transport protocol strict mode can steer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SteerProto {
+    Tcp,
+    Udp,
+}
+
+impl SteerProto {
+    fn name(self) -> &'static str {
+        match self {
+            SteerProto::Tcp => "tcp",
+            SteerProto::Udp => "udp",
+        }
+    }
+
+    /// TCP rules match the opening packet only.
+    fn flags(self) -> &'static str {
+        match self {
+            SteerProto::Tcp => " flags S/SA",
+            SteerProto::Udp => "",
+        }
+    }
+}
+
+impl fmt::Display for SteerProto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One socket of a selected program: its protocol and the local address and
+/// port it is bound to. The address has to be a physical interface's own
+/// IPv4 address for the socket to be steered; anything else is reported in
+/// [`StrictStatus::skipped`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SteerSocket {
+    pub proto: SteerProto,
+    pub local: SocketAddrV4,
+}
+
+impl fmt::Display for SteerSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} socket {}", self.proto, self.local)
+    }
+}
+
+/// A destination selector that is steered whatever program sends to it, on
+/// every physical interface.
+///
+/// It must narrow something: a target with no network and no port (or with
+/// only networks wider than /8 and no port) is refused. Ferry's own direct
+/// connections to a target are steered as well and then dropped by
+/// `ferry-core`, so name only destinations that are reached through a proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SteerTarget {
+    pub tcp: bool,
+    pub udp: bool,
+    /// IPv4 networks as (address, prefix length); empty means any
+    /// destination that is not local (see the module documentation).
+    pub networks: Vec<(Ipv4Addr, u8)>,
+    /// Inclusive port ranges; empty means any port.
+    pub ports: Vec<(u16, u16)>,
+}
+
+impl fmt::Display for SteerTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let protocols = match (self.tcp, self.udp) {
+            (true, true) => "tcp+udp",
+            (true, false) => "tcp",
+            (false, true) => "udp",
+            (false, false) => "no protocol",
+        };
+        write!(f, "{protocols} to ")?;
+        if self.networks.is_empty() {
+            f.write_str("any")?;
+        }
+        for (i, (addr, prefix)) in self.networks.iter().enumerate() {
+            write!(f, "{}{addr}/{prefix}", if i == 0 { "" } else { "," })?;
+        }
+        for (i, (low, high)) in self.ports.iter().enumerate() {
+            f.write_str(if i == 0 { " port " } else { "," })?;
+            match low == high {
+                true => write!(f, "{low}")?,
+                false => write!(f, "{low}-{high}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What strict mode steers. Empty means nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrictScope {
+    /// The sockets of the selected programs, as they are now.
+    #[serde(default)]
+    pub sockets: Vec<SteerSocket>,
+    /// Destinations steered for every program.
+    #[serde(default)]
+    pub targets: Vec<SteerTarget>,
+}
+
+impl StrictScope {
+    /// Whether the scope names nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.sockets.is_empty() && self.targets.is_empty()
+    }
+}
+
+/// What is really in pf, as far as it can be told. This is what a user
+/// interface should show; a switch that is on says nothing about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrictStatus {
+    /// Strict mode was asked for on this tunnel.
+    pub requested: bool,
+    /// pf holds exactly what the scope calls for and acts on it: pf is
+    /// enabled, the main ruleset evaluates Ferry's anchor, and the anchor
+    /// lists the rules that were loaded. Checked against pf, not against
+    /// the record. With nothing to steer this is true when the anchor is
+    /// empty, whether pf is enabled or not.
+    pub in_effect: bool,
+    /// Number of steering rules pf listed in the anchor at the last look.
+    pub rules: usize,
+    /// The sockets the rules name: the scope of the effect. They are
+    /// steered only while `in_effect` is true.
+    pub sockets: Vec<SteerSocket>,
+    /// The targets the rules name, in normal form (networks masked and
+    /// merged, port ranges merged); steered only while `in_effect` is true.
+    pub targets: Vec<SteerTarget>,
+    /// Entries of the scope that could not be turned into rules, with the
+    /// reason (for example a socket whose address belongs to no physical
+    /// interface). They are not steered.
+    pub skipped: Vec<String>,
+    /// Why it is not in effect, if it is not.
+    pub error: Option<String>,
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// A target in normal form: networks masked, sorted and without those inside
+/// another; port ranges sorted and merged. "Any destination" and "any port"
+/// are empty lists. Refuses a target that would not narrow anything.
+fn normal_target(target: &SteerTarget) -> Result<SteerTarget, String> {
+    if !target.tcp && !target.udp {
+        return Err("it names neither TCP nor UDP".to_string());
+    }
+    let mut nets = Vec::new();
+    let mut any = false;
+    for &(addr, prefix) in &target.networks {
+        if prefix > 32 {
+            return Err(format!("{addr}/{prefix} is not an IPv4 network"));
+        }
+        any |= prefix == 0;
+        nets.push(Net4::new(addr, prefix));
+    }
+    if any {
+        nets.clear();
+    }
+    nets.sort();
+    nets.dedup();
+    let all = nets.clone();
+    nets.retain(|net| !all.iter().any(|other| other != net && other.contains(net)));
+
+    let mut ranges = target.ports.clone();
+    if let Some((low, high)) = ranges.iter().find(|(low, high)| *low == 0 || low > high) {
+        return Err(format!("{low}-{high} is not a port range"));
+    }
+    ranges.sort();
+    let mut ports: Vec<(u16, u16)> = Vec::new();
+    for (low, high) in ranges {
+        match ports.last_mut() {
+            Some(last) if u32::from(low) <= u32::from(last.1) + 1 => last.1 = last.1.max(high),
+            _ => ports.push((low, high)),
+        }
+    }
+    if ports == [(1, u16::MAX)] {
+        ports.clear();
+    }
+
+    if ports.is_empty() {
+        if nets.is_empty() {
+            return Err("it names neither a destination network nor a port, and would steer everything".to_string());
+        }
+        // No real destination is that large; this is "everything" in pieces.
+        if let Some(wide) = nets.iter().find(|net| net.prefix < 8) {
+            return Err(format!("{wide} without a port is too wide to count as a destination"));
+        }
+    }
+    Ok(SteerTarget {
+        tcp: target.tcp,
+        udp: target.udp,
+        networks: nets.iter().map(|net| (net.addr, net.prefix)).collect(),
+        ports,
+    })
+}
+
+/// How many rules a target in normal form makes on one interface.
+fn target_rules(target: &SteerTarget) -> usize {
+    (target.tcp as usize + target.udp as usize) * target.networks.len().max(1) * target.ports.len().max(1)
+}
+
+/// The scope in normal form: sockets sorted and each once, targets as
+/// [`normal_target`] makes them. An unusable target is an error here, so
+/// that a caller's mistake is reported instead of silently not steering.
+fn normal_scope(scope: &StrictScope) -> io::Result<StrictScope> {
+    let mut sockets = scope.sockets.clone();
+    sockets.sort();
+    sockets.dedup();
+    let mut targets = Vec::new();
+    for target in &scope.targets {
+        targets.push(normal_target(target).map_err(|why| invalid(format!("strict mode target `{target}`: {why}")))?);
+    }
+    targets.sort();
+    targets.dedup();
+    let rules: usize = targets.iter().map(target_rules).sum();
+    if rules > MAX_TARGET_RULES {
+        return Err(invalid(format!(
+            "the strict mode targets come to {rules} rules per interface; the limit is {MAX_TARGET_RULES}"
+        )));
+    }
+    Ok(StrictScope { sockets, targets })
+}
+
+// ---------------------------------------------------------------------------
+// Networks and interfaces
+// ---------------------------------------------------------------------------
+
 /// An IPv4 network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Net4 {
@@ -92,22 +485,37 @@ impl Net4 {
     fn contains(&self, other: &Net4) -> bool {
         self.prefix <= other.prefix && Net4::new(other.addr, self.prefix).addr == self.addr
     }
+
+    /// Reads `a.b.c.d/n`, or `a.b.c.d` for a single host, as pfctl prints
+    /// the entries of a table.
+    fn parse(s: &str) -> Option<Self> {
+        let (addr, prefix) = match s.split_once('/') {
+            Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok().filter(|p| *p <= 32)?),
+            None => (s, 32),
+        };
+        Some(Self::new(addr.parse().ok()?, prefix))
+    }
 }
 
+/// As pfctl spells it: a single host without `/32`.
 impl fmt::Display for Net4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix)
+        match self.prefix {
+            32 => write!(f, "{}", self.addr),
+            prefix => write!(f, "{}/{prefix}", self.addr),
+        }
     }
 }
 
 /// Destinations that are local wherever the machine is: private ranges,
-/// link-local and multicast. (Broadcast is added in the rule text.)
-const LOCAL_RANGES: [Net4; 5] = [
+/// link-local, multicast and broadcast.
+const LOCAL_RANGES: [Net4; 6] = [
     Net4::new(Ipv4Addr::new(10, 0, 0, 0), 8),
     Net4::new(Ipv4Addr::new(172, 16, 0, 0), 12),
     Net4::new(Ipv4Addr::new(192, 168, 0, 0), 16),
     Net4::new(Ipv4Addr::new(169, 254, 0, 0), 16),
     Net4::new(Ipv4Addr::new(224, 0, 0, 0), 4),
+    Net4::new(Ipv4Addr::BROADCAST, 32),
 ];
 
 /// One IPv4 address of an interface, as `getifaddrs` reports it.
@@ -148,6 +556,17 @@ pub(crate) fn connected_subnets(addrs: &[IfAddr], tun: &str) -> Vec<Net4> {
     nets
 }
 
+/// What goes into the table of destinations that stay direct: the connected
+/// networks (see [`connected_subnets`]) and the ranges that are always
+/// local. Sorted, each once.
+pub(crate) fn local_table(addrs: &[IfAddr], tun: &str) -> Vec<Net4> {
+    let mut nets = connected_subnets(addrs, tun);
+    nets.extend(LOCAL_RANGES);
+    nets.sort();
+    nets.dedup();
+    nets
+}
+
 /// Whether an address sits on what strict mode calls a physical interface:
 /// one that is up and is neither loopback, nor point-to-point (every utun,
 /// ours and other programs', and ppp and ipsec links), nor `tun` by name.
@@ -177,6 +596,38 @@ pub(crate) fn physical_addresses(addrs: &[IfAddr], tun: &str) -> Vec<Ipv4Addr> {
     found.sort();
     found.dedup();
     found
+}
+
+/// The physical interfaces that own a socket's local address, which are the
+/// ones its packets leave through; or why the socket cannot be steered.
+fn socket_interfaces(addrs: &[IfAddr], tun: &str, socket: &SteerSocket) -> Result<Vec<String>, String> {
+    let ip = *socket.local.ip();
+    if ip.is_unspecified() {
+        return Err("it is not bound to an address, so it follows the routes into the tunnel already".to_string());
+    }
+    if socket.local.port() == 0 {
+        return Err("it has no port yet".to_string());
+    }
+    let owners: Vec<&IfAddr> = addrs.iter().filter(|a| a.addr == ip).collect();
+    let mut names: Vec<String> = owners
+        .iter()
+        .filter(|a| is_physical(a, tun) && is_interface_name(&a.name))
+        .map(|a| a.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    match (names.is_empty(), owners.first()) {
+        (false, _) => Ok(names),
+        (true, None) => Err(format!("no interface has the address {ip}")),
+        (true, Some(owner)) if owner.name == tun => {
+            Err(format!("{ip} is the tunnel's own address; what leaves from it is in the tunnel already"))
+        }
+        (true, Some(owner)) => Err(format!(
+            "{ip} belongs to {}, which is not a physical interface that is up (loopback, another tunnel, or down)",
+            // The name comes from the system; show it without anything odd.
+            owner.name.chars().filter(char::is_ascii_alphanumeric).collect::<String>()
+        )),
+    }
 }
 
 /// Every IPv4 address of every interface of this machine.
@@ -220,84 +671,165 @@ fn is_interface_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 15 && name.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// The ruleset for [`ANCHOR`], as the text `pfctl -f` reads. `tun` is the TUN
-/// device and `gateway` the next hop on it (the device's own address, which
-/// is also its peer: see `sys::configure_device`); `local_nets` are the
-/// directly connected networks to leave alone besides the ranges that are
-/// always local (see [`connected_subnets`]); `physical` are the interfaces
-/// to steer on (see [`physical_interfaces`]). Without any of those there is
-/// nothing to steer, and no steering rule is written at all: never one that
-/// would apply to every interface.
+// ---------------------------------------------------------------------------
+// From a scope to rule text
+// ---------------------------------------------------------------------------
+
+/// What a scope comes to on this machine as it is now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The text `pfctl -f` reads: a comment, the table if a rule uses it,
+    /// and [`Plan::rules`], one to a line.
+    pub text: String,
+    /// The steering rules, each spelled the way pfctl lists it.
+    pub rules: Vec<String>,
+    /// The sockets that got a rule.
+    pub sockets: Vec<SteerSocket>,
+    /// The targets that got rules, in normal form.
+    pub targets: Vec<SteerTarget>,
+    /// What got none, and why.
+    pub skipped: Vec<String>,
+    /// The contents of the table, if a rule uses it. Sorted.
+    pub table: Option<Vec<Net4>>,
+}
+
+/// The rules for `scope`. `tun` is the TUN device and `gateway` the next hop
+/// on it (the device's own address, which is also its peer: see
+/// `sys::configure_device`); `addrs` are the machine's interface addresses.
 ///
-/// Every rule is `quick`: the first one that matches decides, and nothing
-/// after the anchor is asked. No rule depends on a port or on one socket.
-pub(crate) fn rules(tun: &str, gateway: Ipv4Addr, local_nets: &[Net4], physical: &[String]) -> String {
-    let mut local: Vec<String> = local_nets.iter().map(Net4::to_string).collect();
-    local.extend(LOCAL_RANGES.iter().map(Net4::to_string));
-    local.push(Ipv4Addr::BROADCAST.to_string());
-    let local = local.join(", ");
-    let mut text = format!(
+/// Every rule names one physical interface and either one socket or one
+/// destination selector: there is never a rule for every interface, nor one
+/// for everything on an interface. Sockets and targets are written in sorted
+/// order, each once, so the same scope on the same network always gives the
+/// same text.
+pub(crate) fn plan(tun: &str, gateway: Ipv4Addr, addrs: &[IfAddr], scope: &StrictScope) -> Plan {
+    let mut plan = Plan::default();
+    let route = format!("route-to ({tun} {gateway})");
+    let mut local = false;
+    // Two targets can come to the same rule (one for TCP and UDP to a
+    // network, another for TCP alone to the same network); it is written
+    // once, where it first comes up.
+    let mut written: HashSet<String> = HashSet::new();
+
+    let mut sockets = scope.sockets.clone();
+    sockets.sort();
+    sockets.dedup();
+    let mut beyond = 0;
+    for socket in sockets {
+        let names = match socket_interfaces(addrs, tun, &socket) {
+            Ok(names) => names,
+            Err(why) => {
+                plan.skipped.push(format!("{socket}: {why}"));
+                continue;
+            }
+        };
+        if plan.rules.len() + names.len() > MAX_SOCKET_RULES {
+            beyond += 1;
+            continue;
+        }
+        for name in names {
+            plan.rules.push(format!(
+                "pass out quick on {name} {route} inet proto {proto} from {ip} port = {port} to ! <{TABLE}>{flags} \
+                 keep state",
+                proto = socket.proto,
+                ip = socket.local.ip(),
+                port = socket.local.port(),
+                flags = socket.proto.flags(),
+            ));
+        }
+        local = true;
+        plan.sockets.push(socket);
+    }
+    if beyond > 0 {
+        plan.skipped.push(format!("{beyond} more sockets: the limit of {MAX_SOCKET_RULES} socket rules is reached"));
+    }
+
+    let physical = physical_interfaces(addrs, tun);
+    let mut targets = Vec::new();
+    for target in &scope.targets {
+        match normal_target(target) {
+            Ok(target) => targets.push(target),
+            Err(why) => plan.skipped.push(format!("target `{target}`: {why}")),
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    let mut budget = MAX_TARGET_RULES;
+    for target in targets {
+        if physical.is_empty() {
+            plan.skipped.push(format!("target `{target}`: no physical interface has an IPv4 address"));
+            continue;
+        }
+        let Some(left) = budget.checked_sub(target_rules(&target)) else {
+            plan.skipped.push(format!("target `{target}`: the limit of {MAX_TARGET_RULES} target rules is reached"));
+            continue;
+        };
+        budget = left;
+        let mut protocols = Vec::new();
+        if target.tcp {
+            protocols.push(SteerProto::Tcp);
+        }
+        if target.udp {
+            protocols.push(SteerProto::Udp);
+        }
+        let destinations: Vec<String> = match target.networks.is_empty() {
+            true => {
+                local = true;
+                vec![format!("! <{TABLE}>")]
+            }
+            false => target.networks.iter().map(|(addr, prefix)| Net4::new(*addr, *prefix).to_string()).collect(),
+        };
+        let ports: Vec<String> = match target.ports.is_empty() {
+            true => vec![String::new()],
+            false => target
+                .ports
+                .iter()
+                .map(|(low, high)| if low == high { format!(" port = {low}") } else { format!(" port {low}:{high}") })
+                .collect(),
+        };
+        for name in &physical {
+            for proto in &protocols {
+                for destination in &destinations {
+                    for port in &ports {
+                        let rule = format!(
+                            "pass out quick on {name} {route} inet proto {proto} from any to {destination}{port}{flags} \
+                             keep state",
+                            flags = proto.flags(),
+                        );
+                        if written.insert(rule.clone()) {
+                            plan.rules.push(rule);
+                        }
+                    }
+                }
+            }
+        }
+        plan.targets.push(target);
+    }
+
+    plan.text = format!(
         "\
-# Ferry strict mode. Made by Ferry when TUN mode starts and loaded into the
-# pf anchor \"{ANCHOR}\"; kept in memory only.
+# Ferry strict mode. Made by Ferry and loaded into the pf anchor
+# \"{ANCHOR}\"; kept in memory only. Every rule steers one socket of a
+# selected program, or one destination the user named, into {tun}.
 # To remove it by hand: sudo pfctl -a '{ANCHOR}' -F all
-
-# 1. Everything inbound. This machine also runs servers: the state made here
-#    is what sends their replies back the way the connection came, instead
-#    of into the tunnel with rule 5.
-pass in quick all flags any keep state
-
-# 2. Loopback, and the tunnel: what enters {tun} is Ferry's to route. pf
-#    looks at a packet again after rule 5 has moved it to {tun}; this is the
-#    rule that lets it through there.
-pass out quick on lo0 all flags any keep state
-pass out quick on {tun} all flags any keep state
-
-# 3. Local destinations, on any interface: the networks this machine is
-#    directly connected to (as they were when these rules were made), the
-#    private and link-local ranges, multicast and broadcast.
-pass out quick inet from any to {{ {local} }} flags any keep state
-pass out quick inet6 from any to {{ fe80::/10, ff00::/8 }} flags any keep state
-#    DHCP, whose server may sit outside those ranges.
-pass out quick inet proto udp from any port 68 to any port 67 keep state
-
-# 4. Ferry itself, which runs as root: its connections to proxy servers and
-#    whatever it routes DIRECT. Steered, they would loop back into its own
-#    tunnel. pf tells sockets apart by owner only, so this leaves every
-#    root-owned TCP and UDP socket alone.
-pass out quick proto {{ tcp, udp }} all user 0 flags any keep state
 "
     );
-    if physical.is_empty() {
-        text.push_str(
-            "\
-\n# 5, 6. No physical interface has an IPv4 address at the moment, so there is
-#    nothing to steer and nothing to refuse.
-",
-        );
-        return text;
+    if local && !plan.rules.is_empty() {
+        let table = local_table(addrs, tun);
+        let entries: Vec<String> = table.iter().map(Net4::to_string).collect();
+        plan.text.push_str(&format!("table <{TABLE}> const {{ {} }}\n", entries.join(", ")));
+        plan.table = Some(table);
     }
-    let on = physical.join(", ");
-    text.push_str(&format!(
-        "\
-\n# 5. What is left and leaves through a physical interface goes past the
-#    tunnel (a socket bound to that interface's address does this). Send it
-#    into {tun} instead, whatever port or socket it comes from. For TCP only
-#    the packet that opens a connection matches, so connections older than
-#    these rules carry on as they are instead of breaking. Other tunnels (a
-#    VPN's utun) are not named here: their traffic is theirs.
-pass out quick on {{ {on} }} route-to ({tun} {gateway}) inet proto udp all keep state
-pass out quick on {{ {on} }} route-to ({tun} {gateway}) inet proto tcp all flags S/SA keep state
-
-# 6. The tunnel does not carry IPv6. On the same interfaces, refuse what is
-#    not local (TCP with a reset, UDP with an ICMP unreachable) so that
-#    programs fall back to IPv4 at once. ICMP, of either family, is left
-#    alone.
-block return out quick on {{ {on} }} inet6 proto {{ tcp, udp }} all
-"
-    ));
-    text
+    for rule in &plan.rules {
+        plan.text.push_str(rule);
+        plan.text.push('\n');
+    }
+    plan
 }
+
+// ---------------------------------------------------------------------------
+// Reading what pfctl prints
+// ---------------------------------------------------------------------------
 
 /// The enable reference in what `pfctl -E` prints, e.g.
 /// `Token : 15307889221735170211`.
@@ -324,14 +856,132 @@ pub(crate) fn has_apple_anchor(main_rules: &str) -> bool {
     })
 }
 
-/// What strict mode has loaded into pf; enough to take it out again.
+/// Whether pf is enabled, from what `pfctl -s info` prints (its first line
+/// is `Status: Enabled for 0 days 00:12:34 ...` or `Status: Disabled ...`).
+/// `None` if no such line is found.
+pub(crate) fn parse_enabled(info: &str) -> Option<bool> {
+    info.lines().find_map(|line| match line.trim().strip_prefix("Status:")?.split_whitespace().next()? {
+        "Enabled" => Some(true),
+        "Disabled" => Some(false),
+        _ => None,
+    })
+}
+
+/// The rules in what pfctl prints, each on one line with single spaces, so
+/// that a listing (`pfctl -a <anchor> -sr`) can be compared with a dry run
+/// (`pfctl -n -vv -f`). The dry run numbers its rules (`@0 pass ...`),
+/// follows each with a bracketed line, prints the table definition and
+/// counts the table's addresses inside the reference (`<name:0>`); a listing
+/// has none of that.
+pub(crate) fn normal_rules(output: &str) -> Vec<String> {
+    const NOT_RULES: [&str; 6] = ["[", "#", "table ", "pfctl:", "No ALTQ", "ALTQ "];
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut line = line.trim();
+            if let Some((number, rule)) = line.strip_prefix('@').and_then(|rest| rest.split_once(' ')) {
+                if number.bytes().all(|b| b.is_ascii_digit()) {
+                    line = rule;
+                }
+            }
+            if line.is_empty() || NOT_RULES.iter().any(|prefix| line.starts_with(prefix)) {
+                return None;
+            }
+            Some(normal_rule(line))
+        })
+        .collect()
+}
+
+fn normal_rule(line: &str) -> String {
+    let spaced = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::with_capacity(spaced.len());
+    let mut rest = spaced.as_str();
+    while let Some(open) = rest.find('<') {
+        let Some(close) = rest[open..].find('>') else { break };
+        let name = &rest[open + 1..open + close];
+        out.push_str(&rest[..=open]);
+        out.push_str(name.split(':').next().unwrap_or(name));
+        out.push('>');
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The addresses `pfctl -t <table> -T show` prints, one to a line. Sorted,
+/// each once.
+pub(crate) fn parse_table(output: &str) -> Vec<Net4> {
+    let mut nets: Vec<Net4> = output.lines().filter_map(|line| Net4::parse(line.trim())).collect();
+    nets.sort();
+    nets.dedup();
+    nets
+}
+
+/// One way in which pf does not hold, or does not act on, what was loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// pf could not be asked at all (not root, or pfctl failed).
+    Unknown(String),
+    Disabled,
+    /// The main ruleset does not evaluate `com.apple/*`.
+    NotReferenced,
+    /// The anchor lists no rules where some were loaded.
+    Missing,
+    /// The anchor lists other rules than the ones loaded; `first` is the
+    /// first line that differs, as pf has it.
+    Differs { expected: usize, found: usize, first: String },
+    /// The table is gone or holds other addresses.
+    Table,
+}
+
+impl Fault {
+    /// Whether loading the rules again, or enabling pf again, puts it right.
+    fn can_be_repaired(&self) -> bool {
+        !matches!(self, Fault::Unknown(_) | Fault::NotReferenced)
+    }
+
+    fn needs_reload(&self) -> bool {
+        matches!(self, Fault::Missing | Fault::Differs { .. } | Fault::Table)
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fault::Unknown(why) => write!(f, "pf could not be asked: {why}"),
+            Fault::Disabled => f.write_str("pf is disabled"),
+            Fault::NotReferenced => write!(
+                f,
+                "the main pf ruleset has no `anchor \"{MAIN_ANCHOR}\"` line, so the rules in {ANCHOR} are not looked at"
+            ),
+            Fault::Missing => write!(f, "the anchor {ANCHOR} is empty"),
+            Fault::Differs { expected, found, first } => write!(
+                f,
+                "the anchor {ANCHOR} does not hold the rules that were loaded ({found} listed, {expected} expected; \
+                 first difference: `{first}`)"
+            ),
+            Fault::Table => write!(f, "the table <{TABLE}> in {ANCHOR} is missing or holds other addresses"),
+        }
+    }
+}
+
+fn describe(faults: &[Fault]) -> Option<String> {
+    (!faults.is_empty()).then(|| faults.iter().map(Fault::to_string).collect::<Vec<_>>().join("; "))
+}
+
+// ---------------------------------------------------------------------------
+// The record, and taking everything out again
+// ---------------------------------------------------------------------------
+
+/// What strict mode has put into pf; enough to take it out again. It says
+/// nothing about whether the rules are in effect: pf is asked for that.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StrictState {
     /// The anchor the rules were loaded into. For whoever reads the file, and
     /// to tell records of another version apart: the code only ever acts on
     /// [`ANCHOR`].
     pub anchor: String,
-    /// The TUN device the rules pass.
+    /// The TUN device the rules steer into.
     pub device: String,
     /// The pf enable reference to release when the rules are removed.
     #[serde(default)]
@@ -341,6 +991,13 @@ pub(crate) struct StrictState {
     /// nothing about now. Empty when unknown.
     #[serde(default)]
     pub boot: String,
+    /// (source address, destination address) of flows that were steered:
+    /// the states to kill when the rules are removed. At most [`MAX_FLOWS`].
+    #[serde(default)]
+    pub flows: Vec<(Ipv4Addr, Ipv4Addr)>,
+    /// More flows were steered than `flows` could hold.
+    #[serde(default)]
+    pub flows_lost: bool,
 }
 
 impl StrictState {
@@ -400,51 +1057,59 @@ fn live_record(state_dir: &Path, boot: &str, discard: bool) -> io::Result<Option
     Ok(None)
 }
 
-/// Removes the strict rules for good, kills the states they made, releases
-/// the pf reference and deletes the record. Returns whether there was
-/// anything to remove: a record from this boot, or rules in the anchor (the
-/// record may have been lost). `addrs` are the machine's interface addresses
-/// as they are now.
+/// Removes the strict rules for good, kills the states of the flows they
+/// steered, releases the pf reference and deletes the record. Returns
+/// whether there was anything to remove: a record from this boot, or rules
+/// in the anchor (the record may have been lost). `flows` are steered flows
+/// the caller knows of besides the ones in the record.
 ///
 /// On an error the record stays, so the attempt can be repeated.
 pub(crate) fn clear_with(
     runner: &dyn CommandRunner,
     state_dir: &Path,
     boot: &str,
-    addrs: &[IfAddr],
+    flows: &[(Ipv4Addr, Ipv4Addr)],
 ) -> io::Result<bool> {
     let record = live_record(state_dir, boot, false)?;
     // Fails without root; then the record alone decides.
-    let has_rules = runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !rules.trim().is_empty());
+    let has_rules = runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !normal_rules(&rules).is_empty());
     if record.is_none() && !has_rules {
         // At most a stale or unusable file is left; tidy it away.
         let _ = live_record(state_dir, boot, true);
         return Ok(false);
     }
-    // Rules and tables of this anchor only; everybody else's rules are not
+    // Rules and table of this anchor only; everybody else's rules are not
     // touched, and neither are the states.
     runner.run(PFCTL, &["-a", ANCHOR, "-F", "all"])?;
 
     // A state made by a route-to rule carries the route-to with it. A
-    // program that keeps sending on its bound socket (a WebRTC call) keeps
-    // that state alive, and its packets would go on being sent to the TUN
-    // device, which may be gone by now, for as long as it talks. So the
-    // states have to go as well, and at once.
+    // program that keeps sending on its socket (a WebRTC call) keeps that
+    // state alive, and its packets would go on being sent to the TUN device,
+    // which may be gone by now, for as long as it talks. So the states of
+    // the steered flows have to go as well, and at once.
     //
-    // pfctl here cannot kill states by rule or anchor, and `-F states` would
-    // empty the whole table, other software's states included. Every steered
-    // flow has a physical interface's own address as its source (that is
-    // what being bound to it means), so the states that begin at those
-    // addresses are killed instead, one `-k` per address. This also takes
-    // states of flows that were merely passed (rules 3 and 4) and of other
-    // rulesets; with no state a packet is judged by the rules again, which
-    // passes it unless the main ruleset blocks by default. In that case
-    // other rules' established connections from these addresses have to
-    // reconnect.
-    let tun = record.as_ref().map_or("", |r| r.device.as_str());
-    for addr in physical_addresses(addrs, tun) {
-        if let Err(e) = runner.run(PFCTL, &["-k", &addr.to_string()]) {
-            tracing::debug!("states from {addr} not killed: {e}");
+    // pfctl here cannot kill states by rule, anchor, protocol or port, and
+    // `-F states` would empty the whole table, other software's states
+    // included. A pair of hosts is the narrowest it can do, so each steered
+    // flow's (source, destination) is killed, and nothing else: never
+    // everything from an interface's address. Should some other ruleset
+    // keep a state for another connection between the same two hosts, it
+    // goes too; its packets are then judged by the rules again, which lets
+    // them through unless that ruleset only passes opening packets, in which
+    // case that one connection has to be made again.
+    let mut pairs: BTreeSet<(Ipv4Addr, Ipv4Addr)> = flows.iter().copied().collect();
+    if let Some(record) = &record {
+        pairs.extend(record.flows.iter().copied());
+        if record.flows_lost {
+            tracing::warn!(
+                "more than {MAX_FLOWS} flows were steered; the states of the oldest are not known and expire by \
+                 themselves"
+            );
+        }
+    }
+    for (source, destination) in pairs.into_iter().take(2 * MAX_FLOWS) {
+        if let Err(e) = runner.run(PFCTL, &["-k", &source.to_string(), "-k", &destination.to_string()]) {
+            tracing::debug!("states from {source} to {destination} not killed: {e}");
         }
     }
 
@@ -463,25 +1128,28 @@ pub(crate) fn clear_with(
 
 /// Removes the strict mode rules a run of Ferry left in pf (after a crash,
 /// or a handle that was dropped instead of shut down), and returns whether
-/// there was anything to remove. Until this is called, or TUN mode is started
-/// again with a working tunnel, those rules keep pointing traffic at a TUN
-/// device that is gone.
+/// there was anything to remove. pf itself is asked whether the anchor holds
+/// rules, so rules whose record was lost are found too. Until this is
+/// called, or TUN mode is started again with strict mode, those rules keep
+/// pointing the traffic they name at a TUN device that is gone.
 ///
-/// Flows that were being steered return to the direct path at once: besides
-/// Ferry's own anchor and its own pf enable reference, this removes the pf
-/// states that begin at the physical interfaces' IPv4 addresses, because
-/// the states of steered flows would otherwise keep steering them. Other
-/// rules and other states are not touched.
+/// Only Ferry's own things are removed: its anchor (rules and table), its
+/// own pf enable reference, and the pf states of the flows it steered, each
+/// by its source and destination address as the record lists them. Other
+/// rules and other states are not touched, and pf is not switched off.
 ///
 /// Needs root, like [`crate::start`]: without it, a record that exists is
 /// an error, and rules whose record was lost go unnoticed.
 pub fn strict_clear(state_dir: &Path) -> io::Result<bool> {
-    clear_with(&SystemRunner, state_dir, &boot_session(), &interface_addresses())
+    clear_with(&SystemRunner, state_dir, &boot_session(), &[])
 }
 
-/// Whether the record in `state_dir` says that strict mode rules are loaded.
-/// Only the record is read; pf is not asked. A record written before the
-/// machine was last restarted does not count, because pf starts empty.
+/// Whether the record in `state_dir` says that strict mode rules were
+/// loaded and not removed since. Only the record is read; pf is not asked,
+/// so this says what there is to clean up, not what is in effect: for that
+/// see [`crate::TunHandle::strict_status`] and [`strict_loaded`]. A record
+/// written before the machine was last restarted does not count, because pf
+/// starts empty.
 ///
 /// The record is private to the user that started TUN mode (root). Asked by
 /// anybody else, this cannot read it and returns false.
@@ -489,7 +1157,100 @@ pub fn strict_active(state_dir: &Path) -> bool {
     matches!(live_record(state_dir, &boot_session(), false), Ok(Some(_)))
 }
 
-/// Strict mode for one running TUN.
+/// Whether pf holds rules in Ferry's anchor right now, with or without a
+/// running tunnel. pf is asked, not the record. Needs root; without it this
+/// is an error.
+pub fn strict_loaded() -> io::Result<bool> {
+    loaded_with(&SystemRunner)
+}
+
+pub(crate) fn loaded_with(runner: &dyn CommandRunner) -> io::Result<bool> {
+    // Tells "pf cannot be asked" apart from "there is no such anchor", for
+    // which listing its rules may fail as well.
+    runner.run(PFCTL, &["-s", "info"])?;
+    Ok(runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !normal_rules(&rules).is_empty()))
+}
+
+// ---------------------------------------------------------------------------
+// Strict mode for one running TUN
+// ---------------------------------------------------------------------------
+
+/// What this run last put into the anchor.
+struct Loaded {
+    text: String,
+    /// The rules as pfctl spells them, from the dry run of `text`.
+    expected: Vec<String>,
+    /// What the table holds, if the rules use it.
+    table: Option<Vec<Net4>>,
+}
+
+/// A load that did not work, so as not to repeat it at once.
+struct Failed {
+    text: String,
+    at: Instant,
+    why: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The scope as it was last set, in normal form.
+    scope: StrictScope,
+    /// What the scope came to when the interfaces were last looked at.
+    plan: Plan,
+    /// `None` while this run has no rules in the anchor.
+    loaded: Option<Loaded>,
+    /// This run has written its record and touched pf.
+    engaged: bool,
+    /// This run has switched pf on (`pfctl -E`).
+    enabled: bool,
+    token: Option<String>,
+    /// Why the rules are not in effect, as of the last look at pf.
+    fault: Option<String>,
+    /// How many rules the anchor listed at the last look.
+    listed: usize,
+    failed: Option<Failed>,
+    /// The fault the monitor last logged, so it is logged once.
+    reported: Option<String>,
+    /// Cleared, or never started: nothing is loaded any more.
+    closed: bool,
+}
+
+/// The steered flows seen by the stack.
+#[derive(Default)]
+struct Flows {
+    /// The physical interfaces' addresses: the sources steered packets have.
+    physical: Vec<Ipv4Addr>,
+    /// (source, destination) and when the pair was last seen, by `clock`.
+    seen: HashMap<(Ipv4Addr, Ipv4Addr), u64>,
+    clock: u64,
+    /// `seen` holds pairs the record does not.
+    dirty: bool,
+    lost: bool,
+}
+
+impl Flows {
+    fn pairs(&self) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+        let mut pairs: Vec<_> = self.seen.keys().copied().collect();
+        pairs.sort();
+        pairs
+    }
+}
+
+/// What the monitor's look at pf came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// Nothing to do.
+    Fine,
+    /// The interfaces, the connected networks or the scope's outcome
+    /// changed, and the rules were loaded anew.
+    Updated,
+    /// pf did not hold what was loaded (the reason), and now does again.
+    Repaired(String),
+    /// Not in effect and not repaired. `news` is false if the same reason
+    /// was returned the last time.
+    Failing { why: String, news: bool },
+}
+
 pub(crate) struct Strict {
     runner: Arc<dyn CommandRunner>,
     state_dir: PathBuf,
@@ -498,8 +1259,12 @@ pub(crate) struct Strict {
     gateway: Ipv4Addr,
     boot: String,
     addresses: Box<dyn Fn() -> Vec<IfAddr> + Send + Sync>,
-    /// The rule text now in the anchor; `None` while nothing is loaded.
-    loaded: Mutex<Option<String>>,
+    retry_after: Duration,
+    inner: Mutex<Inner>,
+    /// Never held while pfctl runs: the stack reports flows under it.
+    flows: Mutex<Flows>,
+    /// Signalled when a flow was seen that the record does not list yet.
+    flows_changed: Notify,
 }
 
 impl Strict {
@@ -524,47 +1289,39 @@ impl Strict {
             gateway,
             boot,
             addresses,
-            loaded: Mutex::new(None),
+            retry_after: RETRY_AFTER,
+            inner: Mutex::new(Inner::default()),
+            flows: Mutex::new(Flows::default()),
+            flows_changed: Notify::new(),
         }
     }
 
-    fn rules_now(&self) -> String {
-        let addrs = (self.addresses)();
-        rules(
-            &self.device,
-            self.gateway,
-            &connected_subnets(&addrs, &self.device),
-            &physical_interfaces(&addrs, &self.device),
-        )
-    }
-
-    /// Loads the rules and makes sure pf is on. Call once the device and its
-    /// routes are up.
+    /// Begins strict mode with `scope`. Call once the device and its routes
+    /// are up.
     ///
-    /// If rules of an earlier run are still loaded (it crashed), they are
-    /// replaced in one step; should that fail, they stay as they were, for
-    /// the caller to decide about ([`strict_clear`]). Otherwise a failure
-    /// leaves nothing behind.
-    pub fn apply(&self) -> io::Result<()> {
-        let mut loaded = self.loaded.lock().unwrap();
-        let previous = live_record(&self.state_dir, &self.boot, true)?;
-        let result = self.apply_over(previous.as_ref(), &mut loaded);
-        if result.is_err() && previous.is_none() {
-            if let Err(e) = clear_with(&*self.runner, &self.state_dir, &self.boot, &(self.addresses)()) {
-                tracing::warn!("could not take the strict mode rules out again: {e}");
-            }
-            *loaded = None;
+    /// This checks that the main ruleset evaluates Ferry's anchor (so that a
+    /// later change of scope cannot fail for that reason) and removes
+    /// whatever an earlier run left behind. Nothing else is done while the
+    /// scope comes to no rule: pf is loaded and enabled when there is first
+    /// something to steer, here or in [`Strict::set_scope`].
+    ///
+    /// On an error nothing of this run is left in pf, and this `Strict`
+    /// stays inert.
+    pub fn start(&self, scope: &StrictScope) -> io::Result<StrictStatus> {
+        let mut inner = self.inner.lock().unwrap();
+        let result = self.start_locked(&mut inner, scope);
+        if result.is_err() {
+            inner.closed = true;
         }
         result
     }
 
-    fn apply_over(&self, previous: Option<&StrictState>, loaded: &mut Option<String>) -> io::Result<()> {
+    fn start_locked(&self, inner: &mut Inner, scope: &StrictScope) -> io::Result<StrictStatus> {
         if !is_interface_name(&self.device) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{:?} is not a usable interface name", self.device),
-            ));
+            return Err(invalid(format!("{:?} is not a usable interface name", self.device)));
         }
+        let scope = normal_scope(scope)?;
+        // Read only. Fails when not root.
         let main = self.runner.run(PFCTL, &["-sr"])?;
         if !has_apple_anchor(&main) {
             return Err(io::Error::new(
@@ -576,961 +1333,440 @@ impl Strict {
                 ),
             ));
         }
-
-        // On record before the first change, like everything else here.
-        let path = self.state_dir.join(STRICT_FILE);
-        let held = previous.and_then(|p| p.token.clone());
-        let mut state = StrictState {
-            anchor: ANCHOR.to_string(),
-            device: self.device.clone(),
-            token: held.clone(),
-            boot: self.boot.clone(),
-        };
-        sys::write_state(&path, &state)?;
-
-        let text = self.rules_now();
-        self.load(&text)?;
-        *loaded = Some(text);
-
-        // A reference of our own, taken before the old one is given back so
-        // that pf is never off in between. The token is on standard error.
-        let enabled = self.runner.run_with_stderr(PFCTL, &["-E"])?;
-        match parse_token(&enabled) {
-            Some(token) => {
-                state.token = Some(token.clone());
-                if let Err(e) = sys::write_state(&path, &state) {
-                    let _ = self.runner.run(PFCTL, &["-X", &token]);
-                    return Err(e);
-                }
-                if let Some(old) = held.filter(|old| *old != token) {
-                    let _ = self.runner.run(PFCTL, &["-X", &old]);
-                }
-            }
-            None => tracing::warn!(
-                "pfctl -E reported no token; pf is on, but will stay on until the machine restarts"
-            ),
+        // A run that crashed left rules for a device that is gone, states
+        // that steer into it, and a pf reference. All of it goes before
+        // anything new is loaded.
+        if clear_with(&*self.runner, &self.state_dir, &self.boot, &[])? {
+            tracing::info!("removed the strict mode rules of an earlier run");
         }
-        Ok(())
+        inner.scope = scope;
+        self.sync(inner)?;
+        Ok(self.report(inner))
     }
 
-    /// Puts `text` into the anchor, replacing what was there, and checks
-    /// that it arrived. States are left as they are: the flows they belong
-    /// to are still to be steered.
-    fn load(&self, text: &str) -> io::Result<()> {
+    /// Replaces the scope. pfctl runs only if the rules come out different
+    /// from the ones loaded; otherwise this costs a look at the interface
+    /// list and the status returned is the one from the last look at pf.
+    ///
+    /// An unusable target is an error and changes nothing. So is a load
+    /// that fails or does not pass the check against pf: it is taken out
+    /// again, and [`Strict::status`] then says why nothing is in effect.
+    pub fn set_scope(&self, scope: &StrictScope) -> io::Result<StrictStatus> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(io::Error::other("strict mode is no longer running on this tunnel"));
+        }
+        inner.scope = normal_scope(scope)?;
+        self.sync(&mut inner)?;
+        Ok(self.report(&inner))
+    }
+
+    /// Asks pf what is loaded and compares it with what the scope calls for
+    /// now. Changes nothing.
+    pub fn status(&self) -> StrictStatus {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return StrictStatus {
+                requested: true,
+                error: Some("strict mode is no longer running on this tunnel".to_string()),
+                ..StrictStatus::default()
+            };
+        }
+        self.replan(&mut inner);
+        let faults = self.look(&mut inner);
+        let wanted = !inner.plan.rules.is_empty();
+        let pending = match &inner.loaded {
+            None if wanted => Some(match &inner.failed {
+                Some(failed) => failed.why.clone(),
+                None => "the rules for this scope are not loaded yet".to_string(),
+            }),
+            Some(loaded) if loaded.text != inner.plan.text => {
+                Some("the rules in pf were made for an earlier scope or network; they are about to be replaced".to_string())
+            }
+            _ => None,
+        };
+        inner.fault = pending.or_else(|| describe(&faults));
+        self.report(&inner)
+    }
+
+    /// The monitor's turn: brings the rules up to date with the interfaces,
+    /// then asks pf whether it still holds them and acts on them, and puts
+    /// back what is missing.
+    pub fn check(&self) -> Check {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Check::Fine;
+        }
+        let outcome = self.check_locked(&mut inner);
+        match &outcome {
+            Check::Failing { why, .. } => {
+                let news = inner.reported.as_deref() != Some(why.as_str());
+                inner.reported = Some(why.clone());
+                Check::Failing { why: why.clone(), news }
+            }
+            _ => {
+                inner.reported = None;
+                outcome
+            }
+        }
+    }
+
+    fn check_locked(&self, inner: &mut Inner) -> Check {
+        match self.sync(inner) {
+            Ok(true) => return Check::Updated,
+            Ok(false) => {}
+            Err(e) => return Check::Failing { why: e.to_string(), news: true },
+        }
+        if !inner.engaged {
+            // This run has put nothing into pf: there is nothing to look at.
+            return Check::Fine;
+        }
+        let faults = self.look(inner);
+        inner.fault = describe(&faults);
+        let Some(why) = inner.fault.clone() else {
+            return Check::Fine;
+        };
+        if !faults.iter().all(Fault::can_be_repaired) {
+            return Check::Failing { why, news: true };
+        }
+        let repaired = match (faults.iter().any(Fault::needs_reload), inner.loaded.is_some()) {
+            (true, true) => self.try_load(inner),
+            // Nothing is to be steered, yet the anchor holds rules.
+            (true, false) => self.unload(inner),
+            // Only switched off.
+            (false, _) => self.settle(inner),
+        };
+        match repaired {
+            Ok(()) => Check::Repaired(why),
+            Err(e) => Check::Failing { why: format!("{why}; putting it back failed: {e}"), news: true },
+        }
+    }
+
+    /// Removes the rules; see [`clear_with`]. Afterwards this `Strict` loads
+    /// nothing any more.
+    pub fn clear(&self) -> io::Result<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closed = true;
+        let flows = self.flows.lock().unwrap().pairs();
+        let removed = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows)?;
+        *inner = Inner { closed: true, ..Inner::default() };
+        Ok(removed)
+    }
+
+    /// Writes the steered flows into the record if there are new ones. Does
+    /// file I/O; the monitor calls it, not the stack.
+    pub fn record_flows(&self) {
+        let inner = self.inner.lock().unwrap();
+        if inner.closed || !inner.engaged || !self.flows.lock().unwrap().dirty {
+            return;
+        }
+        if let Err(e) = self.write_record(&inner) {
+            tracing::debug!("could not record the steered flows: {e}");
+        }
+    }
+
+    /// Resolves when a steered flow was seen that is not in the record yet.
+    pub async fn flow_seen(&self) {
+        self.flows_changed.notified().await;
+    }
+
+    // -- the pieces ---------------------------------------------------------
+
+    fn report(&self, inner: &Inner) -> StrictStatus {
+        StrictStatus {
+            requested: true,
+            in_effect: inner.fault.is_none(),
+            rules: inner.listed,
+            sockets: inner.plan.sockets.clone(),
+            targets: inner.plan.targets.clone(),
+            skipped: inner.plan.skipped.clone(),
+            error: inner.fault.clone(),
+        }
+    }
+
+    /// Works out what the scope comes to with the interfaces as they are.
+    fn replan(&self, inner: &mut Inner) {
+        let addrs = (self.addresses)();
+        inner.plan = plan(&self.device, self.gateway, &addrs, &inner.scope);
+        self.flows.lock().unwrap().physical = physical_addresses(&addrs, &self.device);
+    }
+
+    /// Makes pf hold the rules the scope calls for now. Returns whether
+    /// anything had to be loaded or removed.
+    fn sync(&self, inner: &mut Inner) -> io::Result<bool> {
+        self.replan(inner);
+        let wanted = !inner.plan.rules.is_empty();
+        match &inner.loaded {
+            None if !wanted => {
+                // A load that failed earlier is moot now that nothing is to
+                // be steered; its error must not linger in the status.
+                if inner.failed.take().is_none() {
+                    return Ok(false);
+                }
+                if !inner.engaged {
+                    // That failure took out everything this run had put in.
+                    inner.fault = None;
+                    return Ok(false);
+                }
+                // The failure emptied the anchor, or tried to: make sure.
+                self.unload(inner)?;
+                return Ok(true);
+            }
+            Some(loaded) if wanted && loaded.text == inner.plan.text => return Ok(false),
+            _ => {}
+        }
+        if !wanted {
+            // The last socket closed, or the last physical interface went.
+            // The anchor is emptied; pf stays referenced and the record
+            // stays, for the flows that were steered until now.
+            self.unload(inner).inspect_err(|e| inner.fault = Some(e.to_string()))?;
+            return Ok(true);
+        }
+        if let Some(failed) = &inner.failed {
+            if failed.text == inner.plan.text && failed.at.elapsed() < self.retry_after {
+                return Err(io::Error::other(failed.why.clone()));
+            }
+        }
+        self.try_load(inner).map(|()| true)
+    }
+
+    /// Loads the planned rules. If that fails, nothing of it stays: this
+    /// run's first load is undone completely, and after a later one the
+    /// anchor is emptied (the reference and the record stay), because rules
+    /// for sockets that have since closed must not linger. The failure is
+    /// remembered and reported.
+    fn try_load(&self, inner: &mut Inner) -> io::Result<()> {
+        let first = !inner.engaged;
+        let Err(e) = self.load(inner) else {
+            inner.failed = None;
+            return Ok(());
+        };
+        if first {
+            let flows = self.flows.lock().unwrap().pairs();
+            if let Err(undo) = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows) {
+                tracing::warn!("could not take the strict mode rules out again: {undo}");
+            }
+            (inner.engaged, inner.enabled, inner.token) = (false, false, None);
+        } else if let Err(undo) = self.runner.run(PFCTL, &["-a", ANCHOR, "-F", "all"]) {
+            tracing::warn!("could not empty the strict mode anchor: {undo}");
+        }
+        inner.loaded = None;
+        inner.listed = 0;
+        inner.fault = Some(e.to_string());
+        inner.failed = Some(Failed { text: inner.plan.text.clone(), at: Instant::now(), why: e.to_string() });
+        Err(e)
+    }
+
+    /// Puts the planned text into the anchor, replacing what was there,
+    /// makes sure pf is on, and checks with pf that it all arrived. States
+    /// are left as they are: the flows they belong to are still to be
+    /// steered.
+    fn load(&self, inner: &mut Inner) -> io::Result<()> {
         use std::io::Write;
 
+        let text = inner.plan.text.clone();
         let (mut file, tmp) = sys::create_temp(&self.state_dir, "strict-rules.conf")?;
         let written = file.write_all(text.as_bytes());
         drop(file);
-        let result = written.and_then(|()| {
-            let file = tmp.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "the state directory's path is not valid UTF-8")
-            })?;
-            // Without the optimizer the anchor holds the rules exactly as
-            // written, in the written order.
-            self.runner.run_with_stderr(PFCTL, &["-a", ANCHOR, "-o", "none", "-f", file]).map(drop)
-        });
+        let loaded = written.and_then(|()| self.load_file(inner, &tmp));
         let _ = std::fs::remove_file(&tmp);
-        result?;
-        let listed = self.runner.run(PFCTL, &["-a", ANCHOR, "-sr"])?;
-        if listed.trim().is_empty() {
-            return Err(io::Error::other(format!("pfctl took the rules, but the anchor {ANCHOR} is empty")));
+        let expected = loaded?;
+        inner.loaded = Some(Loaded { text, expected, table: inner.plan.table.clone() });
+        if !inner.enabled {
+            self.enable(inner)?;
+        }
+        self.settle(inner)
+    }
+
+    fn load_file(&self, inner: &mut Inner, tmp: &Path) -> io::Result<Vec<String>> {
+        let file = tmp
+            .to_str()
+            .ok_or_else(|| invalid("the state directory's path is not valid UTF-8".to_string()))?;
+        // A dry run first: it loads nothing, refuses text pf cannot read
+        // before anything is changed, and prints the rules the way a
+        // listing of the anchor will, which is what they are compared with.
+        // Without the optimizer the anchor holds the rules exactly as
+        // written, in the written order.
+        let parsed = self.runner.run(PFCTL, &["-n", "-vv", "-a", ANCHOR, "-o", "none", "-f", file])?;
+        let expected = normal_rules(&parsed);
+        if expected.len() != inner.plan.rules.len() {
+            return Err(io::Error::other(format!(
+                "pfctl read {} rules in a text of {}; nothing was loaded",
+                expected.len(),
+                inner.plan.rules.len()
+            )));
+        }
+        // On record before the first change, like everything else here.
+        if !inner.engaged {
+            self.write_record(inner)?;
+            inner.engaged = true;
+        }
+        self.runner.run_with_stderr(PFCTL, &["-a", ANCHOR, "-o", "none", "-f", file])?;
+        Ok(expected)
+    }
+
+    /// Empties the anchor because nothing is to be steered at the moment.
+    fn unload(&self, inner: &mut Inner) -> io::Result<()> {
+        self.runner.run(PFCTL, &["-a", ANCHOR, "-F", "all"])?;
+        inner.loaded = None;
+        inner.failed = None;
+        self.verify(inner)
+    }
+
+    /// Takes a pf enable reference of our own. If one is held already (pf
+    /// was switched off under it), the new one is taken before the old one
+    /// is given back.
+    fn enable(&self, inner: &mut Inner) -> io::Result<()> {
+        // The token is on standard error.
+        let output = self.runner.run_with_stderr(PFCTL, &["-E"])?;
+        inner.enabled = true;
+        let Some(token) = parse_token(&output) else {
+            tracing::warn!("pfctl -E reported no token; pf is on, but will stay on until the machine restarts");
+            return Ok(());
+        };
+        let old = inner.token.replace(token.clone());
+        if let Err(e) = self.write_record(inner) {
+            let _ = self.runner.run(PFCTL, &["-X", &token]);
+            inner.token = old;
+            return Err(e);
+        }
+        if let Some(old) = old.filter(|old| *old != token) {
+            let _ = self.runner.run(PFCTL, &["-X", &old]);
         }
         Ok(())
     }
 
-    /// Loads the rules again if the directly connected networks or the
-    /// physical interfaces are no longer the ones the loaded rules name (the
-    /// machine moved to another network, a cable was plugged in). Returns
-    /// whether it did.
-    pub fn refresh(&self) -> io::Result<bool> {
-        let mut loaded = self.loaded.lock().unwrap();
-        let Some(current) = loaded.as_ref() else {
-            return Ok(false);
-        };
-        let text = self.rules_now();
-        if text == *current {
-            return Ok(false);
+    /// Asks pf whether what was loaded is in effect, switches pf back on if
+    /// that is all that is amiss, and makes anything else an error.
+    fn settle(&self, inner: &mut Inner) -> io::Result<()> {
+        let mut faults = self.look(inner);
+        if faults.contains(&Fault::Disabled) {
+            // Somebody switched pf off after this run had switched it on.
+            self.enable(inner)?;
+            faults = self.look(inner);
         }
-        self.load(&text)?;
-        *loaded = Some(text);
-        Ok(true)
+        self.conclude(inner, &faults)
     }
 
-    /// Removes the rules; see [`clear_with`].
-    pub fn clear(&self) -> io::Result<bool> {
-        let mut loaded = self.loaded.lock().unwrap();
-        let removed = clear_with(&*self.runner, &self.state_dir, &self.boot, &(self.addresses)())?;
-        *loaded = None;
-        Ok(removed)
+    /// Asks pf, and makes anything amiss an error.
+    fn verify(&self, inner: &mut Inner) -> io::Result<()> {
+        let faults = self.look(inner);
+        self.conclude(inner, &faults)
+    }
+
+    fn conclude(&self, inner: &mut Inner, faults: &[Fault]) -> io::Result<()> {
+        inner.fault = describe(faults);
+        match &inner.fault {
+            None => Ok(()),
+            Some(why) => Err(io::Error::other(format!("the strict mode rules are not in effect: {why}"))),
+        }
+    }
+
+    /// Asks pf what it holds and compares that with what this run loaded.
+    /// Only reads. With nothing loaded, the anchor has to be empty and
+    /// nothing else matters.
+    fn look(&self, inner: &mut Inner) -> Vec<Fault> {
+        inner.listed = 0;
+        let info = match self.runner.run(PFCTL, &["-s", "info"]) {
+            Ok(info) => info,
+            Err(e) => return vec![Fault::Unknown(e.to_string())],
+        };
+        // An anchor that holds nothing does not exist as far as pf is
+        // concerned, and listing it may then fail: pf answered the question
+        // before this one, so that is what a failure here means.
+        let listed = self.runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).map(|rules| normal_rules(&rules)).unwrap_or_default();
+        inner.listed = listed.len();
+        let Some(loaded) = &inner.loaded else {
+            return match listed.first() {
+                None => Vec::new(),
+                Some(first) => vec![Fault::Differs { expected: 0, found: listed.len(), first: first.clone() }],
+            };
+        };
+
+        let mut faults = Vec::new();
+        match parse_enabled(&info) {
+            Some(true) => {}
+            Some(false) => faults.push(Fault::Disabled),
+            None => faults.push(Fault::Unknown("`pfctl -s info` did not say whether pf is enabled".to_string())),
+        }
+        match self.runner.run(PFCTL, &["-sr"]) {
+            Ok(main) if has_apple_anchor(&main) => {}
+            Ok(_) => faults.push(Fault::NotReferenced),
+            Err(e) => faults.push(Fault::Unknown(e.to_string())),
+        }
+        if listed.is_empty() {
+            faults.push(Fault::Missing);
+        } else if listed != loaded.expected {
+            let at = listed.iter().zip(&loaded.expected).position(|(found, expected)| found != expected);
+            let first = match at {
+                Some(at) => listed[at].clone(),
+                // One is the beginning of the other.
+                None => listed.get(loaded.expected.len()).unwrap_or_else(|| &loaded.expected[listed.len()]).clone(),
+            };
+            faults.push(Fault::Differs { expected: loaded.expected.len(), found: listed.len(), first });
+        } else if let Some(table) = &loaded.table {
+            let shown = self.runner.run(PFCTL, &["-a", ANCHOR, "-t", TABLE, "-T", "show"]);
+            if !shown.is_ok_and(|shown| parse_table(&shown) == *table) {
+                faults.push(Fault::Table);
+            }
+        }
+        faults
+    }
+
+    /// Writes the record: what to take out of pf again, including the
+    /// steered flows seen so far.
+    fn write_record(&self, inner: &Inner) -> io::Result<()> {
+        let (flows, flows_lost) = {
+            let mut flows = self.flows.lock().unwrap();
+            flows.dirty = false;
+            (flows.pairs(), flows.lost)
+        };
+        let state = StrictState {
+            anchor: ANCHOR.to_string(),
+            device: self.device.clone(),
+            token: inner.token.clone(),
+            boot: self.boot.clone(),
+            flows,
+            flows_lost,
+        };
+        sys::write_state(&self.state_dir.join(STRICT_FILE), &state).inspect_err(|_| {
+            // Not written after all: the next attempt has to include them.
+            self.flows.lock().unwrap().dirty = true;
+        })
+    }
+}
+
+/// The stack reports every flow that reaches the device with a source
+/// address other than the device's own. Those whose source is a physical
+/// interface's address were steered here by a `route-to` state: nothing else
+/// brings such a packet into the tunnel. Their address pairs are what the
+/// cleanup kills states by.
+impl FlowObserver for Strict {
+    fn foreign_source(&self, source: Ipv4Addr, destination: Ipv4Addr) {
+        let mut flows = self.flows.lock().unwrap();
+        if !flows.physical.contains(&source) {
+            return;
+        }
+        flows.clock += 1;
+        let now = flows.clock;
+        if let Some(seen) = flows.seen.get_mut(&(source, destination)) {
+            *seen = now;
+            return;
+        }
+        if flows.seen.len() >= MAX_FLOWS {
+            // The pair that has been quiet the longest makes room.
+            if let Some(oldest) = flows.seen.iter().min_by_key(|(_, seen)| **seen).map(|(pair, _)| *pair) {
+                flows.seen.remove(&oldest);
+                flows.lost = true;
+            }
+        }
+        flows.seen.insert((source, destination), now);
+        flows.dirty = true;
+        drop(flows);
+        self.flows_changed.notify_one();
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use super::*;
-    use crate::sys::tests::temp_dir;
-
-    const BOOT: &str = "11111111-2222-3333-4444-555555555555";
-    const STOCK_MAIN: &str = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
-    const UP: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
-    const GATEWAY: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
-
-    fn ifaddr(name: &str, flags: u32, addr: [u8; 4], mask: [u8; 4]) -> IfAddr {
-        IfAddr { name: name.to_string(), flags, addr: Ipv4Addr::from(addr), mask: Ipv4Addr::from(mask) }
-    }
-
-    fn net(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Net4 {
-        Net4::new(Ipv4Addr::new(a, b, c, d), prefix)
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// A stand-in for pf: one main ruleset, our anchor, and enable tokens.
-    struct FakePf {
-        log: Mutex<Vec<String>>,
-        main: Mutex<String>,
-        anchor: Mutex<String>,
-        tokens: Mutex<Vec<String>>,
-        next_token: AtomicU64,
-        /// Commands starting with one of these fail.
-        failing: Mutex<Vec<String>>,
-    }
-
-    impl FakePf {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                log: Mutex::new(Vec::new()),
-                main: Mutex::new(STOCK_MAIN.to_string()),
-                anchor: Mutex::new(String::new()),
-                tokens: Mutex::new(Vec::new()),
-                next_token: AtomicU64::new(15307889221735170211),
-                failing: Mutex::new(Vec::new()),
-            })
-        }
-        fn fail(&self, prefix: &str) {
-            self.failing.lock().unwrap().push(prefix.to_string());
-        }
-        fn mend(&self) {
-            self.failing.lock().unwrap().clear();
-        }
-        fn take_log(&self) -> Vec<String> {
-            std::mem::take(&mut *self.log.lock().unwrap())
-        }
-        fn anchor(&self) -> String {
-            self.anchor.lock().unwrap().clone()
-        }
-        fn tokens(&self) -> Vec<String> {
-            self.tokens.lock().unwrap().clone()
-        }
-
-        /// Returns (standard output, standard error).
-        fn exec(&self, program: &str, args: &[&str]) -> io::Result<(String, String)> {
-            assert_eq!(program, PFCTL);
-            // The rule file's name is different every time.
-            let shown: Vec<&str> = args.iter().map(|a| if a.contains("strict-rules") { "<file>" } else { *a }).collect();
-            let line = format!("pfctl {}", shown.join(" "));
-            self.log.lock().unwrap().push(line.clone());
-            if self.failing.lock().unwrap().iter().any(|p| line.starts_with(p.as_str())) {
-                return Err(io::Error::other(format!("{line} failed: simulated")));
-            }
-            let quiet = (String::new(), String::new());
-            Ok(match args {
-                ["-sr"] => (self.main.lock().unwrap().clone(), String::new()),
-                ["-a", ANCHOR, "-sr"] => (self.anchor(), String::new()),
-                ["-a", ANCHOR, "-o", "none", "-f", file] => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let meta = std::fs::symlink_metadata(file)?;
-                    assert!(meta.file_type().is_file());
-                    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-                    *self.anchor.lock().unwrap() = std::fs::read_to_string(file)?;
-                    (String::new(), "pfctl: Use of -f option, could result in flushing of rules\n".to_string())
-                }
-                ["-a", ANCHOR, "-F", "all"] => {
-                    self.anchor.lock().unwrap().clear();
-                    (String::new(), "rules cleared\nnat cleared\n".to_string())
-                }
-                ["-E"] => {
-                    let token = self.next_token.fetch_add(1, Ordering::Relaxed).to_string();
-                    self.tokens.lock().unwrap().push(token.clone());
-                    (String::new(), format!("No ALTQ support in kernel\npf enabled\nToken : {token}\n"))
-                }
-                // "killed N states" goes to standard error.
-                ["-k", addr] => {
-                    addr.parse::<Ipv4Addr>().expect("-k is given one IPv4 address");
-                    (String::new(), "killed 2 states from 1 sources and 0 destinations\n".to_string())
-                }
-                ["-X", token] => {
-                    let mut tokens = self.tokens.lock().unwrap();
-                    let Some(at) = tokens.iter().position(|t| t == token) else {
-                        return Err(io::Error::other("pfctl: DIOCSTOPREF: Invalid argument"));
-                    };
-                    tokens.remove(at);
-                    quiet
-                }
-                other => panic!("unexpected pfctl arguments: {other:?}"),
-            })
-        }
-    }
-
-    impl CommandRunner for FakePf {
-        fn run(&self, program: &str, args: &[&str]) -> io::Result<String> {
-            self.exec(program, args).map(|(stdout, _)| stdout)
-        }
-        fn run_with_stderr(&self, program: &str, args: &[&str]) -> io::Result<String> {
-            self.exec(program, args).map(|(stdout, stderr)| stdout + &stderr)
-        }
-    }
-
-    fn lan() -> Vec<IfAddr> {
-        vec![
-            ifaddr("lo0", UP | libc::IFF_LOOPBACK as u32, [127, 0, 0, 1], [255, 0, 0, 0]),
-            ifaddr("en0", UP, [203, 0, 113, 57], [255, 255, 255, 0]),
-            ifaddr("utun7", UP | libc::IFF_POINTOPOINT as u32, [198, 18, 0, 1], [255, 255, 0, 0]),
-        ]
-    }
-
-    fn strict_on(pf: &Arc<FakePf>, dir: &Path, device: &str, boot: &str) -> Strict {
-        Strict::with(pf.clone(), dir, device, GATEWAY, boot.to_string(), Box::new(lan))
-    }
-
-    fn saved(dir: &Path) -> StrictState {
-        serde_json::from_slice(&std::fs::read(dir.join(STRICT_FILE)).unwrap()).unwrap()
-    }
-
-    /// The lines of `text` that are rules, without the comments.
-    fn rule_lines(text: &str) -> Vec<&str> {
-        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
-    }
-
-    #[test]
-    fn rule_text() {
-        let text = rules("utun7", GATEWAY, &[net(203, 0, 113, 0, 24)], &names(&["en0", "en7"]));
-        assert_eq!(
-            rule_lines(&text),
-            vec![
-                "pass in quick all flags any keep state",
-                "pass out quick on lo0 all flags any keep state",
-                "pass out quick on utun7 all flags any keep state",
-                "pass out quick inet from any to { 203.0.113.0/24, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, \
-                 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } flags any keep state",
-                "pass out quick inet6 from any to { fe80::/10, ff00::/8 } flags any keep state",
-                "pass out quick inet proto udp from any port 68 to any port 67 keep state",
-                "pass out quick proto { tcp, udp } all user 0 flags any keep state",
-                "pass out quick on { en0, en7 } route-to (utun7 198.18.0.1) inet proto udp all keep state",
-                "pass out quick on { en0, en7 } route-to (utun7 198.18.0.1) inet proto tcp all flags S/SA keep state",
-                "block return out quick on { en0, en7 } inet6 proto { tcp, udp } all",
-            ]
-        );
-        // Every rule is quick, and every group of rules is explained.
-        assert!(rule_lines(&text).iter().all(|l| l.contains(" quick ")));
-        for n in 1..=6 {
-            assert!(text.contains(&format!("\n# {n}. ")), "group {n} is explained");
-        }
-
-        // Device, next hop and interface are the caller's; nothing but the
-        // fixed ranges is local when the machine has no other network.
-        let other = rules("utun3", Ipv4Addr::new(10, 255, 0, 1), &[], &names(&["bridge100"]));
-        let lines = rule_lines(&other);
-        assert!(lines.contains(&"pass out quick on utun3 all flags any keep state"));
-        assert!(lines
-            .contains(&"pass out quick on { bridge100 } route-to (utun3 10.255.0.1) inet proto udp all keep state"));
-        assert!(lines.contains(
-            &"pass out quick on { bridge100 } route-to (utun3 10.255.0.1) inet proto tcp all flags S/SA keep state"
-        ));
-        assert!(lines.contains(&"block return out quick on { bridge100 } inet6 proto { tcp, udp } all"));
-        assert!(other.contains("to { 10.0.0.0/8, 172.16.0.0/12,"));
-        assert!(!lines.iter().any(|l| l.contains("utun7") || l.contains("198.18.0.1") || l.contains("en0")));
-    }
-
-    #[test]
-    fn steering_comes_after_every_exemption_and_is_not_tied_to_a_port() {
-        let text = rules("utun7", GATEWAY, &[net(203, 0, 113, 0, 24)], &names(&["en0"]));
-        let lines = rule_lines(&text);
-        let steer: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].contains("route-to")).collect();
-        assert_eq!(steer.len(), 2);
-        // Inbound, loopback, the tunnel, local networks and root are all
-        // decided before anything is steered.
-        let before = &lines[..steer[0]];
-        assert_eq!(before[0], "pass in quick all flags any keep state");
-        for needle in ["on lo0", "on utun7", "203.0.113.0/24", "fe80::/10", "port 68", "user 0"] {
-            assert!(before.iter().any(|l| l.contains(needle)), "{needle} comes before the steering");
-        }
-        assert!(before.iter().all(|l| l.starts_with("pass ") && !l.contains("route-to")));
-        // Whatever socket the packet comes from: no port, no address.
-        for &i in &steer {
-            assert!(lines[i].contains(" all ") && !lines[i].contains("port") && !lines[i].contains("from"));
-        }
-        // No IPv4 traffic is blocked; the only block is IPv6 TCP and UDP.
-        let blocks: Vec<&&str> = lines.iter().filter(|l| l.starts_with("block")).collect();
-        assert_eq!(blocks, [&"block return out quick on { en0 } inet6 proto { tcp, udp } all"]);
-        assert_eq!(lines.last(), Some(blocks[0]));
-        assert!(!lines.iter().any(|l| l.contains("icmp")), "ICMP is left alone");
-    }
-
-    #[test]
-    fn steering_and_the_ipv6_block_always_name_their_interfaces() {
-        // Without a physical interface nothing is steered or refused at all:
-        // never a rule that would hold for every interface.
-        let none = rules("utun7", GATEWAY, &[], &[]);
-        let lines = rule_lines(&none);
-        assert!(!lines.iter().any(|l| l.contains("route-to") || l.starts_with("block")), "{lines:?}");
-        assert_eq!(lines.len(), 7);
-        assert_eq!(lines.last(), Some(&"pass out quick proto { tcp, udp } all user 0 flags any keep state"));
-        assert!(none.contains("# 5, 6. No physical interface"));
-
-        for physical in [names(&["en0"]), names(&["bridge100", "en0", "en7"])] {
-            let text = rules("utun7", GATEWAY, &[], &physical);
-            let on = format!(" quick on {{ {} }} ", physical.join(", "));
-            let scoped: Vec<&str> =
-                rule_lines(&text).into_iter().filter(|l| l.contains("route-to") || l.starts_with("block")).collect();
-            assert_eq!(scoped.len(), 3);
-            assert!(scoped.iter().all(|l| l.contains(&on)), "{scoped:?}");
-        }
-    }
-
-    #[test]
-    fn other_tunnels_are_never_steered() {
-        let p2p = UP | libc::IFF_POINTOPOINT as u32;
-        let addrs = [
-            ifaddr("lo0", UP | libc::IFF_LOOPBACK as u32, [127, 0, 0, 1], [255, 0, 0, 0]),
-            ifaddr("en0", UP, [192, 168, 1, 20], [255, 255, 255, 0]),
-            ifaddr("en0", UP, [192, 168, 1, 21], [255, 255, 255, 0]),
-            ifaddr("bridge100", UP, [192, 168, 64, 1], [255, 255, 255, 0]),
-            // Ferry's own device.
-            ifaddr("utun7", p2p, [198, 18, 0, 1], [255, 255, 0, 0]),
-            // Tailscale, a company VPN, a PPP link.
-            ifaddr("utun4", p2p, [100, 101, 102, 103], [255, 255, 255, 255]),
-            ifaddr("ipsec0", p2p, [10, 8, 0, 6], [255, 255, 255, 0]),
-            ifaddr("ppp0", p2p, [203, 0, 113, 9], [255, 255, 255, 255]),
-            // Down, and a name that could not stand in a rule.
-            ifaddr("en9", 0, [192, 168, 9, 2], [255, 255, 255, 0]),
-            ifaddr("en1 all\npass out", UP, [192, 168, 5, 2], [255, 255, 255, 0]),
-        ];
-        let physical = physical_interfaces(&addrs, "utun7");
-        assert_eq!(physical, names(&["bridge100", "en0"]));
-        // Our device is left out by name even if its flags say nothing.
-        assert!(physical_interfaces(&[ifaddr("utun7", UP, [198, 18, 0, 1], [255, 255, 0, 0])], "utun7").is_empty());
-        assert!(physical_interfaces(&[], "utun7").is_empty());
-
-        let text = rules("utun7", GATEWAY, &connected_subnets(&addrs, "utun7"), &physical);
-        let lines = rule_lines(&text);
-        let scoped: Vec<&&str> = lines.iter().filter(|l| l.contains("route-to") || l.starts_with("block")).collect();
-        assert_eq!(scoped.len(), 3);
-        for line in scoped {
-            assert!(line.contains(" on { bridge100, en0 } "), "{line}");
-            for other in ["utun4", "ipsec0", "ppp0", "lo0", "en9", "en1"] {
-                assert!(!line.contains(other), "{other} in: {line}");
-            }
-        }
-        // The other tunnels appear nowhere in the ruleset, and ours only as
-        // the device to pass on and to steer into.
-        assert!(!["utun4", "ipsec0", "ppp0"].iter().any(|name| text.contains(name)));
-        assert_eq!(lines.iter().filter(|l| l.contains("on utun7")).count(), 1);
-        assert_eq!(lines.iter().filter(|l| l.contains("(utun7 198.18.0.1)")).count(), 2);
-    }
-
-    /// `pfctl -n` only parses, and does so without root.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn pfctl_accepts_the_rule_text() {
-        if !Path::new(PFCTL).exists() {
-            return;
-        }
-        let dir = temp_dir("strict-syntax");
-        let (mut file, path) = sys::create_temp(&dir, "strict-rules.conf").unwrap();
-        let text =
-            rules("utun7", GATEWAY, &[net(203, 0, 113, 0, 24), net(100, 64, 0, 0, 10)], &names(&["bridge100", "en0"]));
-        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
-        drop(file);
-        let check = |file: &Path| {
-            std::process::Command::new(PFCTL)
-                .args(["-n", "-vv", "-a", ANCHOR, "-o", "none", "-f"])
-                .arg(file)
-                .output()
-                .unwrap()
-        };
-        let output = check(&path);
-        let parsed = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        // What pf understood, in its own words and in the written order.
-        let understood: Vec<&str> =
-            parsed.lines().filter(|l| l.starts_with('@')).map(|l| l.split_once(' ').unwrap().1).collect();
-        assert_eq!(
-            understood,
-            vec![
-                "pass in quick all flags any keep state",
-                "pass out quick on lo0 all flags any keep state",
-                "pass out quick on utun7 all flags any keep state",
-                "pass out quick inet from any to 203.0.113.0/24 flags any keep state",
-                "pass out quick inet from any to 100.64.0.0/10 flags any keep state",
-                "pass out quick inet from any to 10.0.0.0/8 flags any keep state",
-                "pass out quick inet from any to 172.16.0.0/12 flags any keep state",
-                "pass out quick inet from any to 192.168.0.0/16 flags any keep state",
-                "pass out quick inet from any to 169.254.0.0/16 flags any keep state",
-                "pass out quick inet from any to 224.0.0.0/4 flags any keep state",
-                "pass out quick inet from any to 255.255.255.255 flags any keep state",
-                "pass out quick inet6 from any to fe80::/10 flags any keep state",
-                "pass out quick inet6 from any to ff00::/8 flags any keep state",
-                "pass out quick inet proto udp from any port = 68 to any port = 67 keep state",
-                "pass out quick proto tcp all user = 0 flags any keep state",
-                "pass out quick proto udp all user = 0 keep state",
-                "pass out quick on bridge100 route-to (utun7 198.18.0.1) inet proto udp all keep state",
-                "pass out quick on en0 route-to (utun7 198.18.0.1) inet proto udp all keep state",
-                "pass out quick on bridge100 route-to (utun7 198.18.0.1) inet proto tcp all flags S/SA keep state",
-                "pass out quick on en0 route-to (utun7 198.18.0.1) inet proto tcp all flags S/SA keep state",
-                "block return out quick on bridge100 inet6 proto tcp all",
-                "block return out quick on bridge100 inet6 proto udp all",
-                "block return out quick on en0 inet6 proto tcp all",
-                "block return out quick on en0 inet6 proto udp all",
-            ]
-        );
-        // So is the ruleset of a machine with no physical interface.
-        std::fs::write(&path, rules("utun7", GATEWAY, &[], &[])).unwrap();
-        assert!(check(&path).status.success());
-
-        // The check does notice a mistake.
-        std::fs::write(&path, text.replace("user 0", "usr 0")).unwrap();
-        assert!(!check(&path).status.success());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn token_parsing() {
-        let fresh = "No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : 15307889221735170211\n";
-        assert_eq!(parse_token(fresh).as_deref(), Some("15307889221735170211"));
-        let already = "pfctl: pf already enabled\nToken : 42\n";
-        assert_eq!(parse_token(already).as_deref(), Some("42"));
-        assert_eq!(parse_token("Token: 7\n").as_deref(), Some("7"));
-        assert_eq!(parse_token("  Token :   7  \r\n").as_deref(), Some("7"));
-        assert_eq!(parse_token("pf enabled\n"), None);
-        assert_eq!(parse_token("pfctl: /dev/pf: Permission denied\n"), None);
-        // Never something that could be read as an option or a second argument.
-        assert_eq!(parse_token("Token : -d\n"), None);
-        assert_eq!(parse_token("Token : 12 34\n"), None);
-        assert_eq!(parse_token("Token : 123456789012345678901\n"), None);
-        assert_eq!(parse_token("Token : \n"), None);
-    }
-
-    #[test]
-    fn apple_anchor_detection() {
-        assert!(has_apple_anchor(STOCK_MAIN));
-        assert!(has_apple_anchor("block drop in all\n  anchor \"com.apple/*\" all\n"));
-        // Only the scrub anchor: filter rules under com.apple are not evaluated.
-        assert!(!has_apple_anchor("scrub-anchor \"com.apple/*\" all fragment reassemble\n"));
-        assert!(!has_apple_anchor("nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n"));
-        // Somebody replaced the main ruleset.
-        assert!(!has_apple_anchor("block drop all\npass out quick on en0 all flags S/SA keep state\n"));
-        assert!(!has_apple_anchor("anchor \"com.example/*\" all\nanchor \"com.apple.other\" all\n"));
-        assert!(!has_apple_anchor(""));
-    }
-
-    #[test]
-    fn subnet_computation() {
-        let p2p = UP | libc::IFF_POINTOPOINT as u32;
-        let addrs = [
-            ifaddr("lo0", UP | libc::IFF_LOOPBACK as u32, [127, 0, 0, 1], [255, 0, 0, 0]),
-            // The default interface has a public address here.
-            ifaddr("en0", UP, [203, 0, 113, 57], [255, 255, 255, 0]),
-            // Private: covered by the fixed ranges already.
-            ifaddr("en7", UP, [192, 168, 7, 20], [255, 255, 255, 0]),
-            ifaddr("bridge100", UP, [172, 20, 10, 1], [255, 255, 255, 240]),
-            // Carrier-grade NAT space is not one of the fixed ranges.
-            ifaddr("en5", UP, [100, 72, 3, 9], [255, 255, 252, 0]),
-            // A second address in a network inside en0's, and en0's again.
-            ifaddr("en0", UP, [203, 0, 113, 130], [255, 255, 255, 128]),
-            ifaddr("en8", UP, [203, 0, 113, 99], [255, 255, 255, 0]),
-            // Our own device and somebody else's tunnel.
-            ifaddr("utun7", p2p, [198, 18, 0, 1], [255, 255, 0, 0]),
-            ifaddr("utun3", p2p, [100, 100, 1, 2], [255, 255, 255, 255]),
-            // Down.
-            ifaddr("en9", 0, [198, 51, 100, 4], [255, 255, 255, 0]),
-            // Netmasks that must never widen the rules: everything, a mask
-            // with holes, a host.
-            ifaddr("en10", UP, [8, 8, 8, 8], [0, 0, 0, 0]),
-            ifaddr("en11", UP, [9, 9, 9, 9], [128, 0, 0, 0]),
-            ifaddr("en12", UP, [198, 51, 100, 9], [255, 0, 255, 0]),
-            ifaddr("en13", UP, [198, 51, 100, 77], [255, 255, 255, 255]),
-        ];
-        assert_eq!(connected_subnets(&addrs, "utun7"), vec![net(100, 72, 0, 0, 22), net(203, 0, 113, 0, 24)]);
-        // The device is left out by name even if its flags say nothing.
-        let odd = [ifaddr("utun7", UP, [198, 18, 0, 1], [255, 255, 0, 0])];
-        assert!(connected_subnets(&odd, "utun7").is_empty());
-        assert_eq!(connected_subnets(&odd, "utun9"), vec![net(198, 18, 0, 0, 16)]);
-        assert!(connected_subnets(&[], "utun7").is_empty());
-
-        assert_eq!(net(203, 0, 113, 57, 24).to_string(), "203.0.113.0/24");
-        assert!(net(10, 0, 0, 0, 8).contains(&net(10, 9, 8, 0, 24)));
-        assert!(!net(10, 9, 8, 0, 24).contains(&net(10, 0, 0, 0, 8)));
-        assert!(!net(172, 16, 0, 0, 12).contains(&net(172, 32, 0, 0, 16)));
-    }
-
-    #[test]
-    fn this_machines_interfaces_can_be_listed() {
-        let addrs = interface_addresses();
-        assert!(addrs.iter().any(|a| a.addr.is_loopback() && a.flags & libc::IFF_LOOPBACK as u32 != 0));
-        // Whatever is found makes a ruleset pfctl-shaped enough to hold no
-        // surprises: only networks, and never the loopback one.
-        let nets = connected_subnets(&addrs, "utun7");
-        assert!(nets.iter().all(|n| (8..=31).contains(&n.prefix) && !n.addr.is_loopback()));
-    }
-
-    #[test]
-    fn state_file_round_trip() {
-        let dir = temp_dir("strict-state");
-        let path = dir.join(STRICT_FILE);
-        let state = StrictState {
-            anchor: ANCHOR.to_string(),
-            device: "utun7".to_string(),
-            token: Some("15307889221735170211".to_string()),
-            boot: BOOT.to_string(),
-        };
-        sys::write_state(&path, &state).unwrap();
-        assert_eq!(sys::read_state::<StrictState>(&path).unwrap(), Some(state.clone()));
-        assert_eq!(live_record(&dir, BOOT, false).unwrap(), Some(state.clone()));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        // Only the record is in the directory: no temporary file is left.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        // After a restart of the machine the record says nothing any more.
-        assert_eq!(live_record(&dir, "another-boot", false).unwrap(), None);
-        assert!(path.exists(), "looking does not remove it");
-        // A boot that cannot be identified: the record is taken at its word.
-        assert!(live_record(&dir, "", false).unwrap().is_some());
-
-        // A record without the optional fields (and one without a token).
-        std::fs::write(&path, format!(r#"{{"anchor":"{ANCHOR}","device":"utun4"}}"#)).unwrap();
-        let old = live_record(&dir, BOOT, false).unwrap().unwrap();
-        assert_eq!((old.device.as_str(), old.token, old.boot.as_str()), ("utun4", None, ""));
-
-        // Records that must not be acted on: another anchor, a token that is
-        // not a number, not JSON, a link to a good record.
-        for forged in [
-            r#"{"anchor":"com.apple/250.ApplicationFirewall","device":"utun4"}"#.to_string(),
-            format!(r#"{{"anchor":"{ANCHOR}","device":"utun4","token":"-d"}}"#),
-            "{not json".to_string(),
-        ] {
-            std::fs::write(&path, &forged).unwrap();
-            assert_eq!(live_record(&dir, BOOT, false).unwrap(), None, "{forged}");
-            assert!(path.exists());
-            assert_eq!(live_record(&dir, BOOT, true).unwrap(), None);
-            assert!(!path.exists(), "discarded: {forged}");
-        }
-        let elsewhere = dir.join("elsewhere.json");
-        sys::write_state(&elsewhere, &state).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        assert_eq!(live_record(&dir, BOOT, false).unwrap(), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn apply_loads_the_anchor_and_enables_pf() {
-        let dir = temp_dir("strict-apply");
-        let pf = FakePf::new();
-        let strict = strict_on(&pf, &dir, "utun7", BOOT);
-        strict.apply().unwrap();
-        assert_eq!(
-            pf.take_log(),
-            vec![
-                "pfctl -sr",
-                "pfctl -a com.apple/250.Ferry -o none -f <file>",
-                "pfctl -a com.apple/250.Ferry -sr",
-                "pfctl -E",
-            ]
-        );
-        // What pf got is the generated text, with this machine's network.
-        assert_eq!(pf.anchor(), rules("utun7", GATEWAY, &[net(203, 0, 113, 0, 24)], &names(&["en0"])));
-        assert_eq!(pf.tokens(), vec!["15307889221735170211"]);
-        assert_eq!(
-            saved(&dir),
-            StrictState {
-                anchor: ANCHOR.to_string(),
-                device: "utun7".to_string(),
-                token: Some("15307889221735170211".to_string()),
-                boot: BOOT.to_string(),
-            }
-        );
-        // The rule file is gone; only the record is left.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        assert!(strict.clear().unwrap());
-        assert_eq!(
-            pf.take_log(),
-            vec![
-                "pfctl -a com.apple/250.Ferry -sr",
-                "pfctl -a com.apple/250.Ferry -F all",
-                "pfctl -k 203.0.113.57",
-                "pfctl -X 15307889221735170211",
-            ]
-        );
-        assert!(pf.anchor().is_empty());
-        assert!(pf.tokens().is_empty(), "the reference is released");
-        assert!(!dir.join(STRICT_FILE).exists());
-        // Nothing is left to clear.
-        assert!(!strict.clear().unwrap());
-        assert_eq!(pf.take_log(), vec!["pfctl -a com.apple/250.Ferry -sr"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pf_is_never_disabled_and_the_main_ruleset_never_loaded() {
-        let dir = temp_dir("strict-commands");
-        let pf = FakePf::new();
-        let strict = strict_on(&pf, &dir, "utun7", BOOT);
-        strict.apply().unwrap();
-        strict.refresh().unwrap();
-        strict.clear().unwrap();
-        clear_with(&*pf, &dir, BOOT, &lan()).unwrap();
-        for line in pf.take_log() {
-            let words: Vec<&str> = line.split(' ').collect();
-            assert!(!words.contains(&"-d"), "{line}");
-            // States are killed by address, never flushed wholesale.
-            assert!(!line.contains("-F states") && !line.contains("-F State"), "{line}");
-            // Loading and flushing always name the anchor.
-            if words.contains(&"-f") || words.contains(&"-F") {
-                assert_eq!(words[1..3], ["-a", ANCHOR], "{line}");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_main_ruleset_without_the_apple_anchor_is_refused() {
-        let dir = temp_dir("strict-no-anchor");
-        let pf = FakePf::new();
-        *pf.main.lock().unwrap() = "block drop all\n".to_string();
-        let err = strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap_err();
-        assert!(err.to_string().contains("anchor \"com.apple/*\""), "{err}");
-        let log = pf.take_log();
-        assert!(!log.iter().any(|l| l.contains(" -f ") || l.contains("-E")), "{log:?}");
-        assert!(pf.anchor().is_empty());
-        assert!(!dir.join(STRICT_FILE).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_failed_apply_leaves_nothing_behind() {
-        // pfctl cannot be used at all (not root).
-        let dir = temp_dir("strict-fail-first");
-        let pf = FakePf::new();
-        pf.fail("pfctl");
-        let err = strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap_err();
-        assert!(err.to_string().contains("pfctl -sr failed"), "{err}");
-        assert!(!dir.join(STRICT_FILE).exists());
-
-        // The rules do not load.
-        let pf = FakePf::new();
-        pf.fail("pfctl -a com.apple/250.Ferry -o none -f");
-        assert!(strict_on(&pf, &dir, "utun7", BOOT).apply().is_err());
-        assert!(!dir.join(STRICT_FILE).exists());
-        assert!(pf.tokens().is_empty());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no rule file is left either");
-
-        // The rules load but pf cannot be switched on: they come out again.
-        let pf = FakePf::new();
-        pf.fail("pfctl -E");
-        let strict = strict_on(&pf, &dir, "utun7", BOOT);
-        assert!(strict.apply().is_err());
-        assert!(pf.anchor().is_empty());
-        assert!(!dir.join(STRICT_FILE).exists());
-        // And a later refresh does not load them behind the caller's back.
-        pf.mend();
-        assert!(!strict.refresh().unwrap());
-        assert!(pf.anchor().is_empty());
-
-        // A device name that could not stand in a rule.
-        let pf = FakePf::new();
-        let err = strict_on(&pf, &dir, "utun7 all\npass out", BOOT).apply().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(pf.anchor().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rules_survive_a_crash_and_the_next_start_replaces_them() {
-        let dir = temp_dir("strict-crash");
-        let pf = FakePf::new();
-        // A run that never shut down.
-        strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap();
-        let first_token = pf.tokens()[0].clone();
-        assert!(matches!(live_record(&dir, BOOT, false), Ok(Some(_))));
-        assert!(pf.anchor().contains("on utun7"));
-
-        // `recover` is about routes and DNS; the rules stay.
-        let other = crate::sys::tests::runner_with_wifi();
-        sys::recover_with(&*other, &dir).unwrap();
-        assert!(dir.join(STRICT_FILE).exists());
-        assert!(pf.anchor().contains("on utun7"));
-
-        // The next run gets another device. The anchor is loaded over (never
-        // flushed in between), and the old reference is released only after
-        // the new one is held.
-        pf.take_log();
-        let again = strict_on(&pf, &dir, "utun9", BOOT);
-        again.apply().unwrap();
-        let log = pf.take_log();
-        assert!(!log.iter().any(|l| l.contains("-F") || l.contains("-k")), "{log:?}");
-        let enable = log.iter().position(|l| l == "pfctl -E").unwrap();
-        let release = log.iter().position(|l| *l == format!("pfctl -X {first_token}")).unwrap();
-        assert!(enable < release);
-        assert!(pf.anchor().contains("on utun9") && !pf.anchor().contains("utun7"));
-        assert_eq!(pf.tokens().len(), 1);
-        assert_eq!(saved(&dir).token.as_deref(), Some(pf.tokens()[0].as_str()));
-        assert_eq!(saved(&dir).device, "utun9");
-
-        // If that start fails instead, the old rules and their record stay.
-        let dir2 = temp_dir("strict-crash-then-fail");
-        let pf = FakePf::new();
-        strict_on(&pf, &dir2, "utun7", BOOT).apply().unwrap();
-        let before = saved(&dir2);
-        pf.fail("pfctl -a com.apple/250.Ferry -o none -f");
-        assert!(strict_on(&pf, &dir2, "utun9", BOOT).apply().is_err());
-        assert!(pf.anchor().contains("on utun7"));
-        assert_eq!(saved(&dir2).token, before.token);
-        assert_eq!(pf.tokens().len(), 1);
-        // Until the caller says otherwise.
-        pf.mend();
-        assert!(clear_with(&*pf, &dir2, BOOT, &lan()).unwrap());
-        assert!(pf.anchor().is_empty() && pf.tokens().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    #[test]
-    fn clearing_without_a_live_record() {
-        let dir = temp_dir("strict-clear");
-        let pf = FakePf::new();
-        // Nothing there at all.
-        assert!(!clear_with(&*pf, &dir, BOOT, &lan()).unwrap());
-        assert_eq!(pf.take_log(), vec!["pfctl -a com.apple/250.Ferry -sr"]);
-
-        // Rules are loaded but the record was lost: they are removed anyway.
-        strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap();
-        std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
-        pf.take_log();
-        assert!(clear_with(&*pf, &dir, BOOT, &lan()).unwrap());
-        assert_eq!(
-            pf.take_log(),
-            vec!["pfctl -a com.apple/250.Ferry -sr", "pfctl -a com.apple/250.Ferry -F all", "pfctl -k 203.0.113.57"]
-        );
-        assert!(pf.anchor().is_empty());
-
-        // A record from before a restart of the machine: pf is empty again,
-        // and the old token (which may be somebody else's by now) is not
-        // released.
-        let pf = FakePf::new();
-        strict_on(&pf, &dir, "utun7", "the-boot-before").apply().unwrap();
-        pf.anchor.lock().unwrap().clear();
-        pf.take_log();
-        assert!(!clear_with(&*pf, &dir, BOOT, &lan()).unwrap());
-        assert_eq!(pf.take_log(), vec!["pfctl -a com.apple/250.Ferry -sr"]);
-        assert_eq!(pf.tokens().len(), 1);
-        assert!(!dir.join(STRICT_FILE).exists(), "the stale record is tidied away");
-
-        // Not root, with a live record: an error, and the record stays.
-        let pf = FakePf::new();
-        strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap();
-        pf.fail("pfctl");
-        assert!(clear_with(&*pf, &dir, BOOT, &lan()).is_err());
-        assert!(dir.join(STRICT_FILE).exists());
-        // Not root, nothing on record: nothing to do, and no error.
-        std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
-        assert!(!clear_with(&*pf, &dir, BOOT, &lan()).unwrap());
-
-        // A token pf no longer knows (somebody ran `pfctl -d`) does not
-        // stand in the way.
-        let pf = FakePf::new();
-        strict_on(&pf, &dir, "utun7", BOOT).apply().unwrap();
-        pf.tokens.lock().unwrap().clear();
-        assert!(clear_with(&*pf, &dir, BOOT, &lan()).unwrap());
-        assert!(!dir.join(STRICT_FILE).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_public_queries_read_the_record() {
-        let dir = temp_dir("strict-public");
-        assert!(!strict_active(&dir));
-        let state = StrictState {
-            anchor: ANCHOR.to_string(),
-            device: "utun7".to_string(),
-            token: None,
-            boot: boot_session(),
-        };
-        sys::write_state(&dir.join(STRICT_FILE), &state).unwrap();
-        assert!(strict_active(&dir));
-        assert!(dir.join(STRICT_FILE).exists(), "asking changes nothing");
-        if cfg!(target_os = "macos") {
-            assert!(!boot_session().is_empty());
-            sys::write_state(&dir.join(STRICT_FILE), &StrictState { boot: "the-boot-before".into(), ..state }).unwrap();
-            assert!(!strict_active(&dir));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rules_follow_the_connected_networks() {
-        let dir = temp_dir("strict-refresh");
-        let pf = FakePf::new();
-        let addrs = Arc::new(Mutex::new(lan()));
-        let source = addrs.clone();
-        let strict =
-            Strict::with(pf.clone(), &dir, "utun7", GATEWAY, BOOT.to_string(), Box::new(move || source.lock().unwrap().clone()));
-        // Nothing is loaded before `apply`.
-        assert!(!strict.refresh().unwrap());
-        assert!(pf.take_log().is_empty());
-        strict.apply().unwrap();
-        pf.take_log();
-
-        // Same networks: no command is run.
-        assert!(!strict.refresh().unwrap());
-        assert!(pf.take_log().is_empty());
-
-        // The machine moves to another public network.
-        addrs.lock().unwrap()[1] = ifaddr("en0", UP, [198, 51, 100, 23], [255, 255, 254, 0]);
-        assert!(strict.refresh().unwrap());
-        assert_eq!(
-            pf.take_log(),
-            vec!["pfctl -a com.apple/250.Ferry -o none -f <file>", "pfctl -a com.apple/250.Ferry -sr"]
-        );
-        assert!(pf.anchor().contains("198.51.100.0/23") && !pf.anchor().contains("203.0.113.0/24"));
-        assert_eq!(pf.tokens().len(), 1, "pf is not enabled a second time");
-
-        // A second physical interface comes up. Its network is private, so
-        // the local destinations stay the same; the steering must name it.
-        assert!(pf.anchor().contains(" on { en0 } route-to "));
-        addrs.lock().unwrap().push(ifaddr("en7", UP, [192, 168, 7, 20], [255, 255, 255, 0]));
-        assert!(strict.refresh().unwrap());
-        assert!(pf.anchor().contains(" on { en0, en7 } route-to (utun7 198.18.0.1) inet proto udp "));
-        assert!(pf.anchor().contains("block return out quick on { en0, en7 } inet6 "));
-        // Another program's tunnel coming up changes nothing.
-        addrs.lock().unwrap().push(ifaddr("utun4", UP | libc::IFF_POINTOPOINT as u32, [100, 101, 1, 2], [255, 255, 255, 255]));
-        pf.take_log();
-        assert!(!strict.refresh().unwrap());
-        assert!(pf.take_log().is_empty());
-
-        // A reload that fails is tried again at the next check.
-        addrs.lock().unwrap().remove(1);
-        pf.fail("pfctl -a com.apple/250.Ferry -o none -f");
-        assert!(strict.refresh().is_err());
-        pf.mend();
-        assert!(strict.refresh().unwrap());
-        assert!(!pf.anchor().contains("198.51.100.0/23"));
-        assert!(pf.anchor().contains(" on { en7 } route-to "));
-
-        // The last physical interface goes: nothing is steered any more.
-        addrs.lock().unwrap().retain(|a| a.name != "en7");
-        pf.take_log();
-        assert!(strict.refresh().unwrap());
-        assert!(!pf.anchor().contains("route-to") && !pf.anchor().contains("block"));
-        assert!(pf.anchor().contains("pass in quick all"));
-        // No reload along the way killed a state: those flows are still to
-        // be steered. And with no physical address left, neither does the
-        // clear that follows.
-        assert!(!pf.take_log().iter().any(|l| l.contains("-k")));
-
-        let saved_token = pf.tokens()[0].clone();
-        strict.clear().unwrap();
-        assert_eq!(
-            pf.take_log(),
-            vec![
-                "pfctl -a com.apple/250.Ferry -sr".to_string(),
-                "pfctl -a com.apple/250.Ferry -F all".to_string(),
-                format!("pfctl -X {}", saved_token),
-            ]
-        );
-        assert!(!strict.refresh().unwrap());
-        assert!(pf.anchor().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clearing_kills_the_states_of_steered_flows() {
-        let dir = temp_dir("strict-kill");
-        let pf = FakePf::new();
-        let addrs = || {
-            let p2p = UP | libc::IFF_POINTOPOINT as u32;
-            vec![
-                ifaddr("lo0", UP | libc::IFF_LOOPBACK as u32, [127, 0, 0, 1], [255, 0, 0, 0]),
-                ifaddr("en0", UP, [192, 168, 1, 20], [255, 255, 255, 0]),
-                ifaddr("en0", UP, [203, 0, 113, 57], [255, 255, 255, 0]),
-                ifaddr("bridge100", UP, [192, 168, 64, 1], [255, 255, 255, 0]),
-                // Listed twice, as an alias would be.
-                ifaddr("bridge100", UP, [192, 168, 64, 1], [255, 255, 255, 0]),
-                // Ferry's own device, another program's tunnel, a PPP link.
-                ifaddr("utun7", p2p, [198, 18, 0, 1], [255, 255, 0, 0]),
-                ifaddr("utun4", p2p, [100, 101, 102, 103], [255, 255, 255, 255]),
-                ifaddr("ppp0", p2p, [198, 51, 100, 9], [255, 255, 255, 255]),
-                // Down, and not configured.
-                ifaddr("en9", 0, [192, 168, 9, 2], [255, 255, 255, 0]),
-                ifaddr("en5", UP, [0, 0, 0, 0], [0, 0, 0, 0]),
-            ]
-        };
-        assert_eq!(
-            physical_addresses(&addrs(), "utun7"),
-            [Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(192, 168, 64, 1), Ipv4Addr::new(203, 0, 113, 57)]
-        );
-        // Our device is left out by name even if its flags say nothing.
-        assert!(physical_addresses(&[ifaddr("utun7", UP, [198, 18, 0, 1], [255, 255, 0, 0])], "utun7").is_empty());
-
-        let strict = Strict::with(pf.clone(), &dir, "utun7", GATEWAY, BOOT.to_string(), Box::new(addrs));
-        strict.apply().unwrap();
-        let token = pf.tokens()[0].clone();
-        assert!(!pf.take_log().iter().any(|l| l.contains("-k")), "loading kills nothing");
-
-        assert!(strict.clear().unwrap());
-        let log = pf.take_log();
-        // After the flush, before pf may be switched off with the last
-        // reference; one address at a time, and only the physical ones.
-        assert_eq!(
-            log,
-            vec![
-                "pfctl -a com.apple/250.Ferry -sr".to_string(),
-                "pfctl -a com.apple/250.Ferry -F all".to_string(),
-                "pfctl -k 192.168.1.20".to_string(),
-                "pfctl -k 192.168.64.1".to_string(),
-                "pfctl -k 203.0.113.57".to_string(),
-                format!("pfctl -X {token}"),
-            ]
-        );
-        for never in ["127.0.0.1", "198.18.0.1", "100.101.102.103", "198.51.100.9", "192.168.9.2", "0.0.0.0"] {
-            assert!(!log.iter().any(|l| l.ends_with(never)), "{never} must not be killed: {log:?}");
-        }
-
-        // `strict_clear` after a crash goes the same way, with the device
-        // name taken from the record.
-        strict.apply().unwrap();
-        pf.take_log();
-        assert!(clear_with(&*pf, &dir, BOOT, &addrs()).unwrap());
-        let kills: Vec<String> = pf.take_log().into_iter().filter(|l| l.contains("-k")).collect();
-        assert_eq!(kills, ["pfctl -k 192.168.1.20", "pfctl -k 192.168.64.1", "pfctl -k 203.0.113.57"]);
-
-        // A kill that fails does not fail the clear, and the rest still runs.
-        strict.apply().unwrap();
-        pf.fail("pfctl -k 192.168.64.1");
-        pf.take_log();
-        assert!(strict.clear().unwrap());
-        let log = pf.take_log();
-        assert!(log.contains(&"pfctl -k 203.0.113.57".to_string()));
-        assert!(log.last().unwrap().starts_with("pfctl -X "));
-        assert!(pf.anchor().is_empty() && pf.tokens().is_empty());
-        assert!(!dir.join(STRICT_FILE).exists());
-
-        // Nothing to remove: nothing is killed either.
-        pf.mend();
-        assert!(!strict.clear().unwrap());
-        assert_eq!(pf.take_log(), vec!["pfctl -a com.apple/250.Ferry -sr"]);
-
-        // A first start that fails after the rules went in takes them out
-        // again, states included.
-        pf.fail("pfctl -E");
-        assert!(strict.apply().is_err());
-        assert!(pf.take_log().contains(&"pfctl -k 192.168.1.20".to_string()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "strict_tests.rs"]
+mod tests;
