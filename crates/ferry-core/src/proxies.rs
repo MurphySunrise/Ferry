@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use std::net::IpAddr;
 
+use ferry_common::net::{ChoiceKind, HostReport};
 use ferry_common::{with_pinned_ip, Dialer, Outbound, Target};
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -31,24 +32,30 @@ pub struct Endpoint {
     pub dialer: Dialer,
 }
 
-/// Result of testing a node through one address of its server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AddressResult {
-    pub ip: IpAddr,
-    /// Milliseconds; 0 means this address did not work.
-    pub delay: u16,
-}
-
 /// At most this many addresses of one server are tested.
 const MAX_ADDRESSES: usize = 8;
+/// Test connections in flight at once, across every node and group: a group
+/// test of a hundred nodes with several addresses each must not open
+/// hundreds of connections in one go.
+const TEST_SLOTS: usize = 24;
+/// Addresses of one node tested at once.
+const ADDRESS_TESTS_PER_NODE: usize = 4;
+
+fn test_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(TEST_SLOTS))
+}
+
+/// A test that waited too long for a free slot: not run, so not a result.
+fn not_run() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "测速排队太久，这次没有测")
+}
 
 pub struct Node {
     pub name: String,
     pub outbound: Arc<dyn Outbound>,
     history: Mutex<VecDeque<DelayRecord>>,
     endpoint: Option<Endpoint>,
-    /// Latest per-address results, best first. Empty for single-address servers.
-    addresses: Mutex<Vec<AddressResult>>,
 }
 
 async fn bounded(timeout: Duration, test: impl std::future::Future<Output = io::Result<u16>>) -> io::Result<u16> {
@@ -56,6 +63,19 @@ async fn bounded(timeout: Duration, test: impl std::future::Future<Output = io::
         Ok(r) => r,
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "测速超时")),
     }
+}
+
+/// Runs one test connection once a slot is free. The time spent waiting
+/// for the slot does not count against `timeout`; a slot that does not come
+/// within a few timeouts gives [`not_run`].
+async fn limited(timeout: Duration, test: impl std::future::Future<Output = io::Result<u16>>) -> io::Result<u16> {
+    let permit = match tokio::time::timeout(timeout * 3, test_slots().acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => return Err(not_run()),
+    };
+    let result = bounded(timeout, test).await;
+    drop(permit);
+    result
 }
 
 impl Node {
@@ -69,22 +89,19 @@ impl Node {
     }
 
     fn build(outbound: Arc<dyn Outbound>, endpoint: Option<Endpoint>) -> Arc<Node> {
-        Arc::new(Node {
-            name: outbound.name().to_string(),
-            outbound,
-            history: Mutex::new(VecDeque::new()),
-            endpoint,
-            addresses: Mutex::new(Vec::new()),
-        })
+        Arc::new(Node { name: outbound.name().to_string(), outbound, history: Mutex::new(VecDeque::new()), endpoint })
     }
 
     pub fn server(&self) -> Option<&str> {
         self.endpoint.as_ref().map(|e| e.server.as_str())
     }
 
-    /// Per-address results of the latest test, best first.
-    pub fn addresses(&self) -> Vec<AddressResult> {
-        self.addresses.lock().clone()
+    /// What the dialer knows about the addresses of this node's server: the
+    /// one in use and why, and each address's measurements. `None` for a
+    /// server given as an IP address, or one nothing is known about yet.
+    pub fn address_report(&self) -> Option<HostReport> {
+        let endpoint = self.endpoint.as_ref()?;
+        endpoint.dialer.address_report(&endpoint.server)
     }
 
     /// The server address new connections currently go to first, if one has
@@ -102,8 +119,30 @@ impl Node {
         (ips.len() > 1).then(|| ips.into_iter().take(MAX_ADDRESSES).collect())
     }
 
-    /// Runs the URL test through every address at once, records the results
-    /// and makes the fastest working address the one new connections use.
+    /// Runs the URL test through each of `ips`, a few at a time.
+    async fn test_addresses(
+        &self,
+        ips: &[IpAddr],
+        url: &str,
+        timeout: Duration,
+        expected: Option<&crate::rules::PortSet>,
+    ) -> Vec<(IpAddr, io::Result<u16>)> {
+        use futures_util::stream::{self, StreamExt};
+        let outbound = self.outbound.as_ref();
+        stream::iter(ips.iter().copied())
+            .map(|ip| async move {
+                (ip, limited(timeout, with_pinned_ip(ip, url_test_expecting(outbound, url, expected))).await)
+            })
+            .buffer_unordered(ADDRESS_TESTS_PER_NODE)
+            .collect()
+            .await
+    }
+
+    /// Tests the server's addresses and hands the results to the dialer,
+    /// which picks the address new connections use (see
+    /// `ferry_common::net::quality`). A routine test covers every address
+    /// only now and then; in between, only the one in use, and the others
+    /// at once if it fails. The node's delay is that of the address in use.
     async fn test_each_address(
         &self,
         ips: Vec<IpAddr>,
@@ -112,27 +151,38 @@ impl Node {
         expected: Option<&crate::rules::PortSet>,
     ) -> io::Result<u16> {
         let endpoint = self.endpoint.as_ref().expect("candidates imply an endpoint");
-        let outbound = self.outbound.as_ref();
-        let results = futures_util::future::join_all(ips.iter().map(|&ip| async move {
-            (ip, bounded(timeout, with_pinned_ip(ip, url_test_expecting(outbound, url, expected))).await)
-        }))
-        .await;
+        let (dialer, host) = (&endpoint.dialer, endpoint.server.as_str());
+        let due = dialer.tests_due(host, &ips);
+        let mut results = self.test_addresses(&due, url, timeout, expected).await;
+        let mut sweep = due.len() == ips.len();
+        if !sweep && !results.iter().any(|(_, r)| r.is_ok()) {
+            // The address in use failed: look at the others now, not at the
+            // next round.
+            let rest: Vec<IpAddr> = ips.iter().copied().filter(|ip| !due.contains(ip)).collect();
+            results.extend(self.test_addresses(&rest, url, timeout, expected).await);
+            sweep = true;
+        }
 
-        let mut table: Vec<AddressResult> = results
+        let samples: Vec<(IpAddr, Option<u16>)> = results
             .iter()
-            .map(|(ip, r)| AddressResult { ip: *ip, delay: *r.as_ref().unwrap_or(&0) })
+            .filter(|(_, r)| !matches!(r, Err(e) if e.kind() == io::ErrorKind::WouldBlock))
+            .map(|(ip, r)| (*ip, r.as_ref().ok().copied()))
             .collect();
-        table.sort_by_key(|a| if a.delay == 0 { u16::MAX } else { a.delay });
-        let working: Vec<IpAddr> = table.iter().filter(|a| a.delay > 0).map(|a| a.ip).collect();
-        let best = table.first().map(|a| a.delay).unwrap_or(0);
-        *self.addresses.lock() = table;
-
-        if best > 0 {
-            endpoint.dialer.prefer(&endpoint.server, working);
-            return Ok(best);
+        if !samples.is_empty() {
+            dialer.record_tests(host, &samples, sweep);
+        }
+        let delay_of = |ip: IpAddr| samples.iter().find(|(known, _)| *known == ip).and_then(|(_, d)| *d);
+        if let Some(delay) = dialer.preference(host).and_then(|order| order.first().copied()).and_then(delay_of) {
+            return Ok(delay);
+        }
+        if let Some(delay) = samples.iter().filter_map(|(_, d)| *d).min() {
+            return Ok(delay);
+        }
+        if samples.is_empty() {
+            return Err(not_run());
         }
         // Report a real error rather than a timeout when there is one.
-        let mut errors = results.into_iter().filter_map(|(_, r)| r.err());
+        let mut errors = results.into_iter().filter_map(|(_, r)| r.err()).filter(|e| e.kind() != io::ErrorKind::WouldBlock);
         let first = errors.next();
         Err(errors
             .chain(first)
@@ -147,13 +197,13 @@ impl Node {
     /// Takes over the test results of the node of the same name in the
     /// configuration this one replaces, when it is the same server: a
     /// reload (a provider update, say) must not make every automatic group
-    /// start over as if nothing had been tested.
+    /// start over as if nothing had been tested. (What is known about the
+    /// server's addresses lives in the dialer, which outlives reloads.)
     pub fn inherit(&self, old: &Node) {
         if self.outbound.kind() != old.outbound.kind() || self.server() != old.server() {
             return;
         }
         *self.history.lock() = old.history.lock().clone();
-        *self.addresses.lock() = old.addresses.lock().clone();
     }
 
     /// The latest result if it is younger than `max_age`.
@@ -176,8 +226,8 @@ impl Node {
     }
 
     /// Measures one HTTP round trip through this node and stores the result.
-    /// When the node's server name has several addresses, each one is tested
-    /// and the node's delay is that of the best.
+    /// When the node's server name has several addresses, they are tested
+    /// separately (see `test_each_address`).
     pub async fn test(&self, url: &str, timeout: Duration) -> io::Result<u16> {
         self.test_expecting(url, timeout, None).await
     }
@@ -194,14 +244,130 @@ impl Node {
     ) -> io::Result<u16> {
         let result = match self.candidate_addresses().await {
             Some(ips) => self.test_each_address(ips, url, timeout, expected).await,
-            None => {
-                self.addresses.lock().clear();
-                bounded(timeout, url_test_expecting(self.outbound.as_ref(), url, expected)).await
-            }
+            None => limited(timeout, url_test_expecting(self.outbound.as_ref(), url, expected)).await,
         };
-        self.record(*result.as_ref().unwrap_or(&0));
+        // A test that never ran says nothing about the node.
+        if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            self.record(*result.as_ref().unwrap_or(&0));
+        }
         result
     }
+}
+
+/// Why the address in use is the one it is, for the user.
+pub fn describe_choice(report: &HostReport) -> String {
+    let parts = |ip: IpAddr| -> String {
+        let Some(a) = report.addresses.iter().find(|a| a.ip == ip) else { return String::new() };
+        let mut out = Vec::new();
+        if let Some(latency) = a.score.latency {
+            out.push(format!("平均 {latency:.0} ms"));
+            out.push(format!("抖动 {:.0} ms", a.score.jitter));
+        }
+        if let Some(success) = a.score.success {
+            out.push(format!("成功率 {:.0}%", success * 100.0));
+        }
+        if out.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", out.join("，"))
+        }
+    };
+    let stale = report.addresses.iter().any(|a| a.stale);
+    let Some(chosen) = report.chosen else {
+        return if stale {
+            "网络变化后清空了选择，暂按 DNS 返回的顺序尝试，等下次测速重新评估".to_string()
+        } else {
+            "还没有测速或连接，按 DNS 返回的顺序尝试".to_string()
+        };
+    };
+    let ratio = ((1.0 - ferry_common::net::quality::SWITCH_RATIO) * 100.0).round();
+    let gain = ferry_common::net::quality::SWITCH_MIN_GAIN_MS;
+    let rounds = ferry_common::net::quality::SWITCH_ROUNDS;
+    let best_other =
+        report.addresses.iter().filter(|a| a.ip != chosen && a.working).find(|a| a.score.value.is_some()).map(|a| a.ip);
+    match report.choice {
+        ChoiceKind::None => "还没有测速或连接，按 DNS 返回的顺序尝试".to_string(),
+        ChoiceKind::Best => format!("综合评分最好{}", parts(chosen)),
+        ChoiceKind::Kept => match best_other {
+            Some(other) => format!(
+                "{other} 评分略好，但没有好出 {ratio}% 且 {gain:.0} ms 以上，不切换；当前{}",
+                parts(chosen)
+            ),
+            None => format!("综合评分最好{}", parts(chosen)),
+        },
+        ChoiceKind::Holding => match report.challenger {
+            Some((other, n)) => format!(
+                "{other} 已连续 {n} 次测速明显更好，再保持 {} 次才切换；当前{}",
+                rounds.saturating_sub(n),
+                parts(chosen)
+            ),
+            None => format!("综合评分最好{}", parts(chosen)),
+        },
+        ChoiceKind::Switched => match report.previous {
+            Some(prev) => format!("连续 {rounds} 次测速明显好于 {prev}，已切换过来{}", parts(chosen)),
+            None => format!("综合评分最好{}", parts(chosen)),
+        },
+        ChoiceKind::FailedOver => match report.previous {
+            Some(prev) => format!("{prev} 测速或连接失败，已改用这个能用的地址{}", parts(chosen)),
+            None => format!("之前的地址失败，已改用这个能用的地址{}", parts(chosen)),
+        },
+        ChoiceKind::FirstToAnswer => "还没有测速；这是连接时最先连通的地址".to_string(),
+        ChoiceKind::Given => format!("按测速结果指定{}", parts(chosen)),
+        ChoiceKind::Restored => "上次运行时选定的地址，还没有重新测速".to_string(),
+    }
+}
+
+/// The Ferry extension fields of a node's JSON about its server's
+/// addresses: `address` (in use), `addressChoice`, `addressReason`, and
+/// `addresses` (each with its measurements and test history, the one in
+/// use first).
+pub fn address_fields(node: &Node) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::json;
+    let mut out = serde_json::Map::new();
+    let report = node.address_report().unwrap_or(HostReport {
+        chosen: None,
+        choice: ChoiceKind::None,
+        previous: None,
+        challenger: None,
+        addresses: Vec::new(),
+    });
+    let time = |at: u64| -> serde_json::Value {
+        OffsetDateTime::from_unix_timestamp(at as i64)
+            .ok()
+            .and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+            .map_or(serde_json::Value::Null, serde_json::Value::String)
+    };
+    let round1 = |x: f64| (x * 10.0).round() / 10.0;
+    let addresses: Vec<serde_json::Value> = report
+        .addresses
+        .iter()
+        .map(|a| {
+            json!({
+                "ip": a.ip.to_string(),
+                "family": if a.ip.is_ipv4() { 4 } else { 6 },
+                "inUse": Some(a.ip) == report.chosen,
+                // Latest test: ms, 0 = failed, null = never tested.
+                "delay": a.history.last().map(|s| s.delay),
+                "lastTest": a.history.last().map_or(serde_json::Value::Null, |s| time(s.at)),
+                "avgDelay": a.score.latency.map(round1),
+                "jitter": a.score.latency.map(|_| round1(a.score.jitter)),
+                "successRate": a.score.success.map(|s| (s * 1000.0).round() / 1000.0),
+                "score": a.score.value.map(round1),
+                "working": a.working,
+                "testFailures": a.test_failures,
+                "connectFailures": a.connect_failures,
+                "connectMs": a.connect_ms.map(round1),
+                "stale": a.stale,
+                "ttl": a.valid_for.map(|d| d.as_secs()),
+                "history": a.history.iter().map(|s| json!({ "time": time(s.at), "delay": s.delay })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    out.insert("address".into(), json!(report.chosen.map(|ip| ip.to_string())));
+    out.insert("addressChoice".into(), json!(report.choice.as_str()));
+    out.insert("addressReason".into(), json!(describe_choice(&report)));
+    out.insert("addresses".into(), serde_json::Value::Array(addresses));
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1181,13 +1347,20 @@ mod tests {
         }
     }
 
-    /// Answers every connection with a 204 after `delay`.
-    fn serve(listener: tokio::net::TcpListener, delay: Duration) -> tokio::task::JoinHandle<()> {
+    /// Answers connections with a 204 after `delay`; when `drop_every` is
+    /// set, every n-th connection (counting from 1) is closed unanswered.
+    fn serve_lossy(listener: tokio::net::TcpListener, delay: Duration, drop_every: Option<usize>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut n = 0usize;
             while let Ok((mut stream, _)) = listener.accept().await {
+                n += 1;
+                let drop_it = drop_every.is_some_and(|every| n % every == 0);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 512];
                     let _ = stream.read(&mut buf).await;
+                    if drop_it {
+                        return;
+                    }
                     tokio::time::sleep(delay).await;
                     let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
                 });
@@ -1195,14 +1368,27 @@ mod tests {
         })
     }
 
+    fn serve(listener: tokio::net::TcpListener, delay: Duration) -> tokio::task::JoinHandle<()> {
+        serve_lossy(listener, delay, None)
+    }
+
+    fn ips(report: &HostReport) -> Vec<IpAddr> {
+        report.addresses.iter().map(|a| a.ip).collect()
+    }
+
+    /// Three entry addresses of one name: 127.0.0.1 fast, ::1 slower, and
+    /// 127.0.0.2, where nothing answers at all (on macOS only 127.0.0.1 is
+    /// configured on lo0, so a connection there hangs without leaving the
+    /// machine).
     #[tokio::test]
     async fn testing_a_node_tries_every_server_address_and_prefers_the_best() {
         let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = v4.local_addr().unwrap().port();
         let v6 = tokio::net::TcpListener::bind(("::1", port)).await.unwrap();
-        let (ip4, ip6): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "::1".parse().unwrap());
-        // The resolver lists the slow address first.
-        let dialer = Dialer::new(Arc::new(Fixed(vec![ip6, ip4])));
+        let (ip4, ip6, dead): (IpAddr, IpAddr, IpAddr) =
+            ("127.0.0.1".parse().unwrap(), "::1".parse().unwrap(), "127.0.0.2".parse().unwrap());
+        // The resolver lists the dead one first and the slow one second.
+        let dialer = Dialer::new(Arc::new(Fixed(vec![dead, ip6, ip4])));
         let fast = serve(v4, Duration::ZERO);
         let _slow = serve(v6, Duration::from_millis(150));
 
@@ -1210,22 +1396,137 @@ mod tests {
         assert_eq!(node.server(), Some("multi.test"));
         assert_eq!(node.chosen_address(), None);
 
-        let delay = node.test("http://example.test/", Duration::from_secs(3)).await.unwrap();
-        let table = node.addresses();
-        assert_eq!(table.iter().map(|a| a.ip).collect::<Vec<_>>(), [ip4, ip6], "fastest first");
-        assert!(table[0].delay > 0 && table[1].delay >= 150, "{table:?}");
-        assert_eq!(delay, table[0].delay, "the node reports its best address");
+        let timeout = Duration::from_millis(1500);
+        let delay = node.test("http://example.test/", timeout).await.unwrap();
+        let report = node.address_report().unwrap();
+        assert_eq!(ips(&report), [ip4, ip6, dead], "in use first, then by score, the dead one last");
+        let (a4, a6, ad) = (&report.addresses[0], &report.addresses[1], &report.addresses[2]);
+        assert!(a4.working && a6.working && !ad.working);
+        assert!(a6.history[0].delay >= 150 && ad.history[0].delay == 0, "{report:?}");
+        assert_eq!(delay, a4.history[0].delay, "the node reports the address in use");
+        assert_eq!((report.chosen, report.choice), (Some(ip4), ChoiceKind::Best));
         assert_eq!(node.chosen_address(), Some(ip4));
         assert_eq!(node.last_delay(), Some(delay));
 
-        // The fast address goes away: the next test moves to the other one.
+        // What the API shows.
+        let fields = address_fields(&node);
+        assert_eq!(fields["address"], "127.0.0.1");
+        assert_eq!(fields["addressChoice"], "best");
+        assert!(fields["addressReason"].as_str().unwrap().contains("综合评分最好"), "{fields:?}");
+        let rows = fields["addresses"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0]["inUse"].as_bool(), rows[0]["family"].as_u64()), (Some(true), Some(4)));
+        assert_eq!(rows[1]["family"], 6);
+        assert_eq!((rows[2]["delay"].as_u64(), rows[2]["working"].as_bool()), (Some(0), Some(false)));
+        assert_eq!(rows[2]["history"].as_array().unwrap().len(), 1);
+        assert!(rows[0]["avgDelay"].is_number() && rows[0]["successRate"].is_number() && rows[0]["ttl"].is_number());
+
+        // The next routine test only looks at the address in use.
+        node.test("http://example.test/", timeout).await.unwrap();
+        let report = node.address_report().unwrap();
+        assert_eq!(report.addresses.iter().map(|a| a.history.len()).collect::<Vec<_>>(), [2, 1, 1]);
+
+        // The fast address goes away: the failed test looks at the others
+        // at once and the node moves to the slow one.
         fast.abort();
         let _ = fast.await;
-        let delay = node.test("http://example.test/", Duration::from_secs(3)).await.unwrap();
-        let table = node.addresses();
-        assert_eq!(table, [AddressResult { ip: ip6, delay }, AddressResult { ip: ip4, delay: 0 }]);
-        assert_eq!(node.chosen_address(), Some(ip6));
-        assert_eq!(dialer.preference("multi.test").unwrap(), [ip6], "dead addresses are not kept as fallbacks");
+        let delay = node.test("http://example.test/", timeout).await.unwrap();
+        let report = node.address_report().unwrap();
+        assert_eq!((report.chosen, report.choice, report.previous), (Some(ip6), ChoiceKind::FailedOver, Some(ip4)));
+        assert_eq!(delay, report.addresses[0].history.last().unwrap().delay);
+        assert!(address_fields(&node)["addressReason"].as_str().unwrap().contains("127.0.0.1 测速或连接失败"));
+        // Real connections now go to ::1 first.
+        assert_eq!(dialer.resolve(&Target::domain("multi.test", port)).await.unwrap()[0].ip(), ip6);
+    }
+
+    /// An address that is fast but loses every second connection gives way
+    /// to a slower one that always answers, and the choice then holds.
+    #[tokio::test]
+    async fn a_lossy_address_loses_to_a_reliable_one() {
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = tokio::net::TcpListener::bind(("::1", port)).await.unwrap();
+        let (ip4, ip6): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "::1".parse().unwrap());
+        let dialer = Dialer::new(Arc::new(Fixed(vec![ip4, ip6])));
+        let _lossy = serve_lossy(v4, Duration::ZERO, Some(2));
+        let _steady = serve(v6, Duration::from_millis(40));
+        let node = Node::with_endpoint(Arc::new(ViaServer { dialer: dialer.clone(), port }), "multi.test", dialer.clone());
+
+        let timeout = Duration::from_secs(2);
+        for _ in 0..5 {
+            assert!(node.test("http://example.test/", timeout).await.is_ok(), "the node itself always works");
+        }
+        let report = node.address_report().unwrap();
+        assert_eq!(report.chosen, Some(ip6), "{report:?}");
+        let lossy = report.addresses.iter().find(|a| a.ip == ip4).unwrap();
+        assert!(lossy.score.success.unwrap() < 0.9 && !lossy.working, "{lossy:?}");
+        assert!(node.history().iter().all(|r| r.delay > 0));
+    }
+
+    /// Stands in for a protocol without touching the network: counts the
+    /// test connections in flight (per pinned address) and answers each
+    /// with a 204 after a moment.
+    struct Counting {
+        dialer: Dialer,
+        now: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Outbound for Counting {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn kind(&self) -> &'static str {
+            "Fake"
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            use std::sync::atomic::Ordering::SeqCst;
+            assert!(ferry_common::net::pinned_ip().is_some(), "every per-address test runs pinned");
+            let _ = self.dialer.resolve(&Target::domain("many.test", 1)).await?;
+            let in_flight = self.now.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(in_flight, SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.now.fetch_sub(1, SeqCst);
+            let (client, mut server) = tokio::io::duplex(256);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let _ = server.read(&mut buf).await;
+                let _ = server.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            });
+            Ok(Box::new(client))
+        }
+    }
+
+    #[tokio::test]
+    async fn address_tests_are_limited_per_node_and_overall() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let addresses: Vec<IpAddr> = (1..=8).map(|i| IpAddr::from([192, 0, 2, i])).collect();
+        let dialer = Dialer::new(Arc::new(Fixed(addresses.clone())));
+
+        // One node with eight addresses: at most four at a time.
+        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let outbound = Arc::new(Counting { dialer: dialer.clone(), now: now.clone(), peak: peak.clone() });
+        let node = Node::with_endpoint(outbound, "many.test", dialer.clone());
+        node.test("http://example.test/", Duration::from_secs(3)).await.unwrap();
+        assert!(peak.load(SeqCst) <= ADDRESS_TESTS_PER_NODE, "peak {}", peak.load(SeqCst));
+        assert_eq!(node.address_report().unwrap().addresses.len(), 8);
+
+        // Thirty such nodes at once (each its own host): never more than the
+        // global number of slots.
+        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let nodes: Vec<Arc<Node>> = (0..30)
+            .map(|i| {
+                let dialer = Dialer::new(Arc::new(Fixed(addresses.clone())));
+                let outbound = Arc::new(Counting { dialer: dialer.clone(), now: now.clone(), peak: peak.clone() });
+                Node::with_endpoint(outbound, &format!("n{i}.test"), dialer)
+            })
+            .collect();
+        let results =
+            futures_util::future::join_all(nodes.iter().map(|n| n.test("http://example.test/", Duration::from_secs(3)))).await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        let peak = peak.load(SeqCst);
+        assert!(peak <= TEST_SLOTS && peak >= 2, "peak {peak}");
     }
 
     #[tokio::test]
@@ -1236,7 +1537,8 @@ mod tests {
         let _server = serve(listener, Duration::ZERO);
         let node = Node::with_endpoint(Arc::new(ViaServer { dialer: dialer.clone(), port }), "multi.test", dialer);
         assert!(node.test("http://example.test/", Duration::from_secs(3)).await.unwrap() > 0);
-        assert!(node.addresses().is_empty());
+        assert!(node.address_report().is_none());
+        assert_eq!(address_fields(&node)["addresses"], serde_json::json!([]));
 
         let mut r = Registry::default();
         let d = Dialer::system();
@@ -1245,6 +1547,97 @@ mod tests {
         assert!(!r.add_proxy_node(Arc::new(Fake("named")), "other.example.com", &d));
         assert_eq!(r.node("literal").unwrap().server(), None);
         assert_eq!(r.node("named").unwrap().server(), Some("node.example.com"));
+    }
+
+    /// Reads one TLS ClientHello from `stream` and returns its server name.
+    async fn client_hello_sni(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut head = [0u8; 5];
+        stream.read_exact(&mut head).await.ok()?;
+        if head[0] != 22 {
+            return None;
+        }
+        let mut body = vec![0u8; u16::from_be_bytes([head[3], head[4]]) as usize];
+        stream.read_exact(&mut body).await.ok()?;
+        // handshake type, 3-byte length, version, random
+        let mut p = 4 + 2 + 32;
+        let skip = |p: &mut usize, len_bytes: usize, b: &[u8]| -> Option<()> {
+            let len = match len_bytes {
+                1 => *b.get(*p)? as usize,
+                _ => u16::from_be_bytes([*b.get(*p)?, *b.get(*p + 1)?]) as usize,
+            };
+            *p += len_bytes + len;
+            Some(())
+        };
+        skip(&mut p, 1, &body)?; // session id
+        skip(&mut p, 2, &body)?; // cipher suites
+        skip(&mut p, 1, &body)?; // compression
+        let end = p + 2 + u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]) as usize;
+        p += 2;
+        while p + 4 <= end.min(body.len()) {
+            let kind = u16::from_be_bytes([body[p], body[p + 1]]);
+            let len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+            if kind == 0 {
+                // list length (2), name type (1), name length (2), name
+                let n = u16::from_be_bytes([*body.get(p + 7)?, *body.get(p + 8)?]) as usize;
+                return String::from_utf8(body.get(p + 9..p + 9 + n)?.to_vec()).ok();
+            }
+            p += 4 + len;
+        }
+        Some(String::new())
+    }
+
+    /// 10.8: whichever address a connection or a per-address test is sent
+    /// to, every TLS-based protocol keeps presenting (and so verifying) the
+    /// server's host name, never the address.
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn tls_protocols_present_the_host_name_whatever_address_is_used() {
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = tokio::net::TcpListener::bind(("::1", port)).await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(IpAddr, Option<String>)>::new()));
+        for listener in [v4, v6] {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let local = stream.local_addr().unwrap().ip();
+                    let sni = client_hello_sni(&mut stream).await;
+                    seen.lock().push((local, sni));
+                }
+            });
+        }
+        let (ip4, ip6): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "::1".parse().unwrap());
+        let protocols = [
+            r#"{"name":"t","type":"trojan","server":"sni.test","port":0,"password":"p"}"#,
+            r#"{"name":"v","type":"vless","server":"sni.test","port":0,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","tls":true}"#,
+            r#"{"name":"m","type":"vmess","server":"sni.test","port":0,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","alterId":0,"cipher":"auto","tls":true,"network":"ws"}"#,
+            r#"{"name":"a","type":"anytls","server":"sni.test","port":0,"password":"p"}"#,
+            r#"{"name":"h","type":"http","server":"sni.test","port":0,"tls":true}"#,
+            r#"{"name":"s","type":"socks5","server":"sni.test","port":0,"tls":true}"#,
+        ];
+        for json in protocols {
+            let mut cfg: ferry_common::ProxyConfig = serde_json::from_str(json).unwrap();
+            cfg.port = port;
+            let dialer = Dialer::new(Arc::new(Fixed(vec![ip4, ip6])));
+            let outbound = ferry_proxy::build(&cfg, dialer.clone()).unwrap_or_else(|e| panic!("{}: {e}", cfg.kind));
+            let target = Target::domain("example.test", 80);
+            for pin in [Some(ip6), Some(ip4), None] {
+                seen.lock().clear();
+                let attempt = outbound.connect_tcp(&target);
+                let _ = match pin {
+                    Some(ip) => tokio::time::timeout(Duration::from_secs(3), with_pinned_ip(ip, attempt)).await,
+                    None => tokio::time::timeout(Duration::from_secs(3), attempt).await,
+                };
+                let got = seen.lock().clone();
+                assert!(!got.is_empty(), "{}: no TLS connection arrived", cfg.kind);
+                for (local, sni) in got {
+                    if let Some(ip) = pin {
+                        assert_eq!(local, ip, "{}: the pinned address is the one dialed", cfg.kind);
+                    }
+                    assert_eq!(sni.as_deref(), Some("sni.test"), "{} via {local}", cfg.kind);
+                }
+            }
+        }
     }
 
     #[test]

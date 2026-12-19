@@ -248,14 +248,13 @@ fn proxy_json(registry: &Registry, name: &str) -> Option<Value> {
         "udp": node.outbound.supports_udp(),
         "history": history_json(&node.history()),
     });
-    // Ferry extension: the server's addresses as last tested, best first, and
-    // the one new connections go to.
+    // Ferry extension: the server's addresses, the one new connections go
+    // to and why (see `proxies::address_fields`).
     if let Some(server) = node.server() {
         value["server"] = json!(server);
-        value["address"] = json!(node.chosen_address().map(|ip| ip.to_string()));
-        let addresses: Vec<Value> =
-            node.addresses().iter().map(|a| json!({ "ip": a.ip.to_string(), "delay": a.delay })).collect();
-        value["addresses"] = Value::Array(addresses);
+        for (key, field) in crate::proxies::address_fields(node) {
+            value[key] = field;
+        }
     }
     Some(value)
 }

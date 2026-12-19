@@ -514,6 +514,20 @@ impl Dns {
         self.resolve_in(ResolverId::ProxyServer, host).await
     }
 
+    /// [`resolve_proxy_server`](Self::resolve_proxy_server) together with
+    /// how long the answer stays valid: the smallest TTL left among the
+    /// answers that gave addresses. `None` for names answered locally (IP
+    /// literals, localhost).
+    pub async fn resolve_proxy_server_with_ttl(&self, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+        self.resolve_in_with_ttl(ResolverId::ProxyServer, host).await
+    }
+
+    /// [`resolve`](Self::resolve) together with the answer's TTL, as
+    /// [`resolve_proxy_server_with_ttl`](Self::resolve_proxy_server_with_ttl).
+    pub async fn resolve_with_ttl(&self, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+        self.resolve_in_with_ttl(ResolverId::Main, host).await
+    }
+
     /// A [`ferry_common::Resolver`] that calls
     /// [`resolve_proxy_server`](Self::resolve_proxy_server): the resolver to
     /// build the proxy nodes' `Dialer` with.
@@ -522,12 +536,16 @@ impl Dns {
     }
 
     async fn resolve_in(&self, id: ResolverId, host: &str) -> io::Result<Vec<IpAddr>> {
+        Ok(self.resolve_in_with_ttl(id, host).await?.0)
+    }
+
+    async fn resolve_in_with_ttl(&self, id: ResolverId, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
         let name = normalise(host);
         if let Ok(ip) = name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-            return Ok(vec![ip]);
+            return Ok((vec![ip], None));
         }
         if special::is_localhost(&name) {
-            return Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+            return Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], None));
         }
         let engine = self.engine();
         let sets = engine.hooks.domain_sets.as_deref();
@@ -538,11 +556,22 @@ impl Dns {
             ));
         }
         let question = |qtype| Question { name: name.clone(), qtype, qclass: CLASS_IN };
+        // The smallest TTL among the answers that gave addresses; u32::MAX
+        // while there is none.
+        let ttl = std::sync::atomic::AtomicU32::new(u32::MAX);
         // Never hand a fake address back as if it were real (an upstream that
         // is itself behind a fake-IP resolver could do that).
         let real = |answer: io::Result<Answer>| -> io::Result<Vec<IpAddr>> {
-            let mut addrs = addrs_of(&answer?.response);
+            let answer = answer?;
+            let parsed = message::parse_response(&answer.response);
+            let mut addrs = parsed.as_ref().map(|r| r.addrs.clone()).unwrap_or_default();
             addrs.retain(|ip| !self.is_fake_ip(*ip));
+            if !addrs.is_empty() {
+                // A cached answer knows what is left of its TTL.
+                if let Some(left) = answer.remaining.or_else(|| parsed.and_then(|r| r.min_ttl)) {
+                    ttl.fetch_min(left, Ordering::Relaxed);
+                }
+            }
             Ok(addrs)
         };
 
@@ -601,7 +630,11 @@ impl Dns {
             return Err(failure
                 .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no address found for {name}"))));
         }
-        Ok(addrs)
+        let ttl = match ttl.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            secs => Some(Duration::from_secs(u64::from(secs))),
+        };
+        Ok((addrs, ttl))
     }
 
     /// Whether `ip` is an address one of the pools hands out for domains.
@@ -1073,6 +1106,10 @@ impl ferry_common::Resolver for Dns {
     async fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         Dns::resolve(self, host).await
     }
+
+    async fn resolve_with_ttl(&self, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+        Dns::resolve_with_ttl(self, host).await
+    }
 }
 
 /// Resolves proxy servers' host names; see [`Dns::proxy_server_resolver`].
@@ -1082,6 +1119,10 @@ pub struct ProxyServerResolver(Arc<Dns>);
 impl ferry_common::Resolver for ProxyServerResolver {
     async fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         self.0.resolve_proxy_server(host).await
+    }
+
+    async fn resolve_with_ttl(&self, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+        self.0.resolve_proxy_server_with_ttl(host).await
     }
 }
 

@@ -88,26 +88,67 @@ export default {
     }
 
     /**
-     * A server name can resolve to several addresses. The core tests each one
-     * and reports them best first in `addresses`, with the one in use in
-     * `address`. Shown only when there is something to choose between.
+     * A server name can resolve to several addresses. The core measures each
+     * one (smoothed delay, jitter, success rate, recent tests) and picks the
+     * one new connections go to, with some hysteresis: `address` is that one,
+     * `addressChoice`/`addressReason` say why, and `addresses` lists them all,
+     * the one in use first. Shown only when there is something to choose
+     * between.
      */
+    const CHOICE_LABELS = {
+      best: '评分最好',
+      kept: '差距不大，未切换',
+      holding: '观察更好的地址',
+      switched: '已切换到更好的地址',
+      failover: '原地址失败，已换',
+      'first-to-answer': '最先连通',
+      given: '按测速指定',
+      restored: '沿用上次选择',
+      none: '按 DNS 顺序',
+    };
+
     function addressSummary(p) {
       const list = p?.addresses;
       if (!list || list.length < 2) return null;
-      const working = list.filter((a) => a.delay > 0).length;
-      if (!working) return `${list.length} 个地址都不通`;
-      return `${p.address ?? list[0].ip} · ${working}/${list.length} 可用`;
+      const working = list.filter((a) => a.working).length;
+      const label = CHOICE_LABELS[p.addressChoice] || '';
+      if (!p.address) return `${list.length} 个地址 · ${label || '按 DNS 顺序'}`;
+      if (!working && list.every((a) => a.delay === 0)) return `${list.length} 个地址都不通`;
+      return `${p.address} · ${working}/${list.length} 可用${label ? ` · ${label}` : ''}`;
     }
+
+    const fmtMs = (x) => (x == null ? '—' : `${Math.round(x)} ms`);
+    const shortTime = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
 
     function addressDetail(name, p) {
       const list = p?.addresses;
       if (!list || list.length < 2) return name;
       const rows = list.map((a) => {
-        const result = a.delay > 0 ? `${a.delay} ms` : '不通';
-        return `${a.ip}  ${result}${a.ip === p.address ? '（使用中）' : ''}`;
+        const head = `${a.ip}${a.inUse ? '（使用中）' : ''}${a.stale ? '（网络已变化，待重测）' : ''}`;
+        const facts = [];
+        if (a.avgDelay != null) facts.push(`平均 ${fmtMs(a.avgDelay)}`, `抖动 ${fmtMs(a.jitter)}`);
+        if (a.successRate != null) facts.push(`成功率 ${Math.round(a.successRate * 100)}%`);
+        if (a.connectMs != null) facts.push(`建连 ${fmtMs(a.connectMs)}`);
+        if (a.testFailures) facts.push(`连续 ${a.testFailures} 次测速失败`);
+        if (a.connectFailures) facts.push(`连续 ${a.connectFailures} 次连接失败`);
+        if (!facts.length) facts.push('还没测过');
+        facts.push(a.ttl != null ? `DNS 有效期还剩 ${a.ttl} 秒` : 'DNS 已不再返回');
+        const recent = (a.history || []).slice(-6)
+          .map((r) => `${shortTime(r.time)} ${r.delay > 0 ? `${r.delay}` : '不通'}`)
+          .join('，');
+        return [`${head}`, `  ${facts.join(' · ')}`, recent ? `  最近测速：${recent}` : null].filter(Boolean).join('\n');
       });
-      return [name, `服务器 ${p.server} 的各个地址：`, ...rows].join('\n');
+      return [
+        name,
+        `服务器 ${p.server} 有 ${list.length} 个地址，当前使用 ${p.address || '（未选定）'}`,
+        `原因：${p.addressReason || CHOICE_LABELS[p.addressChoice] || ''}`,
+        '',
+        ...rows,
+      ].join('\n');
     }
 
     /** What a connection sent to group `p` leaves through, as a few words. */

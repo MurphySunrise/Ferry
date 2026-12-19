@@ -5,12 +5,14 @@
 //! on, the default route points at the TUN device, so these sockets are pinned
 //! to the physical interface; otherwise Ferry would capture its own traffic.
 
-use std::collections::HashMap;
+pub mod quality;
+
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,9 @@ use socket2::SockRef;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::{Host, Target};
+
+use quality::{Book, DEFAULT_ADDRESS_TTL};
+pub use quality::{AddressReport, ChoiceKind, HostReport, Sample, Score};
 
 static OUTBOUND_IF: AtomicU32 = AtomicU32::new(0);
 
@@ -109,6 +114,12 @@ fn bind_udp_socket(v6: bool, pinned: bool) -> io::Result<UdpSocket> {
 #[async_trait]
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>>;
+
+    /// [`resolve`](Resolver::resolve), together with how long the answer
+    /// stays valid (the DNS TTL), when the resolver knows it.
+    async fn resolve_with_ttl(&self, host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+        Ok((self.resolve(host).await?, None))
+    }
 }
 
 /// Uses the operating system's resolver. Only safe while TUN mode is off: with
@@ -130,169 +141,316 @@ tokio::task_local! {
 
 /// Runs `fut` with every domain the dialer resolves forced to `ip`. Used to
 /// test one particular address of a proxy server: the protocol code needs no
-/// change, it dials its server by name as usual and lands on `ip`.
+/// change, it dials its server by name as usual and lands on `ip`. Nothing
+/// the dialer remembers changes while an address is pinned; the test reports
+/// its result with [`Dialer::record_tests`].
 pub async fn with_pinned_ip<F: Future>(ip: IpAddr, fut: F) -> F::Output {
     PINNED_IP.scope(ip, fut).await
 }
 
-/// How long a remembered address order is trusted before it is looked at again.
-const PREFERENCE_TTL: Duration = Duration::from_secs(30 * 60);
-/// At most this many addresses are raced or tried for one host.
-const MAX_CANDIDATES: usize = 6;
+/// The address pinned with [`with_pinned_ip`] for the current task, if any.
+pub fn pinned_ip() -> Option<IpAddr> {
+    PINNED_IP.try_with(|ip| *ip).ok()
+}
 
-struct Preference {
-    /// Best first.
-    order: Vec<IpAddr>,
-    at: Instant,
+/// At most this many addresses are tried for one connection.
+const MAX_CANDIDATES: usize = 6;
+/// How long a connection attempt gets before the next address is tried in
+/// parallel (RFC 8305's "Connection Attempt Delay"). Longer for an address
+/// known to be slow to connect: twice its usual connect time, at most
+/// [`MAX_ATTEMPT_DELAY`].
+pub const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+const MAX_ATTEMPT_DELAY: Duration = Duration::from_secs(2);
+
+type ConnectFn = Arc<dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>> + Send + Sync>;
+
+struct Shared {
+    book: Mutex<Book>,
+    /// Whether IPv6 addresses may be used (the DNS IPv6 policy).
+    ipv6: AtomicBool,
+    /// Counts network changes.
+    generation: AtomicU64,
+    connect: ConnectFn,
 }
 
 /// Resolves and connects. Outbound protocols get one of these and use it for
 /// every connection to their server.
 ///
 /// A server name often resolves to several addresses and the first one is not
-/// always the one that works best (or at all). The dialer therefore remembers
-/// an order per host: the first connection races all addresses and keeps the
-/// winner, a full test can set the order explicitly with [`Dialer::prefer`],
-/// and an address that stops answering loses its place.
+/// always the one that works best (or at all). The dialer keeps a record per
+/// host (see [`quality`]): tests report their results with
+/// [`record_tests`](Dialer::record_tests), connections report theirs on
+/// their own, and the best address is chosen from delay, failures and
+/// stability, with hysteresis. Connections try the chosen address first and
+/// the others staggered after it (RFC 8305): the next one starts when the
+/// previous fails or after [`ATTEMPT_DELAY`]. Addresses live by their DNS
+/// TTL; a network change drops every choice.
 #[derive(Clone)]
 pub struct Dialer {
     resolver: Arc<dyn Resolver>,
-    preferences: Arc<Mutex<HashMap<String, Preference>>>,
+    shared: Arc<Shared>,
 }
 
 impl Dialer {
     pub fn new(resolver: Arc<dyn Resolver>) -> Self {
-        Self { resolver, preferences: Arc::default() }
+        let connect: ConnectFn = Arc::new(|addr| Box::pin(connect_tcp(addr)));
+        Self::with_connector(resolver, connect)
+    }
+
+    fn with_connector(resolver: Arc<dyn Resolver>, connect: ConnectFn) -> Self {
+        Self {
+            resolver,
+            shared: Arc::new(Shared {
+                book: Mutex::new(Book::default()),
+                ipv6: AtomicBool::new(true),
+                generation: AtomicU64::new(0),
+                connect,
+            }),
+        }
     }
 
     pub fn system() -> Self {
         Self::new(Arc::new(SystemResolver))
     }
 
+    fn book(&self) -> std::sync::MutexGuard<'_, Book> {
+        self.shared.book.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether IPv6 addresses of a name may be used. On by default; off
+    /// under the DNS IPv6 policy `disabled`. IP literals are not affected.
+    pub fn set_ipv6(&self, enabled: bool) {
+        self.shared.ipv6.store(enabled, Ordering::Relaxed);
+        self.book().set_ipv6(enabled);
+    }
+
+    pub fn ipv6(&self) -> bool {
+        self.shared.ipv6.load(Ordering::Relaxed)
+    }
+
+    fn allowed(&self, ip: &IpAddr) -> bool {
+        ip.is_ipv4() || self.ipv6()
+    }
+
+    fn literal(host: &str) -> Option<IpAddr> {
+        host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()
+    }
+
+    /// The resolver's answer in its own order, without duplicates and
+    /// without families that may not be used, and its TTL. The book takes
+    /// it in.
+    async fn answer(&self, host: &str) -> io::Result<(Vec<IpAddr>, Duration)> {
+        let (ips, ttl) = self.resolver.resolve_with_ttl(host).await?;
+        let mut out: Vec<IpAddr> = Vec::with_capacity(ips.len());
+        for ip in ips {
+            if self.allowed(&ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        let ttl = ttl.unwrap_or(DEFAULT_ADDRESS_TTL);
+        self.book().observe(host, &out, ttl, Instant::now());
+        Ok((out, ttl))
+    }
+
     /// Every address of `host`, straight from the resolver, IPv4 first.
+    /// IPv6 addresses are left out while IPv6 is off.
     pub async fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        if let Some(ip) = Self::literal(host) {
             return Ok(vec![ip]);
         }
-        let mut ips = self.resolver.resolve(host).await?;
+        let mut ips = self.answer(host).await?.0;
         ips.sort_by_key(|ip| ip.is_ipv6());
-        ips.dedup();
         Ok(ips)
     }
 
-    /// Sets the address order for `host`, best first, as found by a test.
+    /// Sets the address order for `host`, best first. Empty forgets it.
     pub fn prefer(&self, host: &str, order: Vec<IpAddr>) {
-        let mut map = self.preferences.lock().unwrap();
-        if order.is_empty() {
-            map.remove(host);
-        } else {
-            map.insert(host.to_string(), Preference { order, at: Instant::now() });
-        }
+        self.book().prefer(host, &order, Instant::now());
     }
 
-    /// The remembered order for `host`, if it is still fresh.
+    /// The chosen order for `host`, if it is still fresh: addresses DNS
+    /// still vouches for, of families that may be used.
     pub fn preference(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let map = self.preferences.lock().unwrap();
-        map.get(host).filter(|p| p.at.elapsed() < PREFERENCE_TTL).map(|p| p.order.clone())
+        let order: Vec<IpAddr> =
+            self.book().preference(host, Instant::now())?.into_iter().filter(|ip| self.allowed(ip)).collect();
+        (!order.is_empty()).then_some(order)
     }
 
-    /// Every remembered order that is still fresh, for saving across restarts.
+    /// Every chosen order that is still fresh.
     pub fn preferences(&self) -> Vec<(String, Vec<IpAddr>)> {
-        let map = self.preferences.lock().unwrap();
-        let mut all: Vec<(String, Vec<IpAddr>)> = map
-            .iter()
-            .filter(|(_, p)| p.at.elapsed() < PREFERENCE_TTL)
-            .map(|(host, p)| (host.clone(), p.order.clone()))
-            .collect();
-        all.sort();
-        all
+        self.book().preferences(Instant::now())
     }
 
-    fn forget(&self, host: &str, ip: IpAddr) {
-        let mut map = self.preferences.lock().unwrap();
-        if let Some(p) = map.get_mut(host) {
-            p.order.retain(|known| *known != ip);
-            if p.order.is_empty() {
-                map.remove(host);
+    /// Which of `ips` (addresses of `host`) a routine test should cover now:
+    /// every one now and then, after a network change or when something is
+    /// new or failing; otherwise only the one in use.
+    pub fn tests_due(&self, host: &str, ips: &[IpAddr]) -> Vec<IpAddr> {
+        self.book().tests_due(host, ips, Instant::now())
+    }
+
+    /// Takes in test results for addresses of `host` (`None`: the test
+    /// failed) and chooses again. `sweep`: every address was tested.
+    pub fn record_tests(&self, host: &str, results: &[(IpAddr, Option<u16>)], sweep: bool) {
+        self.book().record_tests(host, results, sweep, Instant::now());
+    }
+
+    /// Everything known about the addresses of `host`.
+    pub fn address_report(&self, host: &str) -> Option<HostReport> {
+        let mut report = self.book().report(host, Instant::now())?;
+        if !self.ipv6() {
+            report.addresses.retain(|a| a.ip.is_ipv4());
+            if report.chosen.is_some_and(|ip| ip.is_ipv6()) {
+                report.chosen = None;
+                report.choice = ChoiceKind::None;
             }
         }
+        Some(report)
     }
 
-    /// All addresses for `target`: remembered order first, then IPv4, then IPv6.
+    /// The machine's network changed: every choice is dropped (the next
+    /// connection tries addresses in DNS order again and the next test
+    /// covers all of them), measurements stay but are marked stale.
+    pub fn on_network_change(&self) {
+        self.book().network_changed();
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many network changes this dialer has been told about.
+    pub fn network_generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::SeqCst)
+    }
+
+    /// The record of every host, for saving (`addresses.json`, version 2).
+    pub fn export_state(&self) -> Vec<u8> {
+        let saved = self.book().save(Instant::now());
+        serde_json::to_vec_pretty(&saved).unwrap_or_default()
+    }
+
+    /// Loads what [`export_state`](Dialer::export_state) wrote, or the
+    /// older `{host: [addresses]}` format. Returns how many hosts it took in.
+    pub fn import_state(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.book().restore(bytes, Instant::now()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// All addresses for `target`, best first: the chosen order, then the
+    /// rest of the DNS answer with the families taking turns.
     pub async fn resolve(&self, target: &Target) -> io::Result<Vec<SocketAddr>> {
+        Ok(self.candidates(target).await?.0)
+    }
+
+    async fn candidates(&self, target: &Target) -> io::Result<(Vec<SocketAddr>, Duration)> {
         let host = match &target.host {
-            Host::Ip(ip) => return Ok(vec![SocketAddr::new(*ip, target.port)]),
+            Host::Ip(ip) => return Ok((vec![SocketAddr::new(*ip, target.port)], DEFAULT_ADDRESS_TTL)),
             Host::Domain(d) => d,
         };
-        if let Ok(ip) = PINNED_IP.try_with(|ip| *ip) {
-            return Ok(vec![SocketAddr::new(ip, target.port)]);
+        if let Some(ip) = pinned_ip() {
+            return Ok((vec![SocketAddr::new(ip, target.port)], DEFAULT_ADDRESS_TTL));
         }
-        let preferred = self.preference(host).unwrap_or_default();
-        let mut ips = match self.lookup(host).await {
-            Ok(ips) => ips,
-            // A tested address is still worth trying when DNS is down.
-            Err(e) if preferred.is_empty() => return Err(e),
-            Err(_) => Vec::new(),
+        if let Some(ip) = Self::literal(host) {
+            return Ok((vec![SocketAddr::new(ip, target.port)], DEFAULT_ADDRESS_TTL));
+        }
+        let (ips, ttl) = match self.answer(host).await {
+            Ok((answer, ttl)) => (self.book().candidates(host, &answer, Instant::now()), ttl),
+            // A tested address is still worth trying while DNS is down.
+            Err(e) => match self.book().fallback(host, Instant::now()) {
+                ips if ips.iter().any(|ip| self.allowed(ip)) => (ips, DEFAULT_ADDRESS_TTL),
+                _ => return Err(e),
+            },
         };
-        if ips.is_empty() && preferred.is_empty() {
+        let addrs: Vec<SocketAddr> =
+            ips.into_iter().filter(|ip| self.allowed(ip)).map(|ip| SocketAddr::new(ip, target.port)).collect();
+        if addrs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("no address found for {host}")));
         }
-        ips.retain(|ip| !preferred.contains(ip));
-        Ok(preferred.into_iter().chain(ips).map(|ip| SocketAddr::new(ip, target.port)).collect())
+        Ok((addrs, ttl))
     }
 
-    /// Resolves `target` and connects. With several untested addresses they
-    /// are raced and the first to answer is kept and remembered; with a known
-    /// order the best is tried first and the rest are fallbacks.
+    /// Resolves `target` and connects. Several addresses are tried in turn,
+    /// best first, each one starting when the one before failed or did not
+    /// answer within [`ATTEMPT_DELAY`]; the first connection wins and the
+    /// others are dropped. What happened is remembered (unless an address
+    /// is pinned).
     pub async fn tcp(&self, target: &Target) -> io::Result<TcpStream> {
-        let mut addrs = self.resolve(target).await?;
+        let (mut addrs, ttl) = self.candidates(target).await?;
         addrs.truncate(MAX_CANDIDATES);
-        let host = target.domain_str();
-        let pinned = PINNED_IP.try_with(|_| ()).is_ok();
-
-        if let (Some(host), false, true) = (host, pinned, addrs.len() > 1) {
-            if self.preference(host).is_none() {
-                return self.race(host, addrs).await;
-            }
-        }
-
-        let mut last = None;
-        for addr in addrs {
-            match connect_tcp(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => {
-                    if let (Some(host), false) = (host, pinned) {
-                        self.forget(host, addr.ip());
-                    }
-                    last = Some(e);
-                }
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address to connect to")))
+        let host = target.domain_str().filter(|_| pinned_ip().is_none());
+        self.staggered(host, addrs, ttl).await
     }
 
-    /// Connects to every address at once and keeps the first that answers.
-    async fn race(&self, host: &str, addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
-        let mut attempts = tokio::task::JoinSet::new();
-        for addr in &addrs {
-            let addr = *addr;
-            attempts.spawn(async move { (addr, connect_tcp(addr).await) });
+    fn attempt_delay(&self, host: Option<&str>, ip: IpAddr) -> Duration {
+        let Some(host) = host else { return ATTEMPT_DELAY };
+        let connect_ms = self
+            .book()
+            .report(host, Instant::now())
+            .and_then(|r| r.addresses.into_iter().find(|a| a.ip == ip))
+            .and_then(|a| a.connect_ms);
+        match connect_ms {
+            Some(ms) => Duration::from_secs_f64(2.0 * ms / 1000.0).clamp(ATTEMPT_DELAY, MAX_ATTEMPT_DELAY),
+            None => ATTEMPT_DELAY,
         }
+    }
+
+    async fn staggered(&self, host: Option<&str>, addrs: Vec<SocketAddr>, ttl: Duration) -> io::Result<TcpStream> {
+        type Attempt = (SocketAddr, Instant, io::Result<TcpStream>);
+        let launch = |set: &mut tokio::task::JoinSet<Attempt>, addr: SocketAddr| {
+            let connect = self.shared.connect.clone();
+            set.spawn(async move {
+                let started = Instant::now();
+                let result = connect(addr).await;
+                (addr, started, result)
+            });
+        };
+        let mut attempts = tokio::task::JoinSet::new();
+        let mut tried: Vec<(IpAddr, bool, Duration)> = Vec::new();
         let mut last = None;
-        while let Some(joined) = attempts.join_next().await {
-            match joined {
-                Ok((addr, Ok(stream))) => {
-                    // Winner first, the others keep their resolver order.
-                    let mut order = vec![addr.ip()];
-                    order.extend(addrs.iter().map(|a| a.ip()).filter(|ip| *ip != addr.ip()));
-                    self.prefer(host, order);
-                    return Ok(stream);
+        let mut next = 0;
+        let mut winner = None;
+        if let Some(first) = addrs.first() {
+            launch(&mut attempts, *first);
+            next = 1;
+        }
+        let mut wait = addrs.first().map_or(ATTEMPT_DELAY, |a| self.attempt_delay(host, a.ip()));
+        while !attempts.is_empty() {
+            tokio::select! {
+                joined = attempts.join_next() => {
+                    let Some(joined) = joined else { break };
+                    let Ok((addr, started, result)) = joined else { continue };
+                    match result {
+                        Ok(stream) => {
+                            tried.push((addr.ip(), true, started.elapsed()));
+                            winner = Some((addr, stream));
+                            break;
+                        }
+                        Err(e) => {
+                            tried.push((addr.ip(), false, started.elapsed()));
+                            last = Some(e);
+                            // Fall through to the next address at once.
+                            if next < addrs.len() {
+                                launch(&mut attempts, addrs[next]);
+                                wait = self.attempt_delay(host, addrs[next].ip());
+                                next += 1;
+                            }
+                        }
+                    }
                 }
-                Ok((_, Err(e))) => last = Some(e),
-                Err(_) => {}
+                _ = tokio::time::sleep(wait), if next < addrs.len() => {
+                    launch(&mut attempts, addrs[next]);
+                    wait = self.attempt_delay(host, addrs[next].ip());
+                    next += 1;
+                }
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address to connect to")))
+        // Dropping the set cancels the attempts still running.
+        drop(attempts);
+        if let Some(host) = host {
+            let all: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+            let won = winner.as_ref().map(|(addr, _)| addr.ip());
+            self.book().connected(host, &tried, won, &all, ttl, Instant::now());
+        }
+        match winner {
+            Some((_, stream)) => Ok(stream),
+            None => Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address to connect to"))),
+        }
     }
 
     /// Resolves `target` to its best address and returns a UDP socket of the
@@ -356,7 +514,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn races_addresses_and_remembers_the_one_that_answers() {
+    async fn falls_through_to_the_address_that_answers_and_remembers_it() {
         // Only the IPv4 loopback listens; the name also resolves to ::1.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -368,10 +526,12 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap().ip(), ip("127.0.0.1"));
         assert_eq!(dialer.preference("multi.test").unwrap(), [ip("127.0.0.1"), ip("::1")]);
         assert_eq!(dialer.resolve(&target).await.unwrap()[0].ip(), ip("127.0.0.1"));
+        let report = dialer.address_report("multi.test").unwrap();
+        assert_eq!(report.choice, ChoiceKind::FirstToAnswer);
     }
 
     #[tokio::test]
-    async fn a_dead_preferred_address_is_dropped_and_the_next_one_used() {
+    async fn a_dead_preferred_address_is_demoted_and_the_next_one_used() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dialer = Dialer::new(Arc::new(Fixed(vec![ip("127.0.0.1"), ip("::1")])));
@@ -381,7 +541,11 @@ mod tests {
         dialer.prefer("multi.test", vec![ip("::1"), ip("127.0.0.1")]);
         let stream = dialer.tcp(&target).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap().ip(), ip("127.0.0.1"));
-        assert_eq!(dialer.preference("multi.test").unwrap(), [ip("127.0.0.1")]);
+        assert_eq!(dialer.preference("multi.test").unwrap(), [ip("127.0.0.1"), ip("::1")]);
+        let report = dialer.address_report("multi.test").unwrap();
+        assert_eq!((report.choice, report.previous), (ChoiceKind::FailedOver, Some(ip("::1"))));
+        let dead = report.addresses.iter().find(|a| a.ip == ip("::1")).unwrap();
+        assert_eq!(dead.connect_failures, 1);
     }
 
     #[tokio::test]
@@ -394,7 +558,223 @@ mod tests {
         let pinned = with_pinned_ip(ip("127.0.0.1"), dialer.resolve(&target)).await.unwrap();
         assert_eq!(pinned, [SocketAddr::new(ip("127.0.0.1"), port)]);
         assert!(with_pinned_ip(ip("::1"), dialer.tcp(&target)).await.is_err());
+        assert!(with_pinned_ip(ip("127.0.0.1"), dialer.tcp(&target)).await.is_ok());
         assert!(dialer.preference("multi.test").is_none(), "a pinned attempt must not change the order");
+        assert!(dialer.address_report("multi.test").is_none(), "nor record anything");
         assert_eq!(dialer.lookup("10.1.2.3").await.unwrap(), [ip("10.1.2.3")]);
+    }
+
+    #[tokio::test]
+    async fn pinned_ip_tells_whether_the_task_runs_pinned() {
+        assert_eq!(pinned_ip(), None);
+        assert_eq!(with_pinned_ip(ip("::1"), async { pinned_ip() }).await, Some(ip("::1")));
+        // Nested: the inner pin wins, and the outer one is back afterwards.
+        let nested = with_pinned_ip(ip("127.0.0.1"), async {
+            let inner = with_pinned_ip(ip("::1"), async { pinned_ip() }).await;
+            (inner, pinned_ip())
+        })
+        .await;
+        assert_eq!(nested, (Some(ip("::1")), Some(ip("127.0.0.1"))));
+        // Not inherited by spawned tasks (task-local).
+        let spawned = with_pinned_ip(ip("::1"), async { tokio::spawn(async { pinned_ip() }).await.unwrap() }).await;
+        assert_eq!(spawned, None);
+        // The older probe through the dialer still works the same way.
+        let dialer = Dialer::new(Arc::new(Fixed(vec![])));
+        let probe = Target::domain("0.0.0.0", 0);
+        assert!(dialer.resolve(&probe).await.unwrap()[0].ip().is_unspecified());
+        let pinned = with_pinned_ip(ip("::1"), dialer.resolve(&probe)).await.unwrap();
+        assert_eq!(pinned[0].ip(), ip("::1"));
+    }
+
+    /// A connector that makes some addresses hang or refuse and records the
+    /// attempts; the rest connect for real (to loopback).
+    fn scripted(hang: &[&str], refuse: &[&str]) -> (ConnectFn, Arc<Mutex<Vec<IpAddr>>>) {
+        let hang: Vec<IpAddr> = hang.iter().map(|s| ip(s)).collect();
+        let refuse: Vec<IpAddr> = refuse.iter().map(|s| ip(s)).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let connect: ConnectFn = Arc::new(move |addr: SocketAddr| {
+            seen.lock().unwrap().push(addr.ip());
+            let (hang, refuse) = (hang.contains(&addr.ip()), refuse.contains(&addr.ip()));
+            Box::pin(async move {
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if refuse {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                connect_tcp(addr).await
+            })
+        });
+        (connect, log)
+    }
+
+    #[tokio::test]
+    async fn a_silent_address_gets_company_after_the_attempt_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connect, log) = scripted(&["127.0.0.2"], &[]);
+        let dialer = Dialer::with_connector(Arc::new(Fixed(vec![ip("127.0.0.2"), ip("127.0.0.1")])), connect);
+        let target = Target::domain("multi.test", port);
+
+        let started = Instant::now();
+        let stream = dialer.tcp(&target).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(stream.peer_addr().unwrap().ip(), ip("127.0.0.1"));
+        assert!(took >= ATTEMPT_DELAY && took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(*log.lock().unwrap(), [ip("127.0.0.2"), ip("127.0.0.1")]);
+        // The one that answered is the choice; the silent one was cancelled,
+        // not refused, so it is not counted as failed.
+        let report = dialer.address_report("multi.test").unwrap();
+        assert_eq!(report.chosen, Some(ip("127.0.0.1")));
+        assert!(report.addresses.iter().all(|a| a.connect_failures == 0));
+
+        // Next time the choice goes first and nothing else is tried.
+        log.lock().unwrap().clear();
+        let started = Instant::now();
+        dialer.tcp(&target).await.unwrap();
+        assert!(started.elapsed() < ATTEMPT_DELAY);
+        assert_eq!(*log.lock().unwrap(), [ip("127.0.0.1")]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_is_passed_over_without_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connect, log) = scripted(&[], &["127.0.0.2", "127.0.0.3"]);
+        let resolver = Fixed(vec![ip("127.0.0.2"), ip("127.0.0.3"), ip("127.0.0.1")]);
+        let dialer = Dialer::with_connector(Arc::new(resolver), connect);
+        let started = Instant::now();
+        dialer.tcp(&Target::domain("multi.test", port)).await.unwrap();
+        assert!(started.elapsed() < ATTEMPT_DELAY, "{:?}", started.elapsed());
+        assert_eq!(*log.lock().unwrap(), [ip("127.0.0.2"), ip("127.0.0.3"), ip("127.0.0.1")]);
+
+        // Everything refuses: the error comes back, nothing hangs.
+        let (connect, _) = scripted(&[], &["127.0.0.2", "127.0.0.3"]);
+        let dialer = Dialer::with_connector(Arc::new(Fixed(vec![ip("127.0.0.2"), ip("127.0.0.3")])), connect);
+        let err = dialer.tcp(&Target::domain("multi.test", port)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_address_is_the_only_one_tried_even_when_it_hangs() {
+        let (connect, log) = scripted(&["127.0.0.2"], &[]);
+        let dialer = Dialer::with_connector(Arc::new(Fixed(vec![ip("127.0.0.2"), ip("127.0.0.1")])), connect);
+        let target = Target::domain("multi.test", 9);
+        let attempt = with_pinned_ip(ip("127.0.0.2"), dialer.tcp(&target));
+        assert!(tokio::time::timeout(Duration::from_millis(600), attempt).await.is_err(), "no fallback while pinned");
+        assert_eq!(*log.lock().unwrap(), [ip("127.0.0.2")]);
+        assert!(dialer.address_report("multi.test").is_none());
+    }
+
+    #[tokio::test]
+    async fn ipv6_off_leaves_ipv6_addresses_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connect, log) = scripted(&[], &[]);
+        let dialer = Dialer::with_connector(Arc::new(Fixed(vec![ip("::1"), ip("127.0.0.1")])), connect);
+        dialer.set_ipv6(false);
+        let target = Target::domain("multi.test", port);
+        assert_eq!(dialer.lookup("multi.test").await.unwrap(), [ip("127.0.0.1")]);
+        assert_eq!(dialer.resolve(&target).await.unwrap(), [SocketAddr::new(ip("127.0.0.1"), port)]);
+        dialer.prefer("multi.test", vec![ip("::1"), ip("127.0.0.1")]);
+        assert_eq!(dialer.preference("multi.test").unwrap(), [ip("127.0.0.1")]);
+        dialer.tcp(&target).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), [ip("127.0.0.1")]);
+        assert!(dialer.address_report("multi.test").unwrap().addresses.iter().all(|a| a.ip.is_ipv4()));
+        // An IPv6 literal is what the user wrote; it is not filtered.
+        assert_eq!(dialer.resolve(&Target::domain("::1", 1)).await.unwrap()[0].ip(), ip("::1"));
+        dialer.set_ipv6(true);
+        assert_eq!(dialer.preference("multi.test").unwrap(), [ip("::1"), ip("127.0.0.1")]);
+    }
+
+    /// Answers with whatever the test put in, with a TTL; fails when empty.
+    struct Scripted(Mutex<(Vec<IpAddr>, Duration)>);
+
+    #[async_trait]
+    impl Resolver for Scripted {
+        async fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+            Ok(self.resolve_with_ttl(host).await?.0)
+        }
+        async fn resolve_with_ttl(&self, _host: &str) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
+            let (ips, ttl) = self.0.lock().unwrap().clone();
+            if ips.is_empty() {
+                return Err(io::Error::other("DNS is down"));
+            }
+            Ok((ips, Some(ttl)))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_dropped_from_dns_is_used_only_until_its_ttl_runs_out() {
+        let resolver = Arc::new(Scripted(Mutex::new((vec![ip("127.0.0.2"), ip("127.0.0.1")], Duration::from_secs(1)))));
+        let dialer = Dialer::new(resolver.clone());
+        let target = Target::domain("multi.test", 9);
+        dialer.prefer("multi.test", vec![ip("127.0.0.2"), ip("127.0.0.1")]);
+        assert_eq!(dialer.resolve(&target).await.unwrap()[0].ip(), ip("127.0.0.2"));
+
+        // The server moved: DNS now gives only 127.0.0.1.
+        resolver.0.lock().unwrap().0 = vec![ip("127.0.0.1")];
+        let ips = |addrs: Vec<SocketAddr>| addrs.into_iter().map(|a| a.ip()).collect::<Vec<_>>();
+        assert_eq!(ips(dialer.resolve(&target).await.unwrap()), [ip("127.0.0.2"), ip("127.0.0.1")], "still within its TTL");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(ips(dialer.resolve(&target).await.unwrap()), [ip("127.0.0.1")]);
+        assert_eq!(dialer.preference("multi.test").unwrap(), [ip("127.0.0.1")]);
+
+        // DNS down: what it vouched for until recently is still tried.
+        resolver.0.lock().unwrap().0.clear();
+        assert_eq!(ips(dialer.resolve(&target).await.unwrap()), [ip("127.0.0.1")]);
+        // A name never seen fails with the DNS error.
+        assert!(dialer.resolve(&Target::domain("other.test", 9)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tests_choose_with_hysteresis_and_a_network_change_starts_over() {
+        let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        let dialer = Dialer::new(Arc::new(Fixed(vec![a, b])));
+        dialer.lookup("multi.test").await.unwrap();
+        dialer.record_tests("multi.test", &[(a, Some(100)), (b, Some(110))], true);
+        assert_eq!(dialer.preference("multi.test").unwrap(), [a, b]);
+        // b clearly better, but only once: no switch yet.
+        dialer.record_tests("multi.test", &[(a, Some(200)), (b, Some(10))], true);
+        assert_eq!(dialer.preference("multi.test").unwrap()[0], a);
+        assert_eq!(dialer.address_report("multi.test").unwrap().choice, ChoiceKind::Holding);
+        dialer.record_tests("multi.test", &[(a, Some(200)), (b, Some(10))], true);
+        assert_eq!(dialer.preference("multi.test").unwrap()[0], b);
+        assert_eq!(dialer.tests_due("multi.test", &[a, b]), [b]);
+
+        assert_eq!(dialer.network_generation(), 0);
+        dialer.on_network_change();
+        assert_eq!(dialer.network_generation(), 1);
+        assert_eq!(dialer.preference("multi.test"), None);
+        let report = dialer.address_report("multi.test").unwrap();
+        assert!(report.addresses.iter().all(|r| r.stale && !r.history.is_empty()));
+        assert_eq!(dialer.tests_due("multi.test", &[a, b]), [a, b]);
+        // Connections go back to DNS order until something is learned.
+        let order: Vec<IpAddr> =
+            dialer.resolve(&Target::domain("multi.test", 1)).await.unwrap().iter().map(|s| s.ip()).collect();
+        assert_eq!(order, [a, b]);
+    }
+
+    #[tokio::test]
+    async fn state_survives_a_save_and_load() {
+        let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        let dialer = Dialer::new(Arc::new(Fixed(vec![a, b])));
+        dialer.lookup("multi.test").await.unwrap();
+        dialer.record_tests("multi.test", &[(a, Some(100)), (b, None)], true);
+        let saved = dialer.export_state();
+        let text = String::from_utf8(saved.clone()).unwrap();
+        assert!(text.contains("\"version\": 2") && text.contains("multi.test"), "{text}");
+
+        let other = Dialer::new(Arc::new(Fixed(vec![a, b])));
+        assert_eq!(other.import_state(&saved).unwrap(), 1);
+        assert_eq!(other.preference("multi.test").unwrap(), [a, b]);
+        let (x, y) = (other.address_report("multi.test").unwrap(), dialer.address_report("multi.test").unwrap());
+        assert_eq!((x.chosen, x.choice), (y.chosen, y.choice));
+        for (p, q) in x.addresses.iter().zip(&y.addresses) {
+            assert_eq!((p.ip, &p.history, p.score), (q.ip, &q.history, q.score));
+        }
+        assert!(other.import_state(b"[1, 2]").is_err());
     }
 }

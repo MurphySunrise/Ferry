@@ -1313,14 +1313,9 @@ impl Pool {
 }
 
 /// Whether this task runs under `ferry_common::with_pinned_ip`, i.e. tests
-/// one particular address of the server. ferry-common has no accessor for
-/// that, so ask the dialer about a name that is an IP literal: it resolves to
-/// itself without any DNS query, unless an address is pinned.
-async fn pinned(dialer: &Dialer) -> bool {
-    match dialer.resolve(&Target::domain("0.0.0.0", 0)).await {
-        Ok(addrs) => addrs.first().is_some_and(|addr| !addr.ip().is_unspecified()),
-        Err(_) => false,
-    }
+/// one particular address of the server.
+async fn pinned(_dialer: &Dialer) -> bool {
+    ferry_common::net::pinned_ip().is_some()
 }
 
 /// Checks the idle sessions every `interval` while there are any.

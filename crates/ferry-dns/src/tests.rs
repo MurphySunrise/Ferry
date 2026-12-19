@@ -69,6 +69,26 @@ async fn resolve_asks_upstream_once_then_uses_cache() {
 }
 
 #[tokio::test]
+async fn resolve_with_ttl_reports_what_is_left_of_the_ttl() {
+    let up = spawn_upstream().await;
+    let dns = dns_with(up.addr, false);
+    // The fake upstream answers with a TTL of 300 s.
+    let (addrs, ttl) = dns.resolve_with_ttl("ttl.example").await.unwrap();
+    assert_eq!(addrs.len(), 2);
+    assert_eq!(ttl, Some(Duration::from_secs(300)));
+    // From the cache: what is left, never more.
+    let (_, ttl) = dns.resolve_with_ttl("ttl.example").await.unwrap();
+    assert!(ttl.is_some_and(|t| t <= Duration::from_secs(300) && t >= Duration::from_secs(298)), "{ttl:?}");
+    // Through the trait the proxy dialer uses.
+    let resolver = dns.proxy_server_resolver();
+    let (_, ttl) = resolver.resolve_with_ttl("ttl.example").await.unwrap();
+    assert!(ttl.is_some());
+    // Answered locally: no TTL.
+    assert_eq!(dns.resolve_with_ttl("10.1.2.3").await.unwrap().1, None);
+    assert_eq!(dns.resolve_with_ttl("localhost").await.unwrap().1, None);
+}
+
+#[tokio::test]
 async fn resolve_shortcuts_and_errors() {
     let up = spawn_upstream().await;
     let dns = dns_with(up.addr, false);

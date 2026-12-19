@@ -404,15 +404,16 @@ impl Core {
         #[cfg(not(feature = "full"))]
         let dialer = Dialer::new(names.resolver.clone());
         let direct_dialer = Dialer::new(names.resolver.clone());
-        // Restored entries are trusted like fresh ones: for half an hour, or
-        // until a connection to the preferred address fails.
+        // What was learned about proxy servers' addresses (either format of
+        // addresses.json). A restored choice keeps what is left of its half
+        // hour, or until a connection to it fails.
         if let Ok(bytes) = std::fs::read(dir.join("addresses.json")) {
-            let saved: HashMap<String, Vec<String>> = serde_json::from_slice(&bytes).unwrap_or_default();
-            for (host, ips) in saved {
-                let order: Vec<IpAddr> = ips.iter().filter_map(|ip| ip.parse().ok()).collect();
-                dialer.prefer(&host, order);
+            if let Err(e) = dialer.import_state(&bytes) {
+                warn!("addresses.json 无法读取，服务器地址从头评估：{e}");
             }
         }
+        #[cfg(feature = "full")]
+        dialer.set_ipv6(dns.ipv6_policy() != ferry_dns::Ipv6Policy::Disabled);
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
         #[cfg(feature = "full")]
@@ -697,19 +698,13 @@ impl Core {
         self.dialer.clone()
     }
 
-    /// Saves which address of each proxy server tested best, so a restart
-    /// does not begin from the first address DNS happens to return.
+    /// Saves what was learned about each proxy server's addresses (choice,
+    /// measurements, recent tests; bounded), so a restart does not begin
+    /// from the first address DNS happens to return.
     pub fn save_addresses(&self) {
-        let map: std::collections::BTreeMap<String, Vec<String>> = self
-            .dialer
-            .preferences()
-            .into_iter()
-            .map(|(host, ips)| (host, ips.iter().map(|ip| ip.to_string()).collect()))
-            .collect();
-        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
-            if let Err(e) = fsutil::write(&self.dir.join("addresses.json"), &bytes) {
-                warn!("服务器地址优选结果没能保存：{e}");
-            }
+        let bytes = self.dialer.export_state();
+        if let Err(e) = fsutil::write(&self.dir.join("addresses.json"), &bytes) {
+            warn!("服务器地址优选结果没能保存：{e}");
         }
     }
 
@@ -870,6 +865,8 @@ impl Core {
                     warn!("{}", crate::dns::describe(problem));
                 }
                 self.dispatcher.set_ipv6_direct(policy == ferry_dns::Ipv6Policy::Direct);
+                // Proxy servers' IPv6 addresses only while IPv6 is not off.
+                self.dialer.set_ipv6(policy != ferry_dns::Ipv6Policy::Disabled);
                 *self.dns_state.lock() = DnsState { cfg: Some(cfg), findings, error: None };
             }
             Err(e) => {
@@ -921,7 +918,11 @@ impl Core {
     #[cfg(feature = "full")]
     pub fn network_changed(&self, why: &str) {
         self.dns.on_network_change();
-        info!("{why}，DNS 缓存已清空");
+        // Which address of a server is best depends on the network: start
+        // over (measurements kept, marked stale; see health_checks).
+        self.dialer.on_network_change();
+        self.direct_dialer.on_network_change();
+        info!("{why}，DNS 缓存和服务器地址选择已清空");
     }
 
     /// The DNS configuration in force, its findings and counters, for the API.

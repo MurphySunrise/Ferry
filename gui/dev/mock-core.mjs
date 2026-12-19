@@ -83,6 +83,8 @@ for (const [region, count, base] of regions) {
       const n = 2 + (i % 3 === 0 && i % 2 === 0 ? 2 : 1);
       proxies[name].server = `${type.toLowerCase()}${i}.node.example`;
       proxies[name].pool = Array.from({ length: n }, (_, k) => `203.0.113.${(i * 7 + k * 31) % 250 + 1}`);
+      // Some servers have an IPv6 entry too.
+      if (i % 2 === 0) proxies[name].pool.push(`2001:db8::${i.toString(16)}`);
     }
     nodeNames.push(name);
   }
@@ -205,18 +207,95 @@ function measure(name) {
   }
   if (p.type === 'Reject') return 0;
   let delay = p.dead || Math.random() < 0.08 ? 0 : Math.round(p.base * rand(0.8, 1.9) + rand(0, 25));
-  if (p.pool && !p.dead) {
-    // One result per address, best first; the node's delay is the best one.
-    p.addresses = p.pool
-      .map((ip) => ({ ip, delay: Math.random() < 0.3 ? 0 : Math.round(p.base * rand(0.8, 2.4) + rand(0, 25)) }))
-      .sort((a, b) => (a.delay || 1e9) - (b.delay || 1e9));
-    delay = p.addresses[0].delay;
-    p.address = delay ? p.addresses[0].ip : null;
-  }
+  if (p.pool && !p.dead) delay = measureAddresses(p);
   p.history.push({ time: new Date().toISOString(), delay });
   if (p.history.length > 10) p.history.shift();
   return delay;
 }
+/**
+ * Roughly what the core's address book does (ferry-common net/quality.rs):
+ * each address keeps a smoothed delay, jitter and a decaying success ratio;
+ * the address in use changes only when another is clearly better twice in a
+ * row, or at once when it fails.
+ */
+function measureAddresses(p) {
+  const now = new Date().toISOString();
+  p.book ??= { chosen: null, choice: 'none', previous: null, challenger: null, addrs: {} };
+  const book = p.book;
+  p.pool.forEach((ip, k) => {
+    const a = (book.addrs[ip] ??= { avg: null, jitter: 0, ok: 0, total: 0, fails: 0, history: [], quality: rand(0.8, 2.4), loss: k === 1 ? 0.35 : 0.05 });
+    const d = Math.random() < a.loss ? 0 : Math.round(p.base * a.quality * rand(0.9, 1.2) + rand(0, 15));
+    a.ok *= 0.75; a.total = a.total * 0.75 + 1;
+    if (d) {
+      a.ok += 1; a.fails = 0;
+      if (a.avg == null) a.avg = d;
+      else { a.jitter += 0.25 * (Math.abs(d - a.avg) - a.jitter); a.avg += 0.4 * (d - a.avg); }
+    } else a.fails += 1;
+    a.history.push({ time: now, delay: d });
+    if (a.history.length > 10) a.history.shift();
+  });
+  const score = (a) => {
+    if (a.avg == null) return null;
+    const s = Math.max((a.ok + 0.9) / (a.total + 1), 0.05);
+    return (a.avg + a.jitter) / s + (1 - s) * 500;
+  };
+  const working = (a) => a.avg != null && a.fails === 0;
+  const ranked = p.pool.slice().sort((x, y) => {
+    const [a, b] = [book.addrs[x], book.addrs[y]];
+    if (working(a) !== working(b)) return working(a) ? -1 : 1;
+    return (score(a) ?? 1e9) - (score(b) ?? 1e9);
+  });
+  const best = ranked[0];
+  const cur = book.chosen;
+  if (!working(book.addrs[best])) {
+    // nothing works: keep what there is
+  } else if (!cur) {
+    Object.assign(book, { chosen: best, choice: 'best', challenger: null });
+  } else if (cur === best) {
+    if (!['switched', 'failover'].includes(book.choice)) book.choice = 'best';
+    book.challenger = null;
+  } else if (!working(book.addrs[cur])) {
+    Object.assign(book, { chosen: best, choice: 'failover', previous: cur, challenger: null });
+  } else {
+    const [c, b] = [score(book.addrs[cur]), score(book.addrs[best])];
+    if (b <= c * 0.85 && c - b >= 15) {
+      const n = book.challenger?.[0] === best ? book.challenger[1] + 1 : 1;
+      if (n >= 2) Object.assign(book, { chosen: best, choice: 'switched', previous: cur, challenger: null });
+      else Object.assign(book, { choice: 'holding', challenger: [best, n] });
+    } else Object.assign(book, { choice: 'kept', challenger: null });
+  }
+  const order = book.chosen ? [book.chosen, ...ranked.filter((ip) => ip !== book.chosen)] : ranked;
+  const round1 = (x) => (x == null ? null : Math.round(x * 10) / 10);
+  p.addresses = order.map((ip) => {
+    const a = book.addrs[ip];
+    const last = a.history.at(-1);
+    return {
+      ip, family: ip.includes(':') ? 6 : 4, inUse: ip === book.chosen,
+      delay: last ? last.delay : null, lastTest: last?.time ?? null,
+      avgDelay: round1(a.avg), jitter: a.avg == null ? null : round1(a.jitter),
+      successRate: Math.round(((a.ok + 0.9) / (a.total + 1)) * 1000) / 1000, score: round1(score(a)),
+      working: working(a), testFailures: a.fails, connectFailures: 0, connectMs: null, stale: false,
+      ttl: 240, history: a.history,
+    };
+  });
+  p.address = book.chosen;
+  p.addressChoice = book.chosen ? book.choice : 'none';
+  const parts = (ip) => {
+    const a = book.addrs[ip];
+    return a?.avg == null ? '' : `（平均 ${Math.round(a.avg)} ms，抖动 ${Math.round(a.jitter)} ms，成功率 ${Math.round(((a.ok + 0.9) / (a.total + 1)) * 100)}%）`;
+  };
+  p.addressReason = {
+    none: '还没有测速或连接，按 DNS 返回的顺序尝试',
+    best: `综合评分最好${parts(book.chosen)}`,
+    kept: `${ranked.find((ip) => ip !== book.chosen)} 评分略好，但没有好出 15% 且 15 ms 以上，不切换；当前${parts(book.chosen)}`,
+    holding: `${book.challenger?.[0]} 已连续 ${book.challenger?.[1]} 次测速明显更好，再保持 ${2 - (book.challenger?.[1] ?? 0)} 次才切换；当前${parts(book.chosen)}`,
+    switched: `连续 2 次测速明显好于 ${book.previous}，已切换过来${parts(book.chosen)}`,
+    failover: `${book.previous} 测速或连接失败，已改用这个能用的地址${parts(book.chosen)}`,
+  }[p.addressChoice];
+  const inUse = p.addresses.find((a) => a.inUse);
+  return inUse?.delay || Math.max(0, ...p.addresses.map((a) => a.delay || 0)) || 0;
+}
+
 nodeNames.forEach(measure);
 measure('DIRECT');
 
@@ -512,7 +591,7 @@ async function serveStatic(res, pathname) {
 }
 
 function proxyView(p) {
-  const { base, pool, dead, rr, ...view } = p;
+  const { base, pool, dead, rr, book, ...view } = p;
   if (p.all) {
     Object.assign(view, groupStatus(p));
     const r = route(p.name);
