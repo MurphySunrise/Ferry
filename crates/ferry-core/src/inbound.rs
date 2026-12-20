@@ -149,8 +149,12 @@ fn accept_loop(
                     tokio::spawn(async move {
                         let _ = stream.set_nodelay(true);
                         keep_alive(&stream);
-                        if let Err(e) = serve(stream, peer, handler, options).await {
-                            debug!("入站连接 {peer} 握手失败：{e}");
+                        tokio::select! {
+                            biased;
+                            _ = handler.stopped() => {},
+                            result = serve(stream, peer, handler.clone(), options) => {
+                                if let Err(e) = result { debug!("入站连接 {peer} 握手失败：{e}"); }
+                            }
                         }
                     });
                 }

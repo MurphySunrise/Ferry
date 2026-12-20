@@ -35,6 +35,11 @@ pub trait UdpAssociation: Send + Sync {
 /// Implemented by the dispatcher; called by every inbound.
 #[async_trait]
 pub trait InboundHandler: Send + Sync + 'static {
+    /// Cancels even incomplete handshakes on final shutdown, not on rebind.
+    async fn stopped(&self) {
+        std::future::pending().await
+    }
+
     /// Handles one TCP connection until it closes.
     async fn handle_tcp(&self, stream: BoxStream, session: Session);
 

@@ -173,6 +173,7 @@ pub struct Names {
 }
 
 pub struct Dispatcher {
+    stop: tokio::sync::watch::Sender<bool>,
     pub(crate) app_exits: ArcSwap<crate::exits::Exits>,
     pub runtime: ArcSwap<Runtime>,
     pub names: ArcSwap<Names>,
@@ -245,8 +246,21 @@ enum Decision {
 }
 
 impl Dispatcher {
+    pub(crate) fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    pub(crate) async fn until_stop(&self) {
+        let _ = self.stop.subscribe().wait_for(|v| *v).await;
+    }
+
     pub fn new(names: Names, stats: Arc<Stats>) -> Dispatcher {
         Dispatcher {
+            stop: tokio::sync::watch::channel(false).0,
             runtime: ArcSwap::from_pointee(Runtime::default()),
             app_exits: ArcSwap::from_pointee(Default::default()),
             names: ArcSwap::from_pointee(names),
@@ -754,7 +768,29 @@ impl Dispatcher {
 
 #[async_trait]
 impl InboundHandler for Dispatcher {
-    async fn handle_tcp(&self, mut stream: BoxStream, mut session: Session) {
+    async fn stopped(&self) {
+        self.until_stop().await;
+    }
+
+    async fn handle_tcp(&self, stream: BoxStream, session: Session) {
+        tokio::select! {
+            biased;
+            _ = self.until_stop() => {},
+            _ = self.relay_tcp(stream, session) => {},
+        }
+    }
+
+    async fn handle_udp(&self, assoc: Box<dyn UdpAssociation>, session: Session) {
+        tokio::select! {
+            biased;
+            _ = self.until_stop() => {},
+            _ = self.relay_udp(assoc, session) => {},
+        }
+    }
+}
+
+impl Dispatcher {
+    async fn relay_tcp(&self, mut stream: BoxStream, mut session: Session) {
         // The application's socket was in the kernel's table by now.
         let seen = Instant::now();
         // Where the application's socket is connected, as it addressed it.
@@ -851,7 +887,7 @@ impl InboundHandler for Dispatcher {
         }
     }
 
-    async fn handle_udp(&self, assoc: Box<dyn UdpAssociation>, mut session: Session) {
+    async fn relay_udp(&self, assoc: Box<dyn UdpAssociation>, mut session: Session) {
         let seen = Instant::now();
         let assoc: Arc<dyn UdpAssociation> = Arc::from(assoc);
         session.network = Network::Udp;

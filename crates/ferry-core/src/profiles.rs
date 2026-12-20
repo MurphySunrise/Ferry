@@ -128,7 +128,7 @@ pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Re
     if let Some(port) = via_port {
         builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?);
     }
-    let mut response = builder.build()?.get(url).send().await?;
+    let mut response = builder.build()?.get(url).send().await.map_err(reqwest::Error::without_url)?;
     if !response.status().is_success() {
         bail!("服务器返回 {}", response.status());
     }
@@ -143,7 +143,7 @@ pub async fn download(url: &str, via_port: Option<u16>, timeout: Duration) -> Re
     };
     // The declared length can be absent or wrong, so count what arrives.
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
         if body.len() + chunk.len() > MAX_DOWNLOAD {
             bail!("文件超过 {} MB 的上限", MAX_DOWNLOAD / 1024 / 1024);
         }
@@ -291,6 +291,10 @@ pub struct Staged {
 }
 
 impl Staged {
+    fn retained_bytes(&self) -> usize {
+        self.content.capacity() + self.fetched.bodies.values().map(Vec::capacity).sum::<usize>()
+    }
+
     pub fn new(
         content: String,
         info: SubscriptionInfo,
@@ -328,6 +332,16 @@ impl ProfileStore {
             list.remove(0);
         }
         list.push((token.to_string(), staged));
+        // Retain the newest approval even when it alone exceeds the shared
+        // retention budget. Individual downloads are bounded independently.
+        while list.len() > 1 && list.iter().map(|(_, item)| item.retained_bytes()).sum::<usize>() > 2 * MAX_DOWNLOAD {
+            list.remove(0);
+        }
+    }
+
+    /// Expiration must work even when the user never imports again.
+    pub(crate) fn prune_staged(&self) {
+        self.staged.lock().retain(|(_, s)| s.at.elapsed() < STAGE_TTL);
     }
 
     /// Takes the staged profile with this token, if it is still there.
@@ -747,3 +761,26 @@ mod tests {
 #[cfg(all(test, feature = "full"))]
 #[path = "profiles_store_tests.rs"]
 mod profiles_store_tests;
+
+#[tokio::test]
+async fn audit_download_error_omits_private_url() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/private-path?token=test-secret", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move { drop(listener.accept().await.unwrap()); });
+    let err = download(&url, None, Duration::from_secs(2)).await.err().unwrap();
+    peer.await.unwrap();
+    let message = format!("{err:#} {err:?}");
+    assert!(!message.contains("test-secret") && !message.contains("private-path"));
+}
+
+#[test]
+fn audit_idle_approval_expires_without_another_import() {
+    let dir = crate::core::testing::TempDir::new("audit-staged");
+    let store = ProfileStore::open(&dir.0).unwrap();
+    let mut item = Staged::new(String::new(), Default::default(), None, None, None, Default::default());
+    item.at -= STAGE_TTL;
+    store.stage(item);
+    assert_eq!(store.staged.lock().len(), 1);
+    store.prune_staged();
+    assert!(store.staged.lock().is_empty());
+}

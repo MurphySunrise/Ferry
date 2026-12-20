@@ -97,9 +97,11 @@ pub fn router(core: App) -> Router {
 
 /// Serves the API on an already bound listener.
 pub fn serve(core: App, listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
+    let dispatcher = core.dispatcher.clone();
     let app = router(core);
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        let stop = async move { dispatcher.until_stop().await };
+        if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(stop).await {
             tracing::error!("控制接口停止：{e}");
         }
     })
@@ -120,7 +122,9 @@ async fn guard(State(core): State<App>, request: Request, next: Next) -> Respons
             q.split('&').find_map(|pair| pair.strip_prefix("token=").map(|t| percent_decode(t)))
         });
         let authorized = [bearer, query_token].into_iter().flatten().any(|t| constant_time_eq(&t, &core.secret));
-        if authorized {
+        if authorized && core.dispatcher.stopping() {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else if authorized {
             next.run(request).await
         } else {
             ApiError(StatusCode::UNAUTHORIZED, "密钥不对".into()).into_response()
@@ -652,7 +656,7 @@ type MaybeWs = Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketU
 
 async fn get_connections(State(core): State<App>, ws: MaybeWs) -> Response {
     match ws {
-        Ok(upgrade) => upgrade.on_upgrade(move |socket| every_second(socket, move || connections_json(&core))),
+        Ok(upgrade) => upgrade.on_upgrade(move |socket| until_shutdown(core.clone(), every_second(socket, move || connections_json(&core)))),
         Err(_) => Json(connections_json(&core)).into_response(),
     }
 }
@@ -669,6 +673,13 @@ async fn close_connection(State(core): State<App>, Path(id): Path<String>) -> Ap
 }
 
 // ---------------------------------------------------------------- streams
+
+async fn until_shutdown(core: App, stream: impl std::future::Future<Output = ()>) {
+    tokio::select! {
+        _ = core.dispatcher.until_stop() => {},
+        _ = stream => {},
+    }
+}
 
 /// Sends `produce()` once a second until the client goes away.
 async fn every_second(mut socket: WebSocket, mut produce: impl FnMut() -> Value) {
@@ -700,12 +711,12 @@ async fn traffic(State(core): State<App>, ws: MaybeWs) -> Response {
     };
     upgrade.on_upgrade(move |socket| {
         let mut last = core.stats.totals();
-        every_second(socket, move || {
+        until_shutdown(core.clone(), every_second(socket, move || {
             let now = core.stats.totals();
             let rate = json!({ "up": now.0.saturating_sub(last.0), "down": now.1.saturating_sub(last.1) });
             last = now;
             rate
-        })
+        }))
     })
 }
 
@@ -744,7 +755,7 @@ async fn logs(State(core): State<App>, Query(q): Query<LogQuery>, ws: MaybeWs) -
         Err(r) => return r,
     };
     let min = q.level.as_deref().and_then(level_rank).unwrap_or(1);
-    upgrade.on_upgrade(move |mut socket| async move {
+    upgrade.on_upgrade(move |mut socket| until_shutdown(core.clone(), async move {
         let mut rx = core.logs.subscribe();
         loop {
             tokio::select! {
@@ -768,7 +779,7 @@ async fn logs(State(core): State<App>, Query(q): Query<LogQuery>, ws: MaybeWs) -
                 }
             }
         }
-    })
+    }))
 }
 
 // ---------------------------------------------------------------- ferry
@@ -878,9 +889,9 @@ async fn set_strict_scope(State(core): State<App>, Json(body): Json<StrictScopeB
     Ok(strict_scope_json(apps, targets))
 }
 
-async fn set_auto_update(State(core): State<App>, Json(body): Json<Toggle>) -> StatusCode {
-    core.set_auto_update(body.enable);
-    StatusCode::NO_CONTENT
+async fn set_auto_update(State(core): State<App>, Json(body): Json<Toggle>) -> ApiResult<StatusCode> {
+    core.set_auto_update(body.enable)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

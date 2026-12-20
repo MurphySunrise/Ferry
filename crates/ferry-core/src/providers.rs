@@ -412,9 +412,8 @@ async fn fetch_checked(core: &Core, entry: &ProviderEntry) -> Result<Option<Vec<
     let via = core.listener_error().is_none().then(|| core.mixed_port());
     let body = download(url, via).await?;
     if entry.content_hash == Some(stable_hash(&body)) {
-        if let Some(path) = &entry.path {
-            crate::fsutil::write_private(path, &body).map_err(|e| format!("缓存没能写入：{e}"))?;
-        }
+        // A concurrent activation may already have published newer bytes.
+        // An unchanged response updates freshness, never the cache file.
         return Ok(None);
     }
     let items = parse_content(&body)?;
@@ -456,10 +455,28 @@ async fn fetch_checked(core: &Core, entry: &ProviderEntry) -> Result<Option<Vec<
     Ok(Some(body))
 }
 
+/// Manual and scheduled updates share the same status across reloads.
+/// Cancellation must release ownership even when no result is published.
+struct Refresh(Arc<Mutex<ProviderStatus>>);
+
+impl Refresh {
+    fn begin(entry: &ProviderEntry) -> Option<Self> {
+        let mut state = entry.status.lock();
+        if state.updating { return None; }
+        state.updating = true;
+        Some(Self(entry.status.clone()))
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.0.lock().updating = false;
+    }
+}
+
 fn note(entry: &ProviderEntry, result: &Result<(), String>) {
     let mut st = entry.status.lock();
     st.last_attempt = Some(SystemTime::now());
-    st.updating = false;
     match result {
         Ok(()) => {
             st.last_success = Some(SystemTime::now());
@@ -475,8 +492,8 @@ fn note(entry: &ProviderEntry, result: &Result<(), String>) {
 
 /// Builds the configuration again with new provider content and swaps it
 /// in. Boxed, because it runs from tasks that the swap itself starts.
-fn reload(core: Arc<Core>, fetched: Fetched) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
-    Box::pin(async move { core.reload_staged(fetched).await.map_err(|e| e.message().to_string()) })
+pub(crate) fn reload(core: Arc<Core>, original: Arc<Runtime>, fetched: Fetched) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move { core.reload_staged(&original, fetched).await.map_err(|e| e.message().to_string()) })
 }
 
 /// Updates the provider `name` now. Returns what happened, for the user.
@@ -487,7 +504,7 @@ pub async fn update_now(core: &Arc<Core>, name: &str) -> Result<String, CoreErro
     if entry.kind != "http" {
         return Err(CoreError::BadRequest(format!("节点集 {name} 不是从网上下载的（{}），不需要更新", entry.kind)));
     }
-    entry.status.lock().updating = true;
+    let _refresh = Refresh::begin(&entry).ok_or_else(|| CoreError::Conflict("节点集正在更新".into()))?;
     let result = fetch_checked(core, &entry).await;
     match result {
         Ok(None) => {
@@ -497,7 +514,7 @@ pub async fn update_now(core: &Arc<Core>, name: &str) -> Result<String, CoreErro
         Ok(Some(body)) => {
             let path = entry.path.clone().expect("http providers have a cache path");
             let fetched = Fetched { bodies: [(path, body)].into_iter().collect(), errors: HashMap::new() };
-            let outcome = reload(core.clone(), fetched).await.map_err(|e| format!("新节点组成的配置没能通过检查：{e}"));
+            let outcome = reload(core.clone(), rt.clone(), fetched).await.map_err(|e| format!("新节点组成的配置没能通过检查：{e}"));
             note(&entry, &outcome);
             match outcome {
                 Ok(()) => {
@@ -527,6 +544,7 @@ fn next_update(entry: &ProviderEntry, now: SystemTime) -> Option<SystemTime> {
         return None;
     }
     let st = entry.status.lock().clone();
+    if st.updating { return now.checked_add(Duration::from_secs(5)); }
     // Without content, retry with a growing pause: 1, 2, 4 ... 30 minutes.
     let retry = Duration::from_secs((MIN_INTERVAL << st.failures.min(5)).min(30 * MIN_INTERVAL));
     let after_failure = st.last_attempt.filter(|_| st.last_error.is_some()).map(|t| t + retry);
@@ -536,7 +554,7 @@ fn next_update(entry: &ProviderEntry, now: SystemTime) -> Option<SystemTime> {
     if entry.interval == 0 {
         return None;
     }
-    let due = fresh + Duration::from_secs(entry.interval.max(MIN_INTERVAL));
+    let due = fresh.checked_add(Duration::from_secs(entry.interval.max(MIN_INTERVAL)))?;
     // After a failed attempt, not before the retry pause is over.
     Some(after_failure.map_or(due, |t| due.max(t)))
 }
@@ -559,12 +577,12 @@ async fn update_loop(core: Arc<Core>, runtime: Arc<Runtime>) {
             if due > SystemTime::now() {
                 continue;
             }
-            entry.status.lock().updating = true;
+            let Some(refresh) = Refresh::begin(&entry) else { continue };
             match fetch_checked(&core, &entry).await {
                 Ok(None) => note(&entry, &Ok(())),
                 Ok(Some(body)) => {
                     fetched.bodies.insert(entry.path.clone().expect("http providers have a cache path"), body);
-                    changed.push(entry);
+                    changed.push((entry, refresh));
                 }
                 Err(e) => {
                     let e = format!("更新失败，继续使用原来的节点：{e}");
@@ -576,19 +594,20 @@ async fn update_loop(core: Arc<Core>, runtime: Arc<Runtime>) {
         if changed.is_empty() {
             continue;
         }
-        // The swap aborts this task; the new configuration starts its own.
-        let core = core.clone();
-        tokio::spawn(async move {
-            let outcome = reload(core, fetched).await.map_err(|e| format!("新节点组成的配置没能通过检查，继续使用原来的节点：{e}"));
-            for entry in &changed {
-                note(entry, &outcome);
+        // A successful swap starts a successor. A rejected swap must not
+        // silently terminate the only scheduling loop for this runtime.
+        let outcome = reload(core.clone(), runtime.clone(), fetched).await
+            .map_err(|e| format!("新节点组成的配置没能通过检查，继续使用原来的节点：{e}"));
+        for (entry, _) in &changed {
+            note(entry, &outcome);
+        }
+        match outcome {
+            Ok(()) => {
+                info!("节点集 {} 已按计划更新", changed.iter().map(|(e, _)| e.name.as_str()).collect::<Vec<_>>().join("、"));
+                return;
             }
-            match outcome {
-                Ok(()) => info!("节点集 {} 已按计划更新", changed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join("、")),
-                Err(e) => warn!("{e}"),
-            }
-        });
-        return;
+            Err(e) => warn!("{e}"),
+        }
     }
 }
 
@@ -645,7 +664,7 @@ async fn health_loop(core: Arc<Core>, runtime: Arc<Runtime>, entry: Arc<Provider
 
 // ---------------------------------------------------------------- geosite
 
-async fn fetch_geosite(core: Arc<Core>, url: Option<String>) {
+async fn fetch_geosite(core: Arc<Core>, original: Arc<Runtime>, url: Option<String>) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let path = core.dir.join(crate::geosite::FILE);
     loop {
@@ -654,12 +673,12 @@ async fn fetch_geosite(core: Arc<Core>, url: Option<String>) {
             let bytes = match download_any(url, via, Duration::from_secs(120)).await {
                 Ok(b) => b,
                 Err(e) => {
-                    warn!("GEOSITE 数据从 {url} 下载失败：{e:#}");
+                    warn!("GEOSITE 数据下载失败：{e:#}");
                     continue;
                 }
             };
             if let Err(e) = crate::geosite::check(&bytes) {
-                warn!("从 {url} 下载到的 GEOSITE 数据无法使用：{e}");
+                warn!("下载到的 GEOSITE 数据无法使用：{e}");
                 continue;
             }
             if let Err(e) = crate::fsutil::write(&path, &bytes) {
@@ -667,7 +686,7 @@ async fn fetch_geosite(core: Arc<Core>, url: Option<String>) {
                 return;
             }
             info!("GEOSITE 数据已下载，重新载入规则");
-            tokio::spawn(reload(core.clone(), Fetched::default()));
+            if let Err(e) = reload(core, original, Fetched::default()).await { warn!("重新载入失败：{e}"); }
             return;
         }
         warn!("GEOSITE 数据下载不到，GEOSITE 规则暂时按“未就绪”处理，十分钟后再试");
@@ -718,7 +737,7 @@ pub fn spawn(core: &Arc<Core>, runtime: &Arc<Runtime>, plan: Plan) -> Vec<JoinHa
         }
     }
     if plan.wants_geosite {
-        tasks.push(tokio::spawn(fetch_geosite(core.clone(), plan.geosite_url)));
+        tasks.push(tokio::spawn(fetch_geosite(core.clone(), runtime.clone(), plan.geosite_url)));
     }
     if !plan.retry_sets.is_empty() {
         tasks.push(tokio::spawn(retry_sets(core.clone(), plan.retry_sets)));

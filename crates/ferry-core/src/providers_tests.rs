@@ -400,6 +400,40 @@ mod with_a_core {
         )
     }
 
+    #[tokio::test]
+    async fn audit_manual_refresh_cannot_steal_busy_provider() {
+        let dir = TempDir::new("audit-busy");
+        let server = Subscription::new(&provider_body(&["n1"])).await;
+        let core = start(&dir, json!({})).await;
+        core.import_profile(None, None, Some(profile(&server.url, 443, 0))).await.unwrap();
+        let rt = core.dispatcher.runtime.load_full();
+        let entry = rt.registry.provider("p").unwrap();
+        entry.status.lock().updating = true;
+        assert!(matches!(update_now(&core, "p").await, Err(CoreError::Conflict(_))));
+        assert!(entry.status.lock().updating);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_cancelled_refresh_releases_status() {
+        let dir = TempDir::new("audit-cancel");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/p", listener.local_addr().unwrap());
+        crate::fsutil::write_private(&cache_path(&dir.0, "p", &url), provider_body(&["n1"]).as_bytes()).unwrap();
+        let core = start(&dir, json!({})).await;
+        core.import_profile(None, None, Some(profile(&url, 443, 0))).await.unwrap();
+        let rt = core.dispatcher.runtime.load_full();
+        let entry = rt.registry.provider("p").unwrap();
+        let owner = core.clone();
+        let task = tokio::spawn(async move { update_now(&owner, "p").await });
+        let _socket = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+        assert!(entry.status.lock().updating);
+        task.abort();
+        let _ = task.await;
+        assert!(!entry.status.lock().updating);
+        core.shutdown().await;
+    }
+
     fn nodes_of(core: &Core) -> Vec<String> {
         core.dispatcher.runtime.load().registry.group("PROXY").map(|g| g.members.clone()).unwrap_or_default()
     }

@@ -291,6 +291,10 @@ pub struct Core {
     listener_error: Mutex<Option<String>>,
     /// Health checks and downloads belonging to the current runtime.
     background: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    shutdown_done: tokio::sync::Mutex<bool>,
+    #[cfg(feature = "full")]
+    tun_turn: tokio::sync::Mutex<()>,
     reload_lock: tokio::sync::Mutex<()>,
     sysproxy_on: AtomicBool,
     /// Taken by everything that changes the system proxy (turning it on or
@@ -559,6 +563,10 @@ impl Core {
             listener: tokio::sync::Mutex::new(None),
             listener_error: Mutex::new(None),
             background: Mutex::new(Vec::new()),
+            workers: Mutex::new(Vec::new()),
+            shutdown_done: tokio::sync::Mutex::new(false),
+            #[cfg(feature = "full")]
+            tun_turn: tokio::sync::Mutex::new(()),
             reload_lock: tokio::sync::Mutex::new(()),
             sysproxy_on: AtomicBool::new(false),
             sysproxy_turn: tokio::sync::Mutex::new(()),
@@ -620,17 +628,23 @@ impl Core {
             core.block(reason);
         }
         core.restart_listener().await;
-        tokio::spawn(auto_update(core.clone()));
-        tokio::spawn(trim_memory());
+        let owner = core.clone();
+        core.worker(async move {
+            tokio::select! {
+                _ = owner.dispatcher.until_stop() => {},
+                _ = auto_update(owner.clone()) => {},
+            }
+        });
+        core.worker(trim_memory(core.clone()));
         #[cfg(feature = "full")]
-        tokio::spawn(keep_tun_up(core.clone()));
+        core.worker(keep_tun_up(core.clone()));
         #[cfg(feature = "full")]
-        tokio::spawn(watch_self_capture(core.clone()));
+        core.worker(watch_self_capture(core.clone()));
         #[cfg(feature = "full")]
-        tokio::spawn(drive_strict(core.clone()));
+        core.worker(drive_strict(core.clone()));
         #[cfg(feature = "full")]
-        tokio::spawn(watch_network(core.clone()));
-        tokio::spawn(keep_sysproxy(core.clone()));
+        core.worker(watch_network(core.clone()));
+        core.worker(keep_sysproxy(core.clone()));
         // Both calls hold back by themselves while the core is blocked: the
         // wish stays saved and is acted on once a configuration loads.
         if want_sysproxy {
@@ -644,6 +658,30 @@ impl Core {
             }
         }
         Ok(core)
+    }
+
+    fn running(&self) -> CoreResult<()> {
+        if self.dispatcher.stopping() {
+            return Err(CoreError::Conflict("内核正在退出".into()));
+        }
+        Ok(())
+    }
+
+    // Register before releasing the lock so shutdown cannot miss a late worker.
+    fn worker(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut workers = self.workers.lock();
+        if !self.dispatcher.stopping() {
+            workers.retain(|h| !h.is_finished());
+            workers.push(tokio::spawn(work));
+        }
+    }
+
+    async fn wait_or_stop(&self, duration: Duration) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.dispatcher.until_stop() => true,
+            _ = tokio::time::sleep(duration) => false,
+        }
     }
 
     // ------------------------------------------------------------ settings
@@ -745,6 +783,7 @@ impl Core {
     pub async fn set_exit(&self, app: crate::exits::App, name: String, target: Option<SocketAddr>, revision: &str, restore: Option<crate::exits::Pin>) -> CoreResult<()> {
         use crate::exits::{App, Pin};
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let rt = self.dispatcher.runtime.load_full();
         if rt.registry.revision() != revision {
             return Err(CoreError::Conflict("配置已更新，请刷新并重新核对出口".into()));
@@ -815,6 +854,7 @@ impl Core {
         // The configuration with the new rules is built first; the rules are
         // saved and take effect together, or not at all.
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let active = self.active_profile();
         let source = match &active {
             Some(id) => Source::Stored(id),
@@ -839,8 +879,8 @@ impl Core {
         }
     }
 
-    pub fn set_auto_update(&self, enable: bool) {
-        self.update_settings(|s| s.auto_update = enable);
+    pub fn set_auto_update(&self, enable: bool) -> CoreResult<()> {
+        self.save_settings(|s| s.auto_update = enable)
     }
 
     pub fn set_log_level(&self, level: &str) -> CoreResult<()> {
@@ -887,6 +927,7 @@ impl Core {
 
     async fn switch_inbound(&self, port: Option<u16>, allow_lan: Option<bool>) -> CoreResult<()> {
         let mut slot = self.listener.lock().await;
+        self.running()?;
         let old = self.settings();
         let port = port.unwrap_or(old.mixed_port);
         let lan = allow_lan.unwrap_or(old.allow_lan);
@@ -1005,8 +1046,8 @@ impl Core {
         let ip = if allow_lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
         let addr = SocketAddr::new(IpAddr::V4(ip), port);
         let mut slot = self.listener.lock().await;
-        *slot = None;
-        // The old accept loop releases the port a moment after it is aborted.
+        if self.running().is_err() { return; }
+        if let Some(old) = slot.take() { old.stop().await; }
         let mut result = inbound::start(addr, self.dispatcher.clone()).await;
         for _ in 0..10 {
             if result.is_ok() {
@@ -1283,7 +1324,7 @@ impl Core {
         }
         // A tunnel running with the other IPv6 mode is restarted.
         let core = self.clone();
-        tokio::spawn(async move { core.follow_ipv6_policy().await });
+        self.worker(async move { core.follow_ipv6_policy().await });
     }
 
     /// What TUN does with IPv6 under the policy in force.
@@ -1301,6 +1342,8 @@ impl Core {
     /// IPv6 policy (a reload changed it).
     #[cfg(feature = "full")]
     async fn follow_ipv6_policy(self: &Arc<Self>) {
+        let _turn = self.tun_turn.lock().await;
+        if self.running().is_err() || !self.settings.lock().tun { return; }
         let wanted = self.tun_ipv6_mode();
         let mismatch = {
             let slot = self.tun.lock().await;
@@ -1320,7 +1363,7 @@ impl Core {
                 warn!("重启 TUN 时恢复网络设置出错：{e}");
             }
         }
-        if let Err(e) = self.set_tun(true).await {
+        if let Err(e) = self.change_tun(true).await {
             warn!("TUN 没能按新的 IPv6 策略重新启动：{}", e.message());
         }
     }
@@ -1380,7 +1423,7 @@ impl Core {
         self.listeners.set_profile(listeners);
         {
             let core = self.clone();
-            tokio::spawn(async move { core.sync_listeners().await });
+            self.worker(async move { core.sync_listeners().await });
         }
         *self.custom_skipped.lock() = loaded.custom_skipped;
         for warning in &loaded.warnings {
@@ -1433,7 +1476,7 @@ impl Core {
         let mut tasks = vec![tokio::spawn(health_checks(self.clone(), runtime))];
         tasks.extend(provider_tasks);
         if !loaded.pending_sets.is_empty() || loaded.wants_geoip {
-            tasks.push(tokio::spawn(fetch_assets(self.clone(), loaded.pending_sets, loaded.wants_geoip, geox)));
+            tasks.push(tokio::spawn(fetch_assets(self.clone(), self.dispatcher.runtime.load_full(), loaded.pending_sets, loaded.wants_geoip, geox)));
         }
         *self.background.lock() = tasks;
 
@@ -1443,15 +1486,15 @@ impl Core {
         let tun = self.held_tun.swap(false, Ordering::Relaxed) && self.settings.lock().tun;
         if sysproxy || tun {
             let core = self.clone();
-            tokio::spawn(async move {
+            self.worker(async move {
                 if sysproxy {
-                    match core.set_sysproxy(true, false).await {
+                    match core.change_sysproxy(true, false, true).await {
                         Ok(()) => info!("配置已恢复，系统代理按之前的设置开启"),
                         Err(e) => warn!("配置已恢复，但系统代理没能开启：{}", e.message()),
                     }
                 }
                 if tun {
-                    match core.set_tun(true).await {
+                    match core.resume_tun().await {
                         Ok(()) => info!("配置已恢复，TUN 模式按之前的设置开启"),
                         Err(e) => warn!("配置已恢复，但 TUN 模式没能开启：{}", e.message()),
                     }
@@ -1510,11 +1553,16 @@ impl Core {
     /// running keeps running and the error is returned and remembered.
     pub async fn apply_profile(self: &Arc<Self>, id: Option<String>, close_connections: bool) -> CoreResult<()> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let source = match &id {
             Some(id) => Source::Stored(id),
             None => Source::None,
         };
-        let fetched = self.prefetch_stored(id.as_deref()).await;
+        let fetched = tokio::select! {
+            biased;
+            _ = self.dispatcher.until_stop() => return Err(CoreError::Conflict("内核正在退出".into())),
+            fetched = self.prefetch_stored(id.as_deref()) => fetched,
+        };
         match self.prepare_with(source, None, Some(&fetched)) {
             Ok(prepared) => {
                 if self.active_profile() != id {
@@ -1528,17 +1576,6 @@ impl Core {
                 Err(e)
             }
         }
-    }
-
-    /// `apply_profile` behind a boxed future, for callers that are themselves
-    /// spawned by `apply_profile` (the compiler cannot name a future type that
-    /// contains itself).
-    fn apply_profile_boxed(
-        self: Arc<Self>,
-        id: Option<String>,
-        close_connections: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CoreResult<()>> + Send>> {
-        Box::pin(async move { self.apply_profile(id, close_connections).await })
     }
 
     /// The port downloads may fall back to going through, if it is up.
@@ -1558,8 +1595,12 @@ impl Core {
     /// Builds the active profile again with proxy-provider content that was
     /// just downloaded and checked, and swaps it in; or, if the result does
     /// not pass, changes nothing (see `providers`).
-    pub(crate) async fn reload_staged(self: &Arc<Self>, fetched: crate::providers::Fetched) -> CoreResult<()> {
+    pub(crate) async fn reload_staged(self: &Arc<Self>, original: &Arc<Runtime>, fetched: crate::providers::Fetched) -> CoreResult<()> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
+        if !Arc::ptr_eq(original, &self.dispatcher.runtime.load_full()) {
+            return Err(CoreError::Conflict("下载期间配置已切换，已放弃旧结果".into()));
+        }
         let id = self.active_profile().ok_or_else(|| CoreError::BadRequest("当前没有在用的订阅".into()))?;
         let prepared = self.prepare_with(Source::Stored(&id), None, Some(&fetched))?;
         self.commit(Some(id), prepared, false);
@@ -1616,6 +1657,7 @@ impl Core {
         confirm: bool,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let (report, prepared) = self.examine(Source::Text { id: None, text: content }, None, Some(fetched), true)?;
         let prepared = prepared?;
         if confirm && report.verdict() == "warning" {
@@ -1667,6 +1709,7 @@ impl Core {
                 }
                 let fetched = self.prefetch_stored(Some(&id)).await;
                 let _guard = self.reload_lock.lock().await;
+                self.running()?;
                 let (report, _) = self.examine(Source::Stored(&id), None, Some(&fetched), true)?;
                 return Ok(Checked { report, stage: None });
             }
@@ -1682,6 +1725,7 @@ impl Core {
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
         let report = {
             let _guard = self.reload_lock.lock().await;
+            self.running()?;
             let source = Source::Text { id: target.as_deref(), text: &content };
             let (mut report, _) = self.examine(source, None, Some(&fetched), true)?;
             if let Some(id) = &target {
@@ -1830,6 +1874,7 @@ impl Core {
         let content = self.held_content(id)?;
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         if self.held_content(id)? != content {
             return Err(CoreError::Conflict("待确认的更新已经变化，请重新查看".into()));
         }
@@ -1866,6 +1911,7 @@ impl Core {
     /// different version is checked like any other.
     pub async fn discard_held(self: &Arc<Self>, id: &str, fingerprint: &str) -> CoreResult<ProfileMeta> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
         if meta.held.as_ref().is_none_or(|v| v.fingerprint != fingerprint) {
             return Err(CoreError::Conflict("待确认的更新已经变化，请重新查看".into()));
@@ -1897,6 +1943,7 @@ impl Core {
         consent: Consent,
     ) -> CoreResult<Updated> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         // Atomic with the replacement, even if another download ran while
         // the user was reading the report. Never fetch the providers again.
         if consent == Consent::Held && self.held_content(id)? != content {
@@ -1960,6 +2007,7 @@ impl Core {
 
     pub async fn delete_profile(self: &Arc<Self>, id: &str) -> CoreResult<()> {
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         if self.profiles.get(id).is_none() {
             return Err(CoreError::NotFound("没有这个订阅".into()));
         }
@@ -1994,19 +2042,24 @@ impl Core {
 
     /// Chooses a member of a selector group and remembers the choice.
     pub fn select(&self, group: &str, member: &str) -> CoreResult<()> {
+        let _guard = self.reload_lock.try_lock()
+            .map_err(|_| CoreError::Conflict("配置正在更新，请稍后重试".into()))?;
+        self.running()?;
         let rt = self.dispatcher.runtime.load();
         let g = rt.registry.group(group).ok_or_else(|| CoreError::NotFound(format!("没有名为 {group} 的代理组")))?;
         if g.kind != GroupKind::Selector {
             return Err(CoreError::BadRequest(format!("{group} 是自动选择的代理组，不能手动切换")));
         }
-        if !g.select(member) {
+        if !g.members.iter().any(|name| name == member) {
             return Err(CoreError::BadRequest(format!("{group} 里没有 {member}")));
         }
         if let Some(profile) = self.active_profile() {
-            self.update_settings(|s| {
+            self.save_settings(|s| {
                 s.selected.entry(profile).or_default().insert(group.to_string(), member.to_string());
-            });
+            })?;
         }
+        // Membership is immutable in this runtime. Publish only after saving.
+        g.select(member);
         // Connections already going through the group keep their old node
         // otherwise, which makes a switch look like it did nothing.
         self.stats.close_where(|c| c.chains.iter().any(|name| name == group));
@@ -2019,14 +2072,15 @@ impl Core {
         // Under the reload lock, so that a reload in progress cannot build
         // its groups from the settings as they were a moment ago.
         let _guard = self.reload_lock.lock().await;
+        self.running()?;
         let rt = self.dispatcher.runtime.load_full();
         let g = rt.registry.group(group).ok_or_else(|| CoreError::NotFound(format!("没有名为 {group} 的代理组")))?;
-        g.set_on_failure(policy, PolicySource::User);
         if let Some(profile) = self.active_profile() {
-            self.update_settings(|s| {
+            self.save_settings(|s| {
                 s.on_failure.entry(profile).or_default().insert(group.to_string(), policy.as_str().to_string());
-            });
+            })?;
         }
+        g.set_on_failure(policy, PolicySource::User);
         // What already went out under the old policy must not outlive it.
         self.stats.close_where(|c| c.chains.iter().any(|name| name == group));
         match policy {
@@ -2181,7 +2235,13 @@ impl Core {
     /// it such a service makes this a [`CoreError::Conflict`] and nothing is
     /// changed.
     pub async fn set_sysproxy(&self, enable: bool, force: bool) -> CoreResult<()> {
+        self.change_sysproxy(enable, force, false).await
+    }
+
+    async fn change_sysproxy(&self, enable: bool, force: bool, resume: bool) -> CoreResult<()> {
         let _turn = self.sysproxy_turn.lock().await;
+        self.running()?;
+        if resume && !self.settings.lock().sys_proxy { return Ok(()); }
         self.forget_sysproxy_reading();
         if !enable {
             self.held_sysproxy.store(false, Ordering::Relaxed);
@@ -2580,11 +2640,13 @@ impl Core {
     /// so that the change takes effect at once.
     #[cfg(feature = "full")]
     pub async fn set_tun_strict(self: &Arc<Self>, strict: bool) -> CoreResult<()> {
-        self.strict_start_failed.store(false, Ordering::Relaxed);
+        let _turn = self.tun_turn.lock().await;
+        self.running()?;
         if self.settings.lock().tun_strict == strict {
             return Ok(());
         }
-        self.update_settings(|s| s.tun_strict = strict);
+        self.save_settings(|s| s.tun_strict = strict)?;
+        self.strict_start_failed.store(false, Ordering::Relaxed);
         if strict {
             *self.strict_error.lock() = None;
         }
@@ -2601,7 +2663,7 @@ impl Core {
                 // mode to report it.
                 self.clear_strict_rules();
             }
-            return self.set_tun(true).await;
+            return self.change_tun(true).await;
         }
         if !strict {
             self.clear_strict_rules();
@@ -2631,6 +2693,24 @@ impl Core {
 
     #[cfg(feature = "full")]
     pub async fn set_tun(self: &Arc<Self>, enable: bool) -> CoreResult<()> {
+        let _turn = self.tun_turn.lock().await;
+        self.change_tun(enable).await
+    }
+
+    async fn resume_tun(self: &Arc<Self>) -> CoreResult<()> {
+        #[cfg(feature = "full")]
+        {
+            let _turn = self.tun_turn.lock().await;
+            if self.settings.lock().tun && !self.strict_start_failed.load(Ordering::Relaxed) {
+                return self.change_tun(true).await;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "full")]
+    async fn change_tun(self: &Arc<Self>, enable: bool) -> CoreResult<()> {
+        self.running()?;
         if enable && !self.privileged {
             let message = "TUN 模式需要管理员权限：请先在设置里安装服务".to_string();
             self.tun_status.lock().error = Some(message.clone());
@@ -2638,7 +2718,7 @@ impl Core {
         }
         // The user's wish is recorded first: if starting fails for a reason
         // that can pass (no network yet at boot), `keep_tun_up` keeps trying.
-        self.update_settings(|s| s.tun = enable);
+        if self.settings.lock().tun != enable { self.save_settings(|s| s.tun = enable)?; }
         if !enable {
             self.held_tun.store(false, Ordering::Relaxed);
         }
@@ -2752,7 +2832,7 @@ impl Core {
         if enable {
             // Read the routes back at once rather than at the next check.
             let core = self.clone();
-            tokio::spawn(async move { core.verify_tun().await });
+            self.worker(async move { core.verify_tun().await });
         }
         Ok(())
     }
@@ -2914,9 +2994,28 @@ impl Core {
     /// what is not done by then stays in the record for the next start.
     /// The saved settings keep the user's wishes for the next start.
     pub async fn shutdown(&self) {
+        let mut done = self.shutdown_done.lock().await;
+        if *done { return; }
+        self.dispatcher.stop();
+        let tasks = {
+            // No runtime swap can install new jobs once we have this lock. Never
+            // await a worker while holding the lock it needs to publish.
+            let _reload = self.reload_lock.lock().await;
+            std::mem::take(&mut *self.background.lock())
+        };
+        for task in &tasks { task.abort(); }
+        let workers = std::mem::take(&mut *self.workers.lock());
+        let drain = async {
+            for task in tasks.into_iter().chain(workers) {
+                if let Err(e) = task.await {
+                    if e.is_panic() { error!("后台任务异常退出：{e}"); }
+                }
+            }
+        };
         let tun = async {
             #[cfg(feature = "full")]
             {
+                let _turn = self.tun_turn.lock().await;
                 if let Some(handle) = self.tun.lock().await.take() {
                     if let Err(e) = handle.shutdown().await {
                         warn!("退出时恢复 TUN 网络设置出错：{e}");
@@ -2942,11 +3041,12 @@ impl Core {
                 warn!("退出时恢复系统代理超时，记录已保留，下次启动时接着恢复");
             }
         };
-        tokio::join!(tun, sysproxy);
-        *self.listener.lock().await = None;
+        tokio::join!(tun, sysproxy, drain);
+        if let Some(listener) = self.listener.lock().await.take() { listener.stop().await; }
         self.listeners.stop_all().await;
         self.stats.close_all();
         self.save_addresses();
+        *done = true;
     }
 }
 
@@ -2971,7 +3071,11 @@ fn explain_profile_error(content: &str, error: &anyhow::Error) -> String {
 #[cfg(feature = "full")]
 async fn watch_self_capture(core: Arc<Core>) {
     loop {
-        core.dispatcher.self_capture.notified().await;
+        tokio::select! {
+            biased;
+            _ = core.dispatcher.until_stop() => return,
+            _ = core.dispatcher.self_capture.notified() => {},
+        }
         if core.settings.lock().tun_strict {
             let message = "严格模式已自动关闭：系统防火墙把 Ferry 自己的连接也导回了虚拟网卡，                           继续开着会让整台电脑断网。TUN 模式仍在运行"
                 .to_string();
@@ -2986,7 +3090,7 @@ async fn watch_self_capture(core: Arc<Core>) {
         }
         // One report per episode: connections already on their way in will
         // each signal again.
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if core.wait_or_stop(Duration::from_secs(5)).await { return; }
     }
 }
 
@@ -2998,7 +3102,7 @@ async fn watch_self_capture(core: Arc<Core>) {
 async fn keep_tun_up(core: Arc<Core>) {
     let mut last_error = String::new();
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        if core.wait_or_stop(Duration::from_secs(10)).await { return; }
         // What the running tunnel really has in place, for `features`.
         core.verify_tun().await;
         // Not while the core has nothing to route by: see `set_tun`. Not
@@ -3027,7 +3131,7 @@ async fn keep_tun_up(core: Arc<Core>) {
             status.running = false;
             status.device = None;
         }
-        if let Err(e) = core.set_tun(true).await {
+        if let Err(e) = core.resume_tun().await {
             // Say it once per distinct reason, not every ten seconds.
             if e.message() != last_error {
                 warn!("TUN 还没能启动，会继续重试：{}", e.message());
@@ -3046,6 +3150,8 @@ async fn drive_strict(core: Arc<Core>) {
     let mut cadence = crate::strict::Cadence::default();
     loop {
         tokio::select! {
+            biased;
+            _ = core.dispatcher.until_stop() => return,
             _ = tokio::time::sleep(crate::strict::SCAN_EVERY) => {}
             _ = core.strict_wake.notified() => {}
         }
@@ -3067,7 +3173,7 @@ async fn watch_network(core: Arc<Core>) {
         if let Some(why) = detector.observe(seen, Instant::now(), std::time::SystemTime::now()) {
             core.network_changed(why);
         }
-        tokio::time::sleep(crate::dns::NETWORK_CHECK_EVERY).await;
+        if core.wait_or_stop(crate::dns::NETWORK_CHECK_EVERY).await { return; }
     }
 }
 
@@ -3076,7 +3182,7 @@ async fn watch_network(core: Arc<Core>) {
 async fn keep_sysproxy(core: Arc<Core>) {
     let mut last_error = String::new();
     loop {
-        tokio::time::sleep(core.reconcile_every()).await;
+        if core.wait_or_stop(core.reconcile_every()).await { return; }
         core.check_sysproxy(&mut last_error).await;
         core.observe_sysproxy().await;
     }
@@ -3100,10 +3206,11 @@ fn release_free_memory() {
 /// After a burst (thousands of connections, a large profile load) the
 /// allocator keeps the freed memory for reuse and the process looks far
 /// bigger than what it is using. Hand it back when that gap is likely large.
-async fn trim_memory() {
+async fn trim_memory(core: Arc<Core>) {
     const WORTH_TRIMMING: u64 = 24 * 1024 * 1024;
     loop {
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        if core.wait_or_stop(Duration::from_secs(20)).await { return; }
+        core.profiles.prune_staged();
         if crate::api::memory_in_use() > WORTH_TRIMMING {
             release_free_memory();
         }
@@ -3284,7 +3391,7 @@ async fn health_checks(core: Arc<Core>, runtime: Arc<Runtime>) {
 
 /// Downloads rule sets that are missing or stale and, if needed, the GeoIP
 /// database. Rule sets are swapped in place; a new database needs a reload.
-async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bool, geox_url: Option<String>) {
+async fn fetch_assets(core: Arc<Core>, original: Arc<Runtime>, pending: Vec<PendingSet>, wants_geoip: bool, geox_url: Option<String>) {
     // Let the listener come up so downloads can fall back to the proxy.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let via = core.listener_error().is_none().then(|| core.mixed_port());
@@ -3321,7 +3428,7 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
         let bytes = match download_any(url, via, Duration::from_secs(60)).await {
             Ok(b) => b,
             Err(e) => {
-                warn!("GeoIP 数据库从 {url} 下载失败：{e:#}");
+                warn!("GeoIP 数据库下载失败：{e:#}");
                 continue;
             }
         };
@@ -3330,18 +3437,14 @@ async fn fetch_assets(core: Arc<Core>, pending: Vec<PendingSet>, wants_geoip: bo
             return;
         }
         if GeoIp::open(&path).is_err() {
-            warn!("从 {url} 下载到的 GeoIP 数据库无法读取");
+            warn!("下载到的 GeoIP 数据库无法读取");
             let _ = std::fs::remove_file(&path);
             continue;
         }
         info!("GeoIP 数据库已下载，重新载入规则");
-        // Reloading aborts this task, so hand it to a task of its own.
-        tokio::spawn(async move {
-            let active = core.active_profile();
-            if let Err(e) = core.apply_profile_boxed(active, false).await {
-                warn!("重新载入失败：{}", e.message());
-            }
-        });
+        if let Err(e) = crate::providers::reload(core, original, Default::default()).await {
+            warn!("重新载入失败：{e}");
+        }
         return;
     }
     warn!("GeoIP 数据库下载不到，GEOIP 规则暂时不会匹配");
@@ -3377,7 +3480,7 @@ pub(crate) mod testing {
         }
     }
 
-    fn free_port() -> u16 {
+    pub(super) fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
@@ -4346,5 +4449,96 @@ async fn interrupted_active_removal_keeps_the_selection_until_the_index_commits(
         assert!(reopened.blocked().is_none());
         assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap().get("removingProfile").is_none());
         reopened.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+    use super::testing::{start, seed, TempDir, free_port};
+    use serde_json::json;
+
+    const PROFILE: &str = "proxy-groups:\n  - {name: Choice, type: select, proxies: [REJECT, DIRECT]}\nrules: ['MATCH,REJECT']\n";
+
+    #[tokio::test]
+    async fn audit_shutdown_releases_core_and_port_after_reload() {
+        let dir = TempDir::new("audit-drain");
+        let id = seed(&dir, PROFILE);
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let port = core.mixed_port();
+        let weak = Arc::downgrade(&core);
+        for _ in 0..12 {
+            core.set_custom_rules(vec!["DOMAIN,example.invalid,REJECT".into()]).await.unwrap();
+        }
+        tokio::join!(core.shutdown(), core.shutdown());
+        drop(core);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.strong_count() != 0 { tokio::task::yield_now().await; }
+        }).await.expect("a stopped core must have no owners");
+        let _listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST,port)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_shutdown_rejects_new_listener() {
+        let dir = TempDir::new("audit-no-restart");
+        let core = start(&dir, json!({})).await;
+        core.shutdown().await;
+        assert!(core.set_inbound(Some(free_port()), None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn audit_failed_group_save_preserves_live_state() {
+        let dir = TempDir::new("audit-save");
+        let id = seed(&dir, PROFILE);
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let rt = core.dispatcher.runtime.load_full();
+        let g = rt.registry.group("Choice").unwrap();
+        assert_eq!(g.now(), "REJECT");
+        let path = dir.0.join("settings.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(core.select("Choice","DIRECT").is_err());
+        assert_eq!(g.now(), "REJECT");
+        assert!(core.set_group_failure("Choice", OnFailure::Direct).await.is_err());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_selection_during_reload_cannot_cross_profiles() {
+        let dir = TempDir::new("audit-select");
+        let id = seed(&dir, PROFILE);
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let turn = core.reload_lock.lock().await;
+        assert!(matches!(core.select("Choice","DIRECT"), Err(CoreError::Conflict(_))));
+        drop(turn);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_stale_download_cannot_replace_new_runtime() {
+        let dir = TempDir::new("audit-stale");
+        let id = seed(&dir, PROFILE);
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let old = core.dispatcher.runtime.load_full();
+        core.set_custom_rules(vec!["DOMAIN,example.invalid,REJECT".into()]).await.unwrap();
+        let current = core.dispatcher.runtime.load_full();
+        assert!(matches!(core.reload_staged(&old, Default::default()).await, Err(CoreError::Conflict(_))));
+        assert!(Arc::ptr_eq(&current, &core.dispatcher.runtime.load_full()));
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_shutdown_closes_unfinished_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = TempDir::new("audit-handshake");
+        let core = start(&dir, json!({})).await;
+        let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, core.mixed_port())).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [5, 0]);
+        core.shutdown().await;
+        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(n, 0);
     }
 }

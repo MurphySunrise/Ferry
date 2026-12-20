@@ -546,6 +546,7 @@ fn read_overrides(path: &Path) -> (BTreeMap<String, bool>, Option<String>) {
 
 /// The listeners of the running profile.
 pub struct Listeners {
+    stopped: std::sync::atomic::AtomicBool,
     path: PathBuf,
     overrides: Mutex<BTreeMap<String, bool>>,
     /// Why the saved switches could not be trusted when they were read;
@@ -569,6 +570,7 @@ impl Listeners {
             overrides: Mutex::new(overrides),
             held,
             section: Mutex::new(Section::default()),
+            stopped: Default::default(),
             live: tokio::sync::Mutex::new(HashMap::new()),
             report: Mutex::new(Vec::new()),
             instances: AtomicU64::new(0),
@@ -622,6 +624,7 @@ impl Listeners {
     /// started. A listener that stops running has its connections closed.
     pub async fn apply(&self, handler: Arc<dyn InboundHandler>, stats: &Stats, mixed_port: u16, allow_lan: bool) {
         let mut live = self.live.lock().await;
+        if self.stopped.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let (specs, overrides) = (self.section.lock().specs.clone(), self.overrides.lock().clone());
         let plans = plan_held(&specs, &overrides, self.held.as_deref(), mixed_port, allow_lan);
 
@@ -733,6 +736,7 @@ impl Listeners {
 
     /// Stops every listener (at shutdown).
     pub async fn stop_all(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut live = self.live.lock().await;
         for (_, running) in live.drain() {
             running.listener.stop().await;
