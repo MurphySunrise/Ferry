@@ -708,10 +708,38 @@ impl Core {
     }
 
     pub fn set_mode(&self, mode: Mode) {
-        self.dispatcher.set_mode(mode);
-        self.update_settings(|s| s.mode = mode.as_str().to_string());
-        self.stats.close_all();
-        info!("模式切换为 {}", mode.as_str());
+        if let Err(e) = self.save_mode_and_level(Some(mode), None) {
+            warn!("{}", e.message());
+        }
+    }
+
+    pub(crate) fn save_mode_and_level(&self, mode: Option<Mode>, level: Option<&str>) -> CoreResult<()> {
+        if mode.is_none() && level.is_none() {
+            return Ok(());
+        }
+        let mut current = self.settings.lock();
+        let mut next = current.clone();
+        if let Some(level) = level {
+            if crate::logbus::level_rank(level).is_none() {
+                return Err(CoreError::BadRequest("不认识的日志级别".into()));
+            }
+            next.log_level = level.to_ascii_lowercase();
+        }
+        if let Some(mode) = mode {
+            next.mode = mode.as_str().into();
+        }
+        self.write_settings(&next)?;
+        *current = next;
+        if let Some(level) = level {
+            self.logs.set_level(level);
+        }
+        if let Some(mode) = mode {
+            self.dispatcher.set_mode(mode);
+            drop(current);
+            self.stats.close_all();
+            info!("模式切换为 {}", mode.as_str());
+        }
+        Ok(())
     }
 
     pub async fn set_exit(&self, app: crate::exits::App, name: String, target: Option<SocketAddr>, revision: &str, restore: Option<crate::exits::Pin>) -> CoreResult<()> {
@@ -794,14 +822,14 @@ impl Core {
         };
         match self.prepare(source, Some(&lines)) {
             Ok(prepared) => {
-                self.update_settings(|s| s.custom_rules = lines);
+                self.save_settings(|s| s.custom_rules = lines)?;
                 self.commit(active, prepared, false);
                 Ok(self.custom_skipped.lock().clone())
             }
             Err(e) if self.blocked().is_some() => {
                 // Nothing is running that the new rules could replace. Keep
                 // them for when a configuration loads.
-                self.update_settings(|s| s.custom_rules = lines);
+                self.save_settings(|s| s.custom_rules = lines)?;
                 Err(CoreError::BadRequest(format!("规则已保存，但当前没有可用的配置，它们还没有生效：{}", e.message())))
             }
             Err(e) => {
@@ -816,11 +844,7 @@ impl Core {
     }
 
     pub fn set_log_level(&self, level: &str) -> CoreResult<()> {
-        if !self.logs.set_level(level) {
-            return Err(CoreError::BadRequest(format!("不认识的日志级别：{level}")));
-        }
-        self.update_settings(|s| s.log_level = level.to_ascii_lowercase());
-        Ok(())
+        self.save_mode_and_level(None, Some(level))
     }
 
     pub async fn set_inbound(self: &Arc<Self>, port: Option<u16>, allow_lan: Option<bool>) -> CoreResult<()> {

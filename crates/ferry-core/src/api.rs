@@ -177,12 +177,19 @@ async fn get_configs(State(core): State<App>) -> Json<Value> {
 }
 
 async fn patch_configs(State(core): State<App>, Json(body): Json<Value>) -> ApiResult<StatusCode> {
-    if let Some(mode) = body.get("mode").and_then(Value::as_str) {
-        let mode = Mode::parse(mode).ok_or_else(|| bad_request("mode 只能是 rule、global 或 direct"))?;
-        core.set_mode(mode);
-    }
-    if let Some(level) = body.get("log-level").and_then(Value::as_str) {
-        core.set_log_level(level)?;
+    // Validate every option before applying a mode that can permit DIRECT.
+    let mode = match body.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().and_then(Mode::parse).ok_or_else(|| bad_request("mode 只能是 rule、global 或 direct"))?),
+    };
+    let level = match body.get("log-level") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().filter(|l| level_rank(l).is_some()).ok_or_else(|| bad_request("日志级别无效"))?),
+    };
+    if body.get("allow-lan").is_some_and(|v| !v.is_null() && !v.is_boolean())
+        || body.get("tun").is_some_and(|v| !v.is_null() && !v.is_object())
+        || body.pointer("/tun/enable").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+        return Err(bad_request("allow-lan 和 tun.enable 必须为布尔值"));
     }
     let port = match body.get("mixed-port") {
         None | Some(Value::Null) => None,
@@ -199,6 +206,7 @@ async fn patch_configs(State(core): State<App>, Json(body): Json<Value>) -> ApiR
     if let Some(enable) = body.get("tun").and_then(|t| t.get("enable")).and_then(Value::as_bool) {
         core.set_tun(enable).await?;
     }
+    core.save_mode_and_level(mode, level)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1150,6 +1158,36 @@ mod tests {
         std::fs::rename(dir.0.join("old-settings"), file).unwrap();
         assert!(rejected);
         assert_eq!(before, core.strict_scope());
+        core.shutdown().await;
+    }
+
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn p54_rejected_config_must_not_switch_to_direct() {
+        use crate::core::testing::{start, TempDir};
+        let dir = TempDir::new("rejected-patch");
+        let core = start(&dir, json!({"mode":"rule","logLevel":"info"})).await;
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for bad in [
+            json!({"mode":"direct","log-level":"error","mixed-port":0}),
+            json!({"mode":"direct","log-level":"invalid"}),
+            json!({"mode":"direct","mixed-port":busy.local_addr().unwrap().port()}),
+        ] {
+            assert!(patch_configs(State(core.clone()),Json(bad)).await.is_err());
+            assert_eq!(core.dispatcher.mode().as_str(), "rule");
+            assert_eq!(core.settings().log_level, "info");
+        }
+        let file = dir.0.join("settings.json");
+        std::fs::rename(&file, dir.0.join("good")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let failed = patch_configs(State(core.clone()),Json(json!({"mode":"direct"}))).await.is_err();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(dir.0.join("good"), file).unwrap();
+        assert!(failed);
+        assert_eq!(core.dispatcher.mode().as_str(), "rule");
+        assert!(patch_configs(State(core.clone()),Json(json!({"mode":"global","log-level":"warning"}))).await.is_ok());
+        assert_eq!(core.dispatcher.mode().as_str(), "global");
+        assert_eq!(core.settings().log_level, "warning");
         core.shutdown().await;
     }
 
