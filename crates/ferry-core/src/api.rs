@@ -686,6 +686,7 @@ async fn status(State(core): State<App>) -> Json<Value> {
     };
     let (held_sysproxy, held_tun) = core.held();
     let config = json!({
+        "profilesRecovered": core.profiles.recovered(),
         "state": state,
         "reason": reason,
         // The last load that failed, when none has succeeded since. Unless
@@ -803,6 +804,7 @@ fn profile_json(core: &Core, meta: &crate::profiles::ProfileMeta) -> Value {
     value["active"] = json!(core.active_profile().as_deref() == Some(meta.id.as_str()));
     // Bookkeeping of the update check, of no use to a client.
     if let Some(fields) = value.as_object_mut() {
+        fields.remove("fingerprint");
         fields.remove("accepted");
         fields.remove("dismissed");
     }

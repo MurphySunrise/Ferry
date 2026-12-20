@@ -173,6 +173,8 @@ pub async fn download_any(url: &str, proxy_port: Option<u16>, timeout: Duration)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fingerprint: Option<String>,
     pub id: String,
     pub name: String,
     pub url: Option<String>,
@@ -244,7 +246,27 @@ pub fn fingerprint(content: &str) -> String {
     format!("{hash:016x}-{}", content.len())
 }
 
+#[path = "profile_disk.rs"]
+mod disk;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+
+const INDEX: &str = "index.json";
+const INDEX_BACKUP: &str = "index.json.bak";
+
+#[cfg(test)]
+#[derive(Default)]
+struct Faults {
+    at: Option<usize>,
+    kind: Option<io::ErrorKind>,
+    fired: bool,
+    step: usize,
+}
+
 pub struct ProfileStore {
+    recovery: Vec<String>,
+    #[cfg(test)]
+    faults: Mutex<Faults>,
     dir: PathBuf,
     index: Mutex<Vec<ProfileMeta>>,
     /// Profiles checked and not stored yet, by token (see [`Staged`]).
@@ -287,16 +309,10 @@ const STAGE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_STAGED: usize = 4;
 
 impl ProfileStore {
-    pub fn open(dir: &Path) -> Result<ProfileStore> {
-        fsutil::create_dir_all(dir)?;
-        let index = match std::fs::read(dir.join("index.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        Ok(ProfileStore { dir: dir.to_path_buf(), index: Mutex::new(index), staged: Mutex::new(Vec::new()) })
+    pub fn recovered(&self) -> &[String] {
+        &self.recovery
     }
 
-    /// Keeps a checked profile and returns the token to import it with.
     pub fn stage(&self, staged: Staged) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         self.restage(&token, staged);
@@ -322,11 +338,6 @@ impl ProfileStore {
         Some(list.remove(at).1)
     }
 
-    fn save_index(&self, index: &[ProfileMeta]) -> Result<()> {
-        fsutil::write(&self.dir.join("index.json"), &serde_json::to_vec_pretty(index)?)?;
-        Ok(())
-    }
-
     pub fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.yaml"))
     }
@@ -340,7 +351,9 @@ impl ProfileStore {
     }
 
     pub fn read(&self, id: &str) -> Result<String> {
-        std::fs::read_to_string(self.path(id)).with_context(|| format!("读不到订阅 {id} 的文件"))
+        let index = self.index.lock();
+        let m = index.iter().find(|m| m.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
+        self.content(&self.path(id), m.fingerprint.as_deref()).with_context(|| format!("读不到订阅 {id} 的文件"))
     }
 
     /// Validates `content` as a Clash profile and stores it as a new profile.
@@ -374,6 +387,7 @@ impl ProfileStore {
             .or_else(|| url.as_deref().and_then(host_of))
             .unwrap_or_else(|| "未命名订阅".to_string());
         let meta = ProfileMeta {
+            fingerprint: Some(fingerprint(content)),
             id,
             name,
             url,
@@ -386,10 +400,11 @@ impl ProfileStore {
             dismissed: None,
             accepted: Vec::new(),
         };
-        fsutil::write_private(&self.path(&meta.id), content.as_bytes())?;
         let mut index = self.index.lock();
-        index.push(meta.clone());
-        self.save_index(&index)?;
+        let mut next = index.clone();
+        next.push(meta.clone());
+        self.publish(&next, Some((&self.path(&meta.id), content, None)))?;
+        *index = next;
         Ok(meta)
     }
 
@@ -428,8 +443,9 @@ impl ProfileStore {
         accepted: &[String],
     ) -> Result<ProfileMeta> {
         let mut index = self.index.lock();
-        let meta = index.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
-        fsutil::write_private(&self.path(id), content.as_bytes())?;
+        let mut next = index.clone();
+        let meta = next.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
+        let old = meta.fingerprint.replace(fingerprint(content));
         meta.updated_at = now_rfc3339();
         meta.node_count = node_count;
         // A server that stops sending the headers keeps the last known values.
@@ -449,7 +465,8 @@ impl ProfileStore {
         let extra = meta.accepted.len().saturating_sub(MAX_ACCEPTED);
         meta.accepted.drain(..extra);
         let meta = meta.clone();
-        self.save_index(&index)?;
+        self.publish(&next, Some((&self.path(id), content, old.as_deref())))?;
+        *index = next;
         if had_held {
             let _ = std::fs::remove_file(self.held_path(id));
         }
@@ -462,24 +479,24 @@ impl ProfileStore {
 
     /// Changes the entry of profile `id` and saves the index; the entry in
     /// memory changes only when the index was saved.
-    fn amend(&self, id: &str, change: impl FnOnce(&mut ProfileMeta)) -> Result<ProfileMeta> {
+    fn amend(&self, id: &str, body: Option<&str>, change: impl FnOnce(&mut ProfileMeta)) -> Result<ProfileMeta> {
         let mut index = self.index.lock();
         let at = index.iter().position(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
         let mut next = index.clone();
         change(&mut next[at]);
-        self.save_index(&next)?;
+        let path = self.held_path(id);
+        let old = index[at].held.as_ref().map(|h| h.fingerprint.as_str());
+        self.publish(&next, body.map(|text| (path.as_path(), text, old)))?;
+        if old.is_some() && next[at].held.is_none() {
+            let _ = std::fs::remove_file(path);
+        }
         *index = next;
         Ok(index[at].clone())
     }
 
     /// Keeps `content` as an update of profile `id` that waits for the
     /// user, with the reasons. The profile's own file is not touched. The
-    /// content is written first and the index second: if the index cannot
-    /// be saved, the entry still describes what was held before (or
-    /// nothing), and [`held_content`] refuses a file that is not the one
-    /// the entry describes.
-    ///
-    /// [`held_content`]: ProfileStore::held_content
+    /// staged file is published together with the updated index.
     pub fn hold(
         &self,
         id: &str,
@@ -488,24 +505,13 @@ impl ProfileStore {
         node_count: usize,
         reasons: Vec<serde_json::Value>,
     ) -> Result<ProfileMeta> {
-        let Some(before) = self.get(id) else { bail!("没有这个订阅") };
-        fsutil::write_private(&self.held_path(id), content.as_bytes())?;
         let now = now_rfc3339();
         let held = HeldUpdate { at: now.clone(), node_count, fingerprint: fingerprint(content), reasons };
-        self.amend(id, |meta| {
+        self.amend(id, Some(content), |meta| {
             meta.held = Some(held);
             meta.checked_at = Some(now);
             meta.dismissed = None;
             Self::note_info(meta, info);
-        })
-        .inspect_err(|_| {
-            // Nothing was held before: the file just written belongs to
-            // no entry. (Had something been held, the entry still names
-            // that content, which the file no longer is; `held_content`
-            // says so.)
-            if before.held.is_none() {
-                let _ = std::fs::remove_file(self.held_path(id));
-            }
         })
     }
 
@@ -520,8 +526,10 @@ impl ProfileStore {
 
     /// The content of the update held for profile `id`.
     pub fn held_content(&self, id: &str) -> Result<String> {
-        let held = self.get(id).ok_or_else(|| anyhow!("没有这个订阅"))?.held.ok_or_else(|| anyhow!("这个订阅没有等待确认的更新"))?;
-        let content = std::fs::read_to_string(self.held_path(id)).context("暂存的更新读不到了，请重新更新")?;
+        let index = self.index.lock();
+        let held = index.iter().find(|m| m.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?
+            .held.as_ref().ok_or_else(|| anyhow!("这个订阅没有等待确认的更新"))?;
+        let content = self.content(&self.held_path(id), Some(&held.fingerprint)).context("暂存的更新读不到了，请重新更新")?;
         if fingerprint(&content) != held.fingerprint {
             bail!("暂存的更新和记录对不上，请重新更新");
         }
@@ -532,21 +540,19 @@ impl ProfileStore {
     /// no to it, so the automatic update does not hold the same content
     /// again.
     pub fn discard_held(&self, id: &str, remember: bool) -> Result<ProfileMeta> {
-        let meta = self.amend(id, |meta| {
+        self.amend(id, None, |meta| {
             if let Some(held) = meta.held.take() {
                 if remember {
                     meta.dismissed = Some(held.fingerprint);
                 }
             }
-        })?;
-        let _ = std::fs::remove_file(self.held_path(id));
-        Ok(meta)
+        })
     }
 
     /// Notes that the subscription was downloaded now and nothing was
     /// applied (the content is what the user discarded).
     pub fn note_checked(&self, id: &str, info: &SubscriptionInfo) -> Result<ProfileMeta> {
-        self.amend(id, |meta| {
+        self.amend(id, None, |meta| {
             meta.checked_at = Some(now_rfc3339());
             Self::note_info(meta, info);
         })
@@ -554,12 +560,13 @@ impl ProfileStore {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         let mut index = self.index.lock();
-        let before = index.len();
-        index.retain(|p| p.id != id);
-        if index.len() == before {
+        let mut next = index.clone();
+        next.retain(|p| p.id != id);
+        if index.len() == next.len() {
             bail!("没有这个订阅");
         }
-        self.save_index(&index)?;
+        self.publish(&next, None)?;
+        *index = next;
         let _ = std::fs::remove_file(self.path(id));
         let _ = std::fs::remove_file(self.held_path(id));
         Ok(())
@@ -735,3 +742,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+
+#[cfg(all(test, feature = "full"))]
+#[path = "profiles_store_tests.rs"]
+mod profiles_store_tests;

@@ -58,6 +58,9 @@ pub struct Settings {
     /// The user's own rules, placed before the active profile's.
     pub custom_rules: Vec<String>,
     pub active_profile: Option<String>,
+    /// A deletion prepared before the profile index was committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removing_profile: Option<String>,
     /// Re-download subscriptions on their own schedule.
     pub auto_update: bool,
     /// Profile id -> group name -> chosen member.
@@ -82,6 +85,7 @@ impl Default for Settings {
             strict_targets: Vec::new(),
             custom_rules: Vec::new(),
             active_profile: None,
+            removing_profile: None,
             auto_update: true,
             selected: HashMap::new(),
             on_failure: HashMap::new(),
@@ -458,10 +462,20 @@ impl Core {
                 dir.display()
             );
         }
-        let settings = load_settings(&dir);
+        let mut settings = load_settings(&dir);
         let secret = load_or_create_secret(&dir, owner_uid.filter(|_| privileged))?;
         logs.set_level(&settings.log_level);
         let profiles = ProfileStore::open(&dir.join("profiles"))?;
+        if let Some(id) = settings.removing_profile.take() {
+            if profiles.get(&id).is_none() {
+                if settings.active_profile.as_ref() == Some(&id) {
+                    settings.active_profile = None;
+                }
+                settings.selected.remove(&id);
+                settings.on_failure.remove(&id);
+            }
+            fsutil::write_private(&dir.join("settings.json"), &serde_json::to_vec_pretty(&settings)?)?;
+        }
         let stats = Arc::new(Stats::default());
 
         #[cfg(feature = "full")]
@@ -643,7 +657,7 @@ impl Core {
     fn write_settings(&self, settings: &Settings) -> CoreResult<()> {
         let bytes = serde_json::to_vec_pretty(settings)
             .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))?;
-        fsutil::write(&self.dir.join("settings.json"), &bytes)
+        fsutil::write_private(&self.dir.join("settings.json"), &bytes)
             .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))
     }
 
@@ -1279,7 +1293,7 @@ impl Core {
         if close_connections {
             self.stats.close_all();
         }
-        self.update_settings(|s| s.active_profile = id.clone());
+        debug_assert_eq!(self.active_profile(), id);
         *self.load_error.lock() = None;
         match id.as_ref().and_then(|id| self.profiles.get(id)) {
             Some(meta) => info!(
@@ -1394,6 +1408,9 @@ impl Core {
         let fetched = self.prefetch_stored(id.as_deref()).await;
         match self.prepare_with(source, None, Some(&fetched)) {
             Ok(prepared) => {
+                if self.active_profile() != id {
+                    self.save_settings(|s| s.active_profile = id.clone())?;
+                }
                 self.commit(id, prepared, close_connections);
                 Ok(())
             }
@@ -1505,6 +1522,12 @@ impl Core {
         // The first profile is put to use at once, and so is one imported
         // while nothing valid is running.
         if self.active_profile().is_none() || self.blocked().is_some() {
+            if let Err(e) = self.save_settings(|s| s.active_profile = Some(meta.id.clone())) {
+                if let Err(undo) = self.profiles.remove(&meta.id) {
+                    return Err(CoreError::Internal(format!("{}。已保存订阅但未启用，回滚失败：{undo}", e.message())));
+                }
+                return Err(e);
+            }
             self.commit(Some(meta.id.clone()), prepared, true);
         }
         Ok((meta, report))
@@ -1827,13 +1850,33 @@ impl Core {
     }
 
     pub async fn delete_profile(self: &Arc<Self>, id: &str) -> CoreResult<()> {
-        self.profiles.remove(id).map_err(|e| CoreError::NotFound(format!("{e:#}")))?;
-        self.update_settings(|s| {
-            s.selected.remove(id);
-            s.on_failure.remove(id);
-        });
-        if self.active_profile().as_deref() == Some(id) {
-            self.apply_profile(None, true).await?;
+        let _guard = self.reload_lock.lock().await;
+        if self.profiles.get(id).is_none() {
+            return Err(CoreError::NotFound("没有这个订阅".into()));
+        }
+        let active = self.active_profile().as_deref() == Some(id);
+        let prepared = if active { Some(self.prepare(Source::None, None)?) } else { None };
+        {
+            // No other settings writer can observe an intermediate state.
+            let mut current = self.settings.lock();
+            let mut next = current.clone();
+            next.selected.remove(id);
+            next.on_failure.remove(id);
+            if active { next.active_profile = None; }
+            let mut pending = current.clone();
+            pending.removing_profile = Some(id.to_owned());
+            self.write_settings(&pending)?;
+            if let Err(e) = self.profiles.remove(id) {
+                self.write_settings(&current)?;
+                return Err(CoreError::Internal(format!("订阅删除失败：{e:#}")));
+            }
+            if let Err(e) = self.write_settings(&next) {
+                warn!("订阅已删除，启动时将完成设置清理：{}", e.message());
+            }
+            *current = next;
+        }
+        if let Some(prepared) = prepared {
+            self.commit(None, prepared, true);
         }
         Ok(())
     }
@@ -4164,3 +4207,29 @@ mod p5_routing_tests;
 #[cfg(all(test, feature = "full"))]
 #[path = "p5_inbound_tests.rs"]
 mod p5_inbound_tests;
+
+#[cfg(all(test, feature = "full"))]
+#[path = "p5_store_tests.rs"]
+mod p5_store_tests;
+
+#[cfg(all(test, feature = "full"))]
+#[tokio::test]
+async fn interrupted_active_removal_keeps_the_selection_until_the_index_commits() {
+    use testing::*;
+    for removed in [false, true] {
+        let dir = TempDir::new("interrupted-removal");
+        let core = start(&dir, serde_json::json!({})).await;
+        let a = core.import_profile(None, None, Some("rules:\n  - MATCH,REJECT\n".into())).await.unwrap();
+        core.shutdown().await;
+        let file = dir.0.join("settings.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        doc["removingProfile"] = serde_json::json!(a.id);
+        std::fs::write(&file, doc.to_string()).unwrap();
+        if removed { core.profiles.remove(&a.id).unwrap(); }
+        let reopened = Core::start(dir.0.clone(), LogBus::new(), None).await.unwrap();
+        assert_eq!(reopened.active_profile(), (!removed).then_some(a.id));
+        assert!(reopened.blocked().is_none());
+        assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap().get("removingProfile").is_none());
+        reopened.shutdown().await;
+    }
+}
