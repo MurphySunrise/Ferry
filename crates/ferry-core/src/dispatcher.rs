@@ -711,6 +711,13 @@ impl Dispatcher {
         session.steered = names.fake.as_ref().and_then(|f| f.is_tunnel_address(session.source.ip())).map(|own| !own);
     }
 
+    // A reload closes connections already present in Stats, but cannot
+    // see pending routes (e.g. sniffing or opening a UDP tunnel). Register
+    // first, then check the exact snapshots, including same-name changes.
+    fn current_route(&self, rt: &Arc<Runtime>, exits: &Arc<crate::exits::Exits>) -> bool {
+        Arc::ptr_eq(rt, &self.runtime.load()) && Arc::ptr_eq(exits, &self.app_exits.load())
+    }
+
     fn log_route(session: &Session, route: &Route) {
         let via = route.chains.iter().rev().cloned().collect::<Vec<_>>().join(" → ");
         let rule = if route.payload.is_empty() {
@@ -762,6 +769,7 @@ impl InboundHandler for Dispatcher {
                 return;
             }
         }
+        let exits = self.app_exits.load_full();
         let rt = self.runtime.load_full();
         // Before sniffing: a program that sends its request and closes at
         // once may be gone from the socket table a moment later.
@@ -798,10 +806,18 @@ impl InboundHandler for Dispatcher {
         let outbound = route.node.outbound.clone();
         let target = session.target.clone();
         let conn = self.stats.track(session, route.chains, route.rule, route.payload);
+        if !self.current_route(&rt, &exits) {
+            conn.finish(Outcome::Refused, "建立连接期间配置或应用出口已变化，请重试");
+            return;
+        }
+        drop(exits);
+        drop(rt);
         if let Some(why) = &route.fallback {
             conn.set_fallback(why);
         }
         let remote = tokio::select! {
+            biased;
+            _ = conn.closed() => return,
             r = tokio::time::timeout(CONNECT_TIMEOUT, ferry_common::net::noting_dial(outbound.connect_tcp(&target))) => match r {
                 Ok((Ok(s), dialled)) => {
                     conn.set_connected(dialled);
@@ -821,17 +837,17 @@ impl InboundHandler for Dispatcher {
                     return;
                 }
             },
-            _ = conn.closed() => return,
         };
 
         tokio::select! {
+            biased;
+            _ = conn.closed() => {}
             r = relay(stream, remote, &conn) => {
                 if let Err(e) = r {
                     debug!("[TCP] {} 结束：{}", target, e);
                     conn.finish(Outcome::Error, &format!("传输中断：{e}"));
                 }
             }
-            _ = conn.closed() => {}
         }
     }
 
@@ -899,6 +915,10 @@ impl InboundHandler for Dispatcher {
                     continue;
                 }
             };
+            // JoinSet retains finished/aborted tasks until joined. A client
+            // can keep this association alive through many tunnel retries.
+            while readers.try_join_next().is_some() {}
+            let exits = self.app_exits.load_full();
             let rt = self.runtime.load_full();
 
             // The socket behind the association may have changed hands: a
@@ -995,6 +1015,10 @@ impl InboundHandler for Dispatcher {
                 continue;
             }
 
+            if !self.current_route(&rt, &exits) {
+                drop_flow(&mut flows, &origins, &out_target, "路由期间配置已变化，丢弃当前数据");
+                continue;
+            }
             let name = route.node.name.clone();
             if tunnels.get(&name).is_some_and(|t| !t.alive.load(Ordering::Acquire) || !Arc::ptr_eq(&t.node, &route.node)) {
                 if let Some(old) = tunnels.remove(&name) {
@@ -1033,6 +1057,10 @@ impl InboundHandler for Dispatcher {
                         }
                     };
                     retry_at.remove(&name);
+                    if !self.current_route(&rt, &exits) {
+                        drop_flow(&mut flows, &origins, &out_target, "建立 UDP 通道期间出口已变化");
+                        continue;
+                    }
                     let alive = Arc::new(AtomicBool::new(true));
                     let id = next_tunnel;
                     next_tunnel += 1;
@@ -1077,6 +1105,10 @@ impl InboundHandler for Dispatcher {
                 conn.set_connected(dialled);
                 flows.insert(out_target.clone(), UdpFlow::new(&route, conn));
             }
+            if !self.current_route(&rt, &exits) {
+                drop_flow(&mut flows, &origins, &out_target, "发送前配置或应用出口已变化");
+                continue;
+            }
             let Some(flow) = flows.get_mut(&out_target) else { continue };
             flow.last = Instant::now();
             flow.repick = false;
@@ -1093,7 +1125,21 @@ impl InboundHandler for Dispatcher {
                 }
                 map.insert(key, (dst, conn.clone()));
             }
-            match socket.send_to(&data, &out_target).await {
+            let sent = tokio::select! {
+                biased;
+                _ = conn.closed() => {
+                    // A partially written framed stream is no longer safe
+                    // to reuse after cancellation. Reopen on the next send.
+                    alive.store(false, Ordering::Release);
+                    if let Some(old) = tunnels.remove(&name) {
+                        old.reader.abort();
+                    }
+                    forget(&origins, &conn);
+                    continue;
+                }
+                result = socket.send_to(&data, &out_target) => result,
+            };
+            match sent {
                 Ok(()) => conn.add_upload(data.len()),
                 Err(e) => {
                     debug!("[UDP] 经 {name} 发往 {out_target} 失败，下个包重建通道：{e}");
@@ -1111,6 +1157,16 @@ impl InboundHandler for Dispatcher {
                 for target in idle {
                     drop_flow(&mut flows, &origins, &target, "60 秒没有发出数据，移出列表（再有数据会重新出现）");
                 }
+                retry_at.retain(|_, at| *at > tokio::time::Instant::now());
+                let live: std::collections::HashSet<_> =
+                    flows.values().map(|f| Arc::as_ptr(&f.node) as usize).collect();
+                tunnels.retain(|_, tunnel| {
+                    if live.contains(&(Arc::as_ptr(&tunnel.node) as usize)) {
+                        return true;
+                    }
+                    tunnel.reader.abort();
+                    false
+                });
             }
         }
         readers.abort_all();
@@ -1249,6 +1305,9 @@ async fn udp_replies(
             Some((origin, conn)) => (origin, Some(conn)),
             None => (from, None),
         };
+        if conn.as_ref().is_some_and(|c| c.is_closed()) {
+            continue;
+        }
         if assoc.send(&buf[..n], &origin).await.is_err() {
             return;
         }
@@ -2074,7 +2133,21 @@ mod tests {
 
     /// A UDP outbound that echoes every packet and records which node sent
     /// it where.
+    #[derive(Default)]
+    struct TestPause {
+        entered: Notify,
+        resume: Notify,
+    }
+
+    impl TestPause {
+        async fn wait(&self) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
     struct RecordUdp {
+        pause: Arc<TestPause>,
         name: &'static str,
         log: Arc<Mutex<Vec<(String, String)>>>,
         opened: Arc<std::sync::atomic::AtomicUsize>,
@@ -2083,6 +2156,7 @@ mod tests {
     }
 
     struct RecordTunnel {
+        pause: Arc<TestPause>,
         name: &'static str,
         log: Arc<Mutex<Vec<(String, String)>>>,
         down: Arc<Mutex<Vec<&'static str>>>,
@@ -2093,6 +2167,9 @@ mod tests {
     #[async_trait]
     impl OutboundDatagram for RecordTunnel {
         async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+            if self.down.lock().contains(&"pause-send") {
+                self.pause.wait().await;
+            }
             let send_only = self.name == "node-a" && self.down.lock().contains(&"send-only");
             if send_only || self.down.lock().contains(&self.name) {
                 return Err(io::ErrorKind::BrokenPipe.into());
@@ -2133,12 +2210,16 @@ mod tests {
             Echo(self.name).connect_tcp(target).await
         }
         async fn connect_udp(&self) -> io::Result<ferry_common::BoxDatagram> {
+            if self.down.lock().contains(&"pause-open") {
+                self.pause.wait().await;
+            }
             if self.down.lock().contains(&self.name) {
                 return Err(io::ErrorKind::ConnectionRefused.into());
             }
             self.opened.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             Ok(Box::new(RecordTunnel {
+                pause: self.pause.clone(),
                 name: self.name,
                 log: self.log.clone(),
                 down: self.down.clone(),
@@ -2152,6 +2233,7 @@ mod tests {
     /// runtime for `rules` over them. A new call builds new node objects, as
     /// a reload does.
     struct UdpWorld {
+        pause: Arc<TestPause>,
         log: Arc<Mutex<Vec<(String, String)>>>,
         opened: Arc<std::sync::atomic::AtomicUsize>,
         down: Arc<Mutex<Vec<&'static str>>>,
@@ -2159,13 +2241,14 @@ mod tests {
 
     impl UdpWorld {
         fn new() -> UdpWorld {
-            UdpWorld { log: Arc::default(), opened: Arc::default(), down: Arc::default() }
+            UdpWorld { pause: Arc::default(), log: Arc::default(), opened: Arc::default(), down: Arc::default() }
         }
 
         fn runtime(&self, rules: &[&str]) -> Arc<Runtime> {
             let mut registry = Registry::default();
             for name in ["DIRECT", "node-a", "node-b"] {
                 registry.add_node(Arc::new(RecordUdp {
+                    pause: self.pause.clone(),
                     name,
                     log: self.log.clone(),
                     opened: self.opened.clone(),
@@ -2476,6 +2559,63 @@ mod tests {
         assert_eq!(world.sent()[0].0, "node-a");
         app.close().await;
         app2.close().await;
+    }
+
+    #[tokio::test]
+    async fn p54_pending_tcp_must_not_use_the_profile_before_a_reload() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,DIRECT"]);
+        let (mut client, stream) = duplex(4096);
+        let s = Session::new(Network::Tcp, InboundKind::Socks5,
+            "127.0.0.1:50101".parse().unwrap(), Target::from_host_port("192.0.2.1", 80));
+        let run = d.handle_tcp(Box::new(stream), s);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("should wait for HTTP host"),
+            _ = std::future::ready(()) => {}
+        }
+        d.runtime.store(world.runtime(&["MATCH,REJECT"]));
+        client.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n").await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), run).await.unwrap();
+        let mut data = Vec::new();
+        client.read_to_end(&mut data).await.unwrap();
+        assert!(data.is_empty(), "request went out on the old route");
+    }
+
+    #[tokio::test]
+    async fn p54_pending_udp_open_cannot_use_the_old_exit() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,DIRECT"]);
+        world.down.lock().push("pause-open");
+        let to = Target::from_host_port("192.0.2.9", 3478);
+        let app = App::open(&d, "127.0.0.1:50101".parse().unwrap(), to.clone());
+        app.tx.as_ref().unwrap().send((bytes::Bytes::from_static(b"pending"), to)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), world.pause.entered.notified()).await.unwrap();
+        d.app_exits.store(Arc::new(crate::exits::Exits {
+            skydive: Some(crate::exits::Pin { name: "missing".into(), members: vec![[1; 32]] }),
+            udp_target: Some("192.0.2.9:3478".parse().unwrap()), ..Default::default()
+        }));
+        d.stats.close_all();
+        world.pause.resume.notify_one();
+        app.close().await;
+        assert!(world.sent().is_empty(), "the old direct route was used after locking the exit");
+    }
+
+    #[tokio::test]
+    async fn p54_closing_a_flow_cancels_an_unsent_datagram() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,node-a"]);
+        world.down.lock().push("pause-send");
+        let to = Target::from_host_port("192.0.2.9", 3478);
+        let app = App::open(&d, "127.0.0.1:50101".parse().unwrap(), to.clone());
+        app.tx.as_ref().unwrap().send((bytes::Bytes::from_static(b"pending"), to)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), world.pause.entered.notified()).await.unwrap();
+        d.stats.close_all();
+        world.pause.resume.notify_one();
+        app.close().await;
+        assert!(world.sent().is_empty(), "a pending send survived close");
     }
 
     #[tokio::test]
