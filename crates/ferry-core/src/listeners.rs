@@ -1339,10 +1339,9 @@ mod live_tests {
         core.shutdown().await;
     }
 
-    /// The main port moving onto a listener's port takes it over; the
-    /// listener says why it stopped.
+    /// A port edit cannot displace a dedicated listener and its policy.
     #[tokio::test]
-    async fn the_mixed_port_wins_its_port() {
+    async fn moving_the_mixed_port_cannot_displace_a_listener() {
         let port = free_port();
         let dir = TempDir::new("listeners-mixed");
         let core = start(&dir, json!({})).await;
@@ -1352,9 +1351,11 @@ mod live_tests {
         core.import_profile(None, None, Some(yaml)).await.unwrap();
         settle(&core).await;
         assert_eq!(status_of(&core, "l")["state"], json!("running"));
-        core.set_inbound(Some(port), None).await.unwrap();
-        assert_eq!(core.listener_error(), None, "the mixed port got it");
-        assert_eq!(status_of(&core, "l")["state"], json!("conflict"));
+        let old = core.mixed_port();
+        assert!(matches!(core.set_inbound(Some(port), None).await, Err(CoreError::Conflict(_))));
+        assert_eq!(core.mixed_port(), old);
+        assert_eq!(core.listener_error(), None);
+        assert_eq!(status_of(&core, "l")["state"], json!("running"));
         core.shutdown().await;
     }
 

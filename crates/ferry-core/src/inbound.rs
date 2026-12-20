@@ -127,6 +127,19 @@ pub async fn start_with(
 ) -> io::Result<MixedListener> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
+    Ok(accept_loop(listener, addr, handler, options))
+}
+
+pub(crate) fn serve_bound(listener: TcpListener, addr: SocketAddr, handler: Arc<dyn InboundHandler>) -> MixedListener {
+    accept_loop(listener, addr, handler, Arc::new(ArcSwap::from_pointee(InboundOptions::mixed())))
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    addr: SocketAddr,
+    handler: Arc<dyn InboundHandler>,
+    options: Arc<ArcSwap<InboundOptions>>,
+) -> MixedListener {
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -149,7 +162,7 @@ pub async fn start_with(
             }
         }
     });
-    Ok(MixedListener { addr, task: Some(task) })
+    MixedListener { addr, task: Some(task) }
 }
 
 /// Probes an idle client connection so that one whose client vanished (a

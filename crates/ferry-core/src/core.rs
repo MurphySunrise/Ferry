@@ -629,19 +629,29 @@ impl Core {
         self.settings.lock().clone()
     }
 
+    // Serialize snapshots and their writes together. Otherwise a slower
+    // writer can overwrite a newer port or active profile on disk.
+    fn save_settings(&self, change: impl FnOnce(&mut Settings)) -> CoreResult<()> {
+        let mut current = self.settings.lock();
+        let mut next = current.clone();
+        change(&mut next);
+        self.write_settings(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    fn write_settings(&self, settings: &Settings) -> CoreResult<()> {
+        let bytes = serde_json::to_vec_pretty(settings)
+            .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))?;
+        fsutil::write(&self.dir.join("settings.json"), &bytes)
+            .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))
+    }
+
     fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
-        let snapshot = {
-            let mut s = self.settings.lock();
-            change(&mut s);
-            s.clone()
-        };
-        match serde_json::to_vec_pretty(&snapshot) {
-            Ok(bytes) => {
-                if let Err(e) = fsutil::write(&self.dir.join("settings.json"), &bytes) {
-                    warn!("设置没能保存：{e}");
-                }
-            }
-            Err(e) => warn!("设置没能保存：{e}"),
+        let mut current = self.settings.lock();
+        change(&mut current);
+        if let Err(e) = self.write_settings(&current) {
+            warn!("{}", e.message());
         }
     }
 
@@ -724,21 +734,141 @@ impl Core {
         if port == Some(0) {
             return Err(CoreError::BadRequest("端口不能是 0".into()));
         }
-        self.update_settings(|s| {
-            if let Some(p) = port {
-                s.mixed_port = p;
+        // A client dropping the API request must not cancel a move halfway.
+        let core = self.clone();
+        tokio::spawn(async move { core.switch_inbound(port, allow_lan).await }).await
+            .map_err(|e| CoreError::Internal(format!("切换监听器的任务失败：{e}")))?
+    }
+
+    async fn bind_mixed(&self, addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+        #[cfg(test)]
+        if let Some(kind) = testing::bind_fault(&self.dir) {
+            return Err(std::io::Error::new(kind, "注入的监听失败"));
+        }
+        // A wildcard listener must not share the system proxy's loopback
+        // port with an existing, more specific listener.
+        if addr.ip().is_unspecified() {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.set_reuseaddr(false)?;
+            socket.bind(addr)?;
+            return socket.listen(1024);
+        }
+        tokio::net::TcpListener::bind(addr).await
+    }
+
+    async fn rebind_mixed(&self, addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+        let mut result = self.bind_mixed(addr).await;
+        for _ in 0..10 {
+            if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse) {
+                break;
             }
-            if let Some(lan) = allow_lan {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            result = self.bind_mixed(addr).await;
+        }
+        result
+    }
+
+    async fn switch_inbound(&self, port: Option<u16>, allow_lan: Option<bool>) -> CoreResult<()> {
+        let mut slot = self.listener.lock().await;
+        let old = self.settings();
+        let port = port.unwrap_or(old.mixed_port);
+        let lan = allow_lan.unwrap_or(old.allow_lan);
+        let ip = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let addr = SocketAddr::new(ip.into(), port);
+        let prior = slot.as_ref().map(|l| l.addr);
+        if prior == Some(addr) {
+            return Ok(());
+        }
+        if let Some(l) = self.listeners.statuses().iter().find(|l| l.port == port && l.address.is_some()) {
+            return Err(CoreError::Conflict(format!("端口 {port} 已被独立监听器「{}」占用", l.name)));
+        }
+        if crate::process::tcp_port_holders(addr).iter().any(|h| {
+            h.pid != std::process::id() || Some(h.local) != prior
+        }) {
+            return Err(CoreError::Conflict(format!("监听地址 {addr} 已被占用")));
+        }
+
+        let _turn = self.sysproxy_turn.lock().await;
+        let mut bound = self.bind_mixed(addr).await;
+        if prior.is_some_and(|a| a.port() == port)
+            && matches!(&bound, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            if let Some(previous) = slot.take() {
+                previous.stop().await;
+            }
+            bound = self.rebind_mixed(addr).await;
+        }
+        let moving = self.sysproxy_on() && old.mixed_port != port && bound.is_ok();
+        // Bind first, but only start accepting (especially on LAN) once
+        // proxy and settings both succeed.
+        let result = async {
+            let socket = bound.map_err(|e| CoreError::Internal(format!("无法监听 {addr}（可能被占用）：{e}")))?;
+            if moving {
+                self.redirect_proxy(port).await?;
+            }
+            self.save_settings(|s| {
+                s.mixed_port = port;
                 s.allow_lan = lan;
+            })?;
+            Ok::<_, CoreError>(socket)
+        }.await;
+
+        match result {
+            Ok(socket) => {
+                let next = inbound::serve_bound(socket, addr, self.dispatcher.clone());
+                if let Some(previous) = slot.replace(next) {
+                    previous.stop().await;
+                }
+                *self.listener_error.lock() = None;
+                drop(_turn);
+                self.sync_listeners().await;
+                Ok(())
             }
-        });
-        self.restart_listener().await;
-        if let Some(e) = self.listener_error() {
-            return Err(CoreError::Internal(e));
+            Err(failure) => {
+                if let Some(previous) = prior.filter(|_| slot.is_none()) {
+                    match self.rebind_mixed(previous).await {
+                        Ok(socket) => *slot = Some(inbound::serve_bound(socket, previous, self.dispatcher.clone())),
+                        Err(e) => {
+                            let mut msg = format!("{}。旧端口 {previous} 也无法恢复：{e}", failure.message());
+                            if self.sysproxy_on.swap(false, Ordering::Relaxed) {
+                                self.forget_sysproxy_reading();
+                                if let Err(err) = self.sys_restore().await {
+                                    msg.push_str(&format!("。恢复系统代理失败：{err:#}"));
+                                }
+                                *self.sysproxy_error.lock() = Some(msg.clone());
+                            }
+                            *self.listener_error.lock() = Some(msg.clone());
+                            return Err(CoreError::Internal(msg));
+                        }
+                    }
+                }
+                if !moving {
+                    return Err(failure);
+                }
+                let status = match self.redirect_proxy(old.mixed_port).await {
+                    Ok(()) => format!("已保留原端口 {}，系统代理仍指向它", old.mixed_port),
+                    Err(e) => {
+                        self.sysproxy_on.store(false, Ordering::Relaxed);
+                        let msg = format!("系统代理没有指向 Ferry，恢复失败：{}", e.message());
+                        *self.sysproxy_error.lock() = Some(msg.clone());
+                        msg
+                    }
+                };
+                Err(CoreError::Internal(format!("{}。{status}", failure.message())))
+            }
         }
-        if self.sysproxy_on.load(Ordering::Relaxed) {
-            self.move_sysproxy(self.mixed_port()).await?;
+    }
+
+    // Caller holds sysproxy_turn for the entire switch and rollback.
+    async fn redirect_proxy(&self, port: u16) -> CoreResult<()> {
+        self.forget_sysproxy_reading();
+        let report = self.sys_take_over(port, false).await
+            .map_err(|e| CoreError::Internal(format!("系统代理没能切换到端口 {port}：{e:#}")))?;
+        if !report.holding {
+            return Err(CoreError::Internal(format!("系统代理没有接管端口 {port}")));
         }
+        self.log_takeover(&report);
+        *self.sysproxy_error.lock() = None;
         Ok(())
     }
 
@@ -1958,30 +2088,6 @@ impl Core {
         Ok(())
     }
 
-    /// Points the system proxy, which Ferry holds, at a new port. The
-    /// originals already on record are kept. A failure leaves Ferry holding
-    /// nothing.
-    async fn move_sysproxy(&self, port: u16) -> CoreResult<()> {
-        let _turn = self.sysproxy_turn.lock().await;
-        if !self.sysproxy_on.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        self.forget_sysproxy_reading();
-        match self.sys_take_over(port, false).await {
-            Ok(report) => {
-                self.log_takeover(&report);
-                Ok(())
-            }
-            Err(e) => {
-                self.sysproxy_on.store(false, Ordering::Relaxed);
-                let message = format!("端口已改成 {port}，但系统代理没能跟着改过去，现在没有指向 Ferry：{e:#}");
-                error!("{message}");
-                *self.sysproxy_error.lock() = Some(message.clone());
-                Err(CoreError::Internal(message))
-            }
-        }
-    }
-
     /// The periodic check while Ferry holds the system proxy: services that
     /// appeared since are taken over; a takeover that was cleared from
     /// outside is redone (without force) if the settings still want it.
@@ -3122,6 +3228,7 @@ pub(crate) mod testing {
     /// ("Wi-Fi") that nobody else holds.
     #[derive(Default)]
     pub struct SysScript {
+        pub mixed_bind: VecDeque<std::io::ErrorKind>,
         pub recover: VecDeque<anyhow::Result<Option<RestoreReport>>>,
         pub take_over: VecDeque<anyhow::Result<TakeoverReport>>,
         pub restore: VecDeque<anyhow::Result<RestoreReport>>,
@@ -3138,6 +3245,10 @@ pub(crate) mod testing {
     /// `start` for answers given during startup.
     pub fn script_sysproxy(dir: &TempDir, change: impl FnOnce(&mut SysScript)) {
         change(SCRIPTS.lock().entry(dir.0.clone()).or_default());
+    }
+
+    pub(super) fn bind_fault(dir: &std::path::Path) -> Option<std::io::ErrorKind> {
+        SCRIPTS.lock().get_mut(dir)?.mixed_bind.pop_front()
     }
 
     pub(super) fn reconcile_every(dir: &std::path::Path) -> Duration {
@@ -3819,14 +3930,18 @@ mod sysproxy_wiring_tests {
         assert!(core.sysproxy_on());
 
         let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        script_sysproxy(&dir, |s| s.take_over.push_back(Err(anyhow::anyhow!("-setsocksfirewallproxy 失败"))));
+        script_sysproxy(&dir, |s| {
+            s.take_over.push_back(Err(anyhow::anyhow!("-setsocksfirewallproxy 失败")));
+            s.take_over.push_back(Err(anyhow::anyhow!("恢复也失败")));
+        });
         let err = core.set_inbound(Some(other), None).await.err().unwrap();
         assert!(err.message().contains("没有指向 Ferry"), "{}", err.message());
-        assert_eq!(take(&core), [SysCall::TakeOver { port: other, force: false }]);
+        assert_eq!(take(&core), [SysCall::TakeOver { port: other, force: false }, SysCall::TakeOver { port: new_port, force: false }]);
+        assert_eq!(core.mixed_port(), new_port);
         assert!(!core.sysproxy_on());
 
         // Without the system proxy a port change touches nothing.
-        core.set_inbound(Some(new_port), None).await.unwrap();
+        core.set_inbound(Some(other), None).await.unwrap();
         assert!(calls(&core).is_empty());
         core.shutdown().await;
     }
@@ -4044,3 +4159,8 @@ mod p5_ipv6_tests;
 #[cfg(all(test, feature = "full"))]
 #[path = "p5_routing_tests.rs"]
 mod p5_routing_tests;
+
+
+#[cfg(all(test, feature = "full"))]
+#[path = "p5_inbound_tests.rs"]
+mod p5_inbound_tests;
