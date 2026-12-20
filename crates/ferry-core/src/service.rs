@@ -129,7 +129,7 @@ pub fn uninstall() -> Result<()> {
     }
     // Strict mode's firewall rules, which outlive the service on purpose.
     #[cfg(feature = "full")]
-    if let Err(e) = ferry_tun::strict_clear(Path::new(DATA_DIR)) {
+    if let Err(e) = ferry_tun::strict_clear(Path::new(DATA_DIR)).into_result() {
         eprintln!("没能移除严格模式的防火墙规则（重启电脑可以清除）：{e}");
     }
     // The service's copies of the subscriptions (their URLs carry tokens).

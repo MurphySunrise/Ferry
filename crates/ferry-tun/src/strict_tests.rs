@@ -46,8 +46,27 @@ struct FakePf {
     log: Mutex<Vec<String>>,
     state: Mutex<PfState>,
     next_token: AtomicU64,
-    /// Commands starting with one of these fail.
-    failing: Mutex<Vec<String>>,
+    /// Commands starting with one of these fail, the way given.
+    failing: Mutex<Vec<(String, Failure)>>,
+    /// If set, the record in this directory as it was when each command
+    /// ran: what a crash at that moment would leave.
+    watch: Mutex<Option<(PathBuf, Vec<(String, Option<StrictState>)>)>>,
+}
+
+/// How a command fails.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// Some error of pfctl's.
+    Simulated,
+    /// Not allowed: not root, or pf refuses (`/dev/pf: Permission denied`).
+    Denied,
+    /// The runner gave up waiting (the real one has no timeout; a runner
+    /// that had one would report it like this).
+    TimedOut,
+    /// pfctl could not be run at all.
+    NotRun,
+    /// pfctl does not know the reference (as after somebody's `pfctl -d`).
+    UnknownToken,
 }
 
 impl FakePf {
@@ -57,10 +76,24 @@ impl FakePf {
             state: Mutex::new(PfState { main: STOCK_MAIN.to_string(), ..PfState::default() }),
             next_token: AtomicU64::new(15307889221735170211),
             failing: Mutex::new(Vec::new()),
+            watch: Mutex::new(None),
         })
     }
     fn fail(&self, prefix: &str) {
-        self.failing.lock().unwrap().push(prefix.to_string());
+        self.fail_as(prefix, Failure::Simulated);
+    }
+    fn fail_as(&self, prefix: &str, how: Failure) {
+        self.failing.lock().unwrap().push((prefix.to_string(), how));
+    }
+    fn watch(&self, dir: &Path) {
+        *self.watch.lock().unwrap() = Some((dir.to_path_buf(), Vec::new()));
+    }
+    fn watched(&self) -> Vec<(String, Option<StrictState>)> {
+        self.watch.lock().unwrap().take().map(|(_, seen)| seen).unwrap_or_default()
+    }
+    /// pf was switched on by somebody else as well.
+    fn enable_by_somebody(&self) {
+        self.state.lock().unwrap().on_by_others = true;
     }
     fn mend(&self) {
         self.failing.lock().unwrap().clear();
@@ -124,8 +157,21 @@ impl FakePf {
         let shown: Vec<&str> = args.iter().map(|a| if a.contains("strict-rules") { "<file>" } else { *a }).collect();
         let line = format!("pfctl {}", shown.join(" "));
         self.log.lock().unwrap().push(line.clone());
-        if self.failing.lock().unwrap().iter().any(|p| line.starts_with(p.as_str())) {
-            return Err(io::Error::other(format!("{line} failed: simulated")));
+        if let Some((dir, seen)) = &mut *self.watch.lock().unwrap() {
+            let record = std::fs::read(dir.join(STRICT_FILE)).ok().map(|b| serde_json::from_slice(&b).unwrap());
+            seen.push((line.clone(), record));
+        }
+        let failing = self.failing.lock().unwrap().iter().find(|(p, _)| line.starts_with(p.as_str())).map(|(_, how)| *how);
+        if let Some(how) = failing {
+            // As `SystemRunner` words a command that exits with an error.
+            let failed = |detail: &str| io::Error::other(format!("{PFCTL} {} failed: {detail}", args.join(" ")));
+            return Err(match how {
+                Failure::Simulated => io::Error::other(format!("{line} failed: simulated")),
+                Failure::Denied => failed("pfctl: /dev/pf: Permission denied"),
+                Failure::TimedOut => io::Error::new(io::ErrorKind::TimedOut, format!("{line} timed out")),
+                Failure::NotRun => io::Error::new(io::ErrorKind::NotFound, "No such file or directory (os error 2)"),
+                Failure::UnknownToken => failed("pfctl: DIOCSTOPREF: Invalid argument"),
+            });
         }
         let warning = "pfctl: Use of -f option, could result in flushing of rules\n".to_string();
         let mut state = self.state.lock().unwrap();
@@ -750,7 +796,7 @@ fn an_empty_scope_touches_nothing() {
     strict.set_scope(&sockets(&[udp(GATEWAY, 5000)])).unwrap();
     assert!(pf.take_log().is_empty());
     // Nothing steered: nothing to undo.
-    assert!(!strict.clear().unwrap());
+    assert!(!strict.clear().into_result().unwrap());
     assert_eq!(pf.take_log(), vec![LIST]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1093,7 +1139,7 @@ fn clearing_kills_only_the_steered_flows() {
     assert!(!saved(&dir).flows_lost);
     assert!(!pf.take_log().iter().any(|l| l.contains("-k")), "loading kills nothing");
 
-    assert!(strict.clear().unwrap());
+    assert!(strict.clear().into_result().unwrap());
     assert_eq!(
         pf.take_log(),
         vec![
@@ -1107,24 +1153,28 @@ fn clearing_kills_only_the_steered_flows() {
     assert!(pf.rules().is_empty() && pf.table().is_none() && pf.tokens().is_empty());
     assert!(!dir.join(STRICT_FILE).exists());
     // Nothing left to clear, and nothing more is loaded.
-    assert!(!strict.clear().unwrap());
+    assert!(!strict.clear().into_result().unwrap());
     assert_eq!(pf.take_log(), vec![LIST]);
     assert!(strict.set_scope(&call()).is_err());
     assert_eq!(strict.check(), Check::Fine);
     assert!(pf.take_log().is_empty());
 
-    // A kill that fails does not stop the rest.
+    // A kill that fails does not stop the rest, but it is not a success
+    // either (P5-11: this used to say "removed" and delete the record).
     let pf = FakePf::new();
     let strict = strict_on(&pf, &dir);
     strict.start(&call()).unwrap();
     strict.foreign_source(PUBLIC, one);
     strict.foreign_source(PUBLIC, eight);
     pf.fail("pfctl -k 203.0.113.7 -k 1.1.1.1");
-    assert!(strict.clear().unwrap());
+    let outcome = strict.clear();
+    assert!(matches!(&outcome, Cleanup::Partial { left, .. } if *left == Leftover { flows: vec![(PUBLIC, one)], ..Leftover::default() }), "{outcome:?}");
     let log = pf.take_log();
     assert!(log.contains(&"pfctl -k 203.0.113.7 -k 8.8.8.8".to_string()), "{log:?}");
     assert!(log.last().unwrap().starts_with("pfctl -X "));
     assert!(pf.tokens().is_empty());
+    assert_eq!(saved(&dir).flows, vec![(PUBLIC, one)]);
+    assert_eq!(saved(&dir).token, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1149,7 +1199,7 @@ fn the_steered_flows_kept_are_bounded() {
     assert!(!record.flows.contains(&(PUBLIC, to(1))));
 
     pf.take_log();
-    strict.clear().unwrap();
+    strict.clear().into_result().unwrap();
     let kills = pf.take_log().into_iter().filter(|l| l.starts_with("pfctl -k ")).count();
     assert_eq!(kills, MAX_FLOWS);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1197,7 +1247,7 @@ fn after_a_crash_the_next_start_or_strict_clear_removes_the_rules() {
 
     // Without a live tunnel, `strict_clear` does the same.
     pf.take_log();
-    assert!(clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    assert!(clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
     assert_eq!(pf.take_log()[..2], [LIST, FLUSH]);
     assert!(pf.rules().is_empty() && pf.tokens().is_empty());
     assert!(!dir.join(STRICT_FILE).exists());
@@ -1213,14 +1263,14 @@ fn clearing_without_a_live_record() {
     let dir = temp_dir("strict-clear");
     let pf = FakePf::new();
     // Nothing there at all.
-    assert!(!clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    assert!(!clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
     assert_eq!(pf.take_log(), vec![LIST]);
 
     // Rules are loaded but the record was lost: they are removed anyway.
     strict_on(&pf, &dir).start(&call()).unwrap();
     std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
     pf.take_log();
-    assert!(clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    assert!(clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
     assert_eq!(pf.take_log(), vec![LIST, FLUSH]);
     assert!(pf.rules().is_empty());
 
@@ -1233,7 +1283,7 @@ fn clearing_without_a_live_record() {
         .unwrap();
     pf.flush_by_somebody();
     pf.take_log();
-    assert!(!clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    assert!(!clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
     assert_eq!(pf.take_log(), vec![LIST]);
     assert_eq!(pf.tokens().len(), 1);
     assert!(!dir.join(STRICT_FILE).exists(), "the stale record is tidied away");
@@ -1242,18 +1292,19 @@ fn clearing_without_a_live_record() {
     let pf = FakePf::new();
     strict_on(&pf, &dir).start(&call()).unwrap();
     pf.fail("pfctl");
-    assert!(clear_with(&*pf, &dir, BOOT, &[]).is_err());
+    assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Failed { left, .. } if left.rules && left.token.is_some()));
     assert!(dir.join(STRICT_FILE).exists());
     // Not root, nothing on record: nothing to do, and no error.
     std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
-    assert!(!clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    assert!(!clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
 
     // A token pf no longer knows (somebody ran `pfctl -d`) does not stand
     // in the way.
     let pf = FakePf::new();
     strict_on(&pf, &dir).start(&call()).unwrap();
     pf.disable_by_somebody();
-    assert!(clear_with(&*pf, &dir, BOOT, &[]).unwrap());
+    let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+    assert!(matches!(&outcome, Cleanup::Done { already_gone } if already_gone.len() == 1), "{outcome:?}");
     assert!(!dir.join(STRICT_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1284,9 +1335,9 @@ fn nothing_is_ever_done_outside_the_anchor() {
     strict.set_scope(&StrictScope::default()).unwrap();
     strict.set_scope(&scope).unwrap();
     strict.status();
-    strict.clear().unwrap();
+    strict.clear().into_result().unwrap();
     strict_on(&pf, &dir).start(&call()).unwrap();
-    clear_with(&*pf, &dir, BOOT, &[]).unwrap();
+    clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap();
 
     let log = pf.take_log();
     assert!(log.iter().any(|l| l.starts_with("pfctl -k ")), "the test reaches the kills");
@@ -1405,4 +1456,336 @@ fn the_public_queries_read_the_record() {
     pf.fail("pfctl -s info");
     assert!(loaded_with(&*pf).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// P5-11: a removal that does not finish
+// ---------------------------------------------------------------------------
+
+/// A run with two steered flows on record, and its token.
+fn steered(pf: &Arc<FakePf>, dir: &Path) -> (Strict, String) {
+    let strict = strict_on(pf, dir);
+    strict.start(&call()).unwrap();
+    strict.foreign_source(PUBLIC, Ipv4Addr::new(1, 1, 1, 1));
+    strict.foreign_source(PUBLIC, Ipv4Addr::new(8, 8, 8, 8));
+    strict.record_flows();
+    let token = pf.tokens()[0].clone();
+    pf.take_log();
+    (strict, token)
+}
+
+const KILL_ONE: &str = "pfctl -k 203.0.113.7 -k 1.1.1.1";
+const KILL_EIGHT: &str = "pfctl -k 203.0.113.7 -k 8.8.8.8";
+
+#[test]
+fn each_step_that_fails_is_reported_kept_on_record_and_finished_by_the_next_attempt() {
+    let (one, eight) = (Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8));
+    for how in [Failure::Simulated, Failure::Denied, Failure::TimedOut, Failure::NotRun] {
+        // The anchor cannot be emptied: nothing else is touched.
+        let dir = temp_dir("strict-fail-flush");
+        let pf = FakePf::new();
+        let (strict, token) = steered(&pf, &dir);
+        pf.fail_as(FLUSH, how);
+        let outcome = strict.clear();
+        let Cleanup::Failed { left, why } = &outcome else { panic!("{how:?}: {outcome:?}") };
+        assert_eq!(*left, Leftover { rules: true, token: Some(token.clone()), flows: vec![(PUBLIC, one), (PUBLIC, eight)], record: false });
+        assert!(why.contains("emptying the anchor"), "{why}");
+        assert_eq!(pf.take_log(), vec![LIST, FLUSH], "{how:?}");
+        assert!(!pf.rules().is_empty() && pf.tokens() == vec![token.clone()]);
+        assert_eq!(saved(&dir).token.as_ref(), Some(&token));
+        assert_eq!(saved(&dir).flows.len(), 2);
+        assert!(outcome.clone().into_result().is_err());
+        pf.mend();
+        assert_eq!(strict.clear(), Cleanup::Done { already_gone: vec![] });
+        assert_eq!(pf.take_log(), vec![LIST, FLUSH, KILL_ONE, KILL_EIGHT, &format!("pfctl -X {token}")]);
+        assert!(pf.rules().is_empty() && pf.tokens().is_empty() && !dir.join(STRICT_FILE).exists());
+        assert_eq!(strict.clear(), Cleanup::Nothing);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // One kill fails: the rest goes on; only that pair is left, and the
+        // retry kills only that pair and releases nothing twice.
+        let dir = temp_dir("strict-fail-kill");
+        let pf = FakePf::new();
+        let (strict, token) = steered(&pf, &dir);
+        pf.fail_as(KILL_ONE, how);
+        let outcome = strict.clear();
+        let Cleanup::Partial { left, why } = &outcome else { panic!("{how:?}: {outcome:?}") };
+        assert_eq!(*left, Leftover { flows: vec![(PUBLIC, one)], ..Leftover::default() });
+        assert!(why.contains("killing the states from 203.0.113.7 to 1.1.1.1"), "{why}");
+        assert_eq!(pf.take_log(), vec![LIST, FLUSH, KILL_ONE, KILL_EIGHT, &format!("pfctl -X {token}")]);
+        assert!(pf.tokens().is_empty());
+        assert_eq!((saved(&dir).flows, saved(&dir).token), (vec![(PUBLIC, one)], None));
+        pf.mend();
+        // Through the same handle (its own list of flows must not bring the
+        // killed pair back) and then, had it gone, through `strict_clear`.
+        assert_eq!(strict.clear(), Cleanup::Done { already_gone: vec![] });
+        assert_eq!(pf.take_log(), vec![LIST, FLUSH, KILL_ONE]);
+        assert!(!dir.join(STRICT_FILE).exists());
+        assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Nothing);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The reference cannot be released (pf still has it).
+        let dir = temp_dir("strict-fail-release");
+        let pf = FakePf::new();
+        let (_strict, token) = steered(&pf, &dir);
+        let release = format!("pfctl -X {token}");
+        pf.fail_as(&release, how);
+        let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+        let Cleanup::Partial { left, why } = &outcome else { panic!("{how:?}: {outcome:?}") };
+        assert_eq!(*left, Leftover { token: Some(token.clone()), ..Leftover::default() });
+        assert!(why.contains("releasing the pf enable reference"), "{why}");
+        assert_eq!(pf.tokens(), vec![token.clone()]);
+        assert_eq!((saved(&dir).flows.len(), saved(&dir).token.as_ref()), (0, Some(&token)));
+        // pf was asked whether the reference is gone, and it is not.
+        assert_eq!(pf.take_log()[4..], [release.clone(), "pfctl -s info".to_string()]);
+        pf.mend();
+        assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Done { already_gone: vec![] });
+        assert_eq!(pf.take_log(), vec![LIST, FLUSH, &release], "no kill a second time");
+        assert!(pf.tokens().is_empty() && !dir.join(STRICT_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_record_that_cannot_be_removed_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("strict-fail-record");
+    let pf = FakePf::new();
+    let (_strict, token) = steered(&pf, &dir);
+    // The directory cannot be written: the record can be read, not
+    // updated or removed.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Cleanup::Partial { left, why } = &outcome else { panic!("{outcome:?}") };
+    assert_eq!(*left, Leftover { record: true, ..Leftover::default() });
+    assert!(why.contains("pf is clean"), "{why}");
+    assert!(pf.rules().is_empty() && pf.tokens().is_empty());
+    // The retry finishes. The record could not be brought up to date, so
+    // it still lists the flows and the reference: the kills run again
+    // (nothing is left to kill), the reference counts as gone.
+    pf.take_log();
+    let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+    assert_eq!(outcome, Cleanup::Done { already_gone: vec![format!("the pf enable reference {token}")] });
+    assert!(!dir.join(STRICT_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_reference_pf_no_longer_holds_counts_as_gone_and_a_failure_does_not() {
+    let gone = |prepare: &dyn Fn(&FakePf, &str)| {
+        let dir = temp_dir("strict-token");
+        let pf = FakePf::new();
+        let (_strict, token) = steered(&pf, &dir);
+        prepare(&pf, &token);
+        let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+        let record = dir.join(STRICT_FILE).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        (outcome, record)
+    };
+    let released = Cleanup::Done { already_gone: vec![format!("the pf enable reference {}", 15307889221735170211u64)] };
+    // Somebody ran `pfctl -d`: pf is off, every reference gone.
+    assert_eq!(gone(&|pf, _| pf.disable_by_somebody()), (released.clone(), false));
+    // ...and then switched pf on again: on, but not by our reference.
+    assert_eq!(
+        gone(&|pf, _| {
+            pf.disable_by_somebody();
+            pf.enable_by_somebody();
+        }),
+        (released.clone(), false)
+    );
+    // pfctl's own words for an unknown reference, whatever pf's state.
+    assert_eq!(gone(&|pf, token| pf.fail_as(&format!("pfctl -X {token}"), Failure::UnknownToken)), (released.clone(), false));
+    // Words that are not known, while pf is off: off means no reference.
+    assert_eq!(
+        gone(&|pf, token| {
+            pf.disable_by_somebody();
+            pf.fail_as(&format!("pfctl -X {token}"), Failure::Denied);
+        }),
+        (released, false)
+    );
+    // A failure, with pf on: not gone.
+    let (outcome, record) = gone(&|pf, token| pf.fail_as(&format!("pfctl -X {token}"), Failure::Denied));
+    assert!(matches!(outcome, Cleanup::Partial { left, .. } if left.token.is_some()) && record);
+    // A failure, and pf cannot be asked: not gone either.
+    let (outcome, record) = gone(&|pf, token| {
+        pf.fail_as(&format!("pfctl -X {token}"), Failure::TimedOut);
+        pf.fail_as("pfctl -s info", Failure::TimedOut);
+    });
+    assert!(matches!(outcome, Cleanup::Partial { left, .. } if left.token.is_some()) && record);
+}
+
+#[test]
+fn a_record_with_pf_already_clean_and_rules_without_a_record() {
+    // The record is there, pf holds nothing of it any more (anchor flushed
+    // and pf switched off by somebody): done, the record goes.
+    let dir = temp_dir("strict-clean");
+    let pf = FakePf::new();
+    let strict = strict_on(&pf, &dir);
+    strict.start(&call()).unwrap();
+    let token = pf.tokens()[0].clone();
+    pf.flush_by_somebody();
+    pf.disable_by_somebody();
+    pf.take_log();
+    let outcome = clear_with(&*pf, &dir, BOOT, &[]);
+    assert_eq!(outcome, Cleanup::Done { already_gone: vec![format!("the pf enable reference {token}")] });
+    assert_eq!(pf.take_log(), vec![LIST, FLUSH, &format!("pfctl -X {token}")]);
+    assert!(!dir.join(STRICT_FILE).exists());
+    assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Nothing);
+
+    // Rules in the anchor and no record (it was lost): the record says
+    // nothing is there, pf says otherwise. Removing finds them all the same.
+    let pf = FakePf::new();
+    strict_on(&pf, &dir).start(&call()).unwrap();
+    std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
+    assert!(!strict_active_with(&dir));
+    assert!(loaded_with(&*pf).unwrap());
+    // If emptying the anchor fails then, a record is written so that the
+    // next attempt (and the status) knows.
+    pf.fail_as(FLUSH, Failure::Denied);
+    assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Failed { left, .. } if left.rules && left.token.is_none()));
+    assert!(strict_active_with(&dir));
+    pf.mend();
+    assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Done { already_gone: vec![] });
+    assert!(!loaded_with(&*pf).unwrap() && !strict_active_with(&dir));
+    // The reference of the run whose record was lost is not known, so it
+    // is not released: pf stays on until the machine restarts.
+    assert_eq!(pf.tokens().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_crash_between_the_steps_leaves_a_record_of_what_is_left() {
+    let dir = temp_dir("strict-crash-steps");
+    let pf = FakePf::new();
+    let (_strict, token) = steered(&pf, &dir);
+    pf.watch(&dir);
+    assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Done { already_gone: vec![] });
+    let seen = pf.watched();
+    let at = |line: &str| seen.iter().find(|(l, _)| l == line).unwrap().1.clone();
+    let both = vec![(PUBLIC, Ipv4Addr::new(1, 1, 1, 1)), (PUBLIC, Ipv4Addr::new(8, 8, 8, 8))];
+    // Up to and during the kills the record is as it was.
+    for line in [LIST, FLUSH, KILL_ONE, KILL_EIGHT] {
+        let record = at(line).unwrap();
+        assert_eq!((record.flows, record.token), (both.clone(), Some(token.clone())), "{line}");
+    }
+    // At the release the kills are off the record.
+    let release = format!("pfctl -X {token}");
+    let before_release = at(&release).unwrap();
+    assert_eq!((before_release.flows.clone(), before_release.token.clone()), (vec![], Some(token.clone())));
+
+    // A crash at that moment, and the next attempt: no kill again.
+    sys::write_state(&dir.join(STRICT_FILE), &before_release).unwrap();
+    pf.take_log();
+    // (pf has released it by now in this replay, so it counts as gone.)
+    assert!(clear_with(&*pf, &dir, BOOT, &[]).is_complete());
+    assert_eq!(pf.take_log(), vec![LIST, FLUSH, release.as_str()]);
+
+    // A crash after the release and before the record went: nothing to
+    // release again.
+    sys::write_state(&dir.join(STRICT_FILE), &StrictState { token: None, ..before_release }).unwrap();
+    assert_eq!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Done { already_gone: vec![] });
+    assert_eq!(pf.take_log(), vec![LIST, FLUSH]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_start_does_not_overwrite_what_an_earlier_removal_left() {
+    let dir = temp_dir("strict-start-left");
+    let pf = FakePf::new();
+    let (crashed, token) = steered(&pf, &dir);
+    drop(crashed);
+    let release = format!("pfctl -X {token}");
+    pf.fail_as(&release, Failure::Denied);
+    let next = strict_on(&pf, &dir);
+    let e = next.start(&call()).unwrap_err();
+    assert!(e.to_string().contains("could not be removed") && e.to_string().contains(&release[6..]), "{e}");
+    assert_eq!(saved(&dir).token.as_ref(), Some(&token), "the record still names the old reference");
+    assert_eq!(pf.tokens(), vec![token.clone()], "and nothing new was enabled");
+    pf.mend();
+    let next = strict_on(&pf, &dir);
+    next.start(&call()).unwrap();
+    assert_eq!(pf.tokens().len(), 1);
+    assert_ne!(pf.tokens()[0], token);
+
+    // The same when the leftover appears while a run has loaded nothing
+    // yet: its first load finishes the removal before writing its record.
+    let pf = FakePf::new();
+    let mut strict = strict_on(&pf, &dir);
+    let _ = std::fs::remove_file(dir.join(STRICT_FILE));
+    strict.retry_after = Duration::ZERO;
+    strict.start(&StrictScope::default()).unwrap();
+    let stale = StrictState {
+        anchor: ANCHOR.to_string(),
+        device: "utun3".to_string(),
+        token: Some("42".to_string()),
+        boot: BOOT.to_string(),
+        flows: Vec::new(),
+        flows_lost: false,
+    };
+    pf.state.lock().unwrap().tokens.push("42".to_string());
+    sys::write_state(&dir.join(STRICT_FILE), &stale).unwrap();
+    pf.fail_as("pfctl -X 42", Failure::Denied);
+    assert!(strict.set_scope(&call()).is_err());
+    assert_eq!(saved(&dir), stale);
+    assert!(pf.rules().is_empty());
+    pf.mend();
+    strict.set_scope(&call()).unwrap();
+    assert!(!pf.tokens().contains(&"42".to_string()));
+    assert_eq!(saved(&dir).device, "utun7");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_while_the_scope_is_being_set() {
+    let dir = temp_dir("strict-race");
+    let pf = FakePf::new();
+    let strict = Arc::new(strict_on(&pf, &dir));
+    strict.start(&call()).unwrap();
+    let setter = {
+        let strict = strict.clone();
+        std::thread::spawn(move || {
+            let (other, call) = (sockets(&[udp(PUBLIC, 49981)]), call());
+            let mut refused = 0;
+            for n in 0..200 {
+                if strict.set_scope(if n % 2 == 0 { &other } else { &call }).is_err() {
+                    refused += 1;
+                }
+            }
+            refused
+        })
+    };
+    std::thread::sleep(Duration::from_millis(2));
+    let outcome = strict.clear();
+    let refused = setter.join().unwrap();
+    assert!(outcome.is_complete(), "{outcome:?}");
+    // Whatever ran before the removal, nothing is in pf after it, and
+    // nothing gets in later.
+    assert!(pf.rules().is_empty() && pf.tokens().is_empty() && !dir.join(STRICT_FILE).exists());
+    assert!(refused > 0 || strict.set_scope(&call()).is_err());
+    assert!(strict.set_scope(&call()).is_err());
+    assert!(pf.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_is_left_is_said_with_the_commands_that_remove_it() {
+    let left = Leftover {
+        rules: true,
+        token: Some("15307889221735170211".to_string()),
+        flows: vec![(PUBLIC, Ipv4Addr::new(1, 1, 1, 1))],
+        record: true,
+    };
+    assert_eq!(
+        left.commands(),
+        vec![
+            "sudo /sbin/pfctl -a com.apple/250.Ferry -F all",
+            "sudo /sbin/pfctl -k 203.0.113.7 -k 1.1.1.1",
+            "sudo /sbin/pfctl -X 15307889221735170211",
+        ]
+    );
+    let text = Cleanup::Partial { left, why: "releasing failed".into() }.to_string();
+    assert!(text.contains("partly") && text.contains("releasing failed") && text.contains("sudo /sbin/pfctl -X "), "{text}");
+    assert_eq!(Cleanup::Nothing.into_result().unwrap(), false);
+    assert_eq!(Cleanup::Done { already_gone: vec![] }.into_result().unwrap(), true);
 }

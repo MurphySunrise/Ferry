@@ -439,6 +439,11 @@ pub fn strict(i: &StrictInputs) -> FeatureState {
     if let Some(why) = &v.switched_off {
         return FeatureState::new(false, Phase::Failed).reason(format!("已自动关闭：{why}"));
     }
+    // Ferry tried to take its rules out of pf and could not finish: that
+    // has to be seen whether strict mode is still wanted or not.
+    if let Some(why) = &v.cleanup {
+        return FeatureState::new(i.wanted, Phase::Failed).reason(why.clone());
+    }
     if !i.wanted {
         return if v.leftover {
             FeatureState::new(false, Phase::Degraded)
@@ -960,6 +965,14 @@ mod tests {
         assert_eq!((failed.configured, failed.state), (false, Phase::Failed));
         let leftover = StrictView { leftover: true, ..Default::default() };
         assert_eq!(eval(false, &FeatureState::new(false, Phase::Off), &leftover, false).state, Phase::Degraded);
+        // A removal that did not finish: failed, with its reason, switched
+        // on or not.
+        let unfinished = StrictView { leftover: true, cleanup: Some("严格模式的防火墙规则只清理了一部分：…".into()), ..Default::default() };
+        for wanted in [false, true] {
+            let state = eval(wanted, &FeatureState::new(false, Phase::Off), &unfinished, false);
+            assert_eq!((state.configured, state.state), (wanted, Phase::Failed));
+            assert!(state.reason.unwrap().contains("只清理了一部分"));
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ fn input<'a>(domain: Option<&'a str>, ip: Option<&str>, port: u16) -> MatchInput
         process: None,
         process_path: None,
         process_origin: None,
+        process_hidden: false,
     }
 }
 
@@ -770,6 +771,40 @@ fn bench_lookup_past_pending_rule_sets() {
     println!(
         "30021 rules, 20 rule sets pending, MATCH,DIRECT: decision only {decide:.0} ns; with the refusal worked out {held:.0} ns (first pending policy is not direct), {asked:.0} ns (all 5 policies asked, all direct)"
     );
+}
+
+/// P5 item 07: a program that is there but cannot be named (the system
+/// would not say, or several programs share the port) leaves program
+/// conditions pending: a connection that would fall through to DIRECT is
+/// refused when a program rule before it names a policy that does not go
+/// DIRECT. With no program behind the connection at all (a machine on the
+/// LAN, a socket that is gone) it falls through as before.
+#[test]
+fn a_program_that_cannot_be_named_does_not_fall_through_to_direct() {
+    let e = engine(&["PROCESS-NAME,Safari,PROXY", "PROCESS-PATH,/usr/bin/curl,DIRECT", "DST-PORT,25,MAIL", "MATCH,DIRECT"]);
+    let decide = |e: &RuleEngine, name: Option<&'static str>, hidden: bool, port: u16| {
+        let mut i = input(Some("a.test"), Some("203.0.113.1"), port);
+        i.process = name;
+        i.process_hidden = hidden;
+        assert_eq!(e.find(&i), linear(e, &i));
+        target(e, &i)
+    };
+    assert_eq!(decide(&e, None, false, 443), "DIRECT", "nothing behind it");
+    assert_eq!(decide(&e, None, true, 443), PROGRAM_HOLD_TARGET, "may be Safari's");
+    assert_eq!(decide(&e, None, true, 25), "MAIL", "a later rule that is not DIRECT decides");
+    // The short name of another user's process decides PROCESS-NAME; the
+    // path rule it leaves open names DIRECT, which refuses nothing.
+    assert_eq!(decide(&e, Some("Safari"), true, 443), "PROXY");
+    assert_eq!(decide(&e, Some("curl"), true, 443), "DIRECT");
+    // A program rule that itself names DIRECT refuses nothing either.
+    let e = engine(&["PROCESS-NAME,Safari,DIRECT", "MATCH,DIRECT"]);
+    assert_eq!(decide(&e, None, true, 443), "DIRECT");
+    // Inside logic: AND with a false part stays false; NOT stays pending.
+    let e = engine(&["AND,((PROCESS-NAME,Safari),(DST-PORT,80)),PROXY", "NOT,((PROCESS-NAME,Safari)),OTHER", "MATCH,DIRECT"]);
+    assert_eq!(decide(&e, None, true, 443), PROGRAM_HOLD_TARGET, "NOT of an open question is open");
+    let e = engine(&["AND,((PROCESS-NAME,Safari),(DST-PORT,80)),PROXY", "MATCH,DIRECT"]);
+    assert_eq!(decide(&e, None, true, 443), "DIRECT", "the port already says no");
+    assert_eq!(decide(&e, None, true, 80), PROGRAM_HOLD_TARGET);
 }
 
 #[test]

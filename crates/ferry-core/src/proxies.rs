@@ -480,7 +480,7 @@ pub struct Group {
     pub interval: u64,
     pub tolerance: u16,
     selected: Mutex<Selected>,
-    round_robin: AtomicUsize,
+    pub(crate) round_robin: AtomicUsize,
     on_failure: AtomicU8,
     policy_source: AtomicU8,
 }
@@ -638,6 +638,27 @@ pub struct Failure {
     pub at: String,
     /// For the user: what is wrong, in one phrase.
     pub reason: String,
+}
+
+thread_local! {
+    /// Set while [`peeking`] runs on this thread: load-balancing groups
+    /// answer with the member the next flow would get and keep their turn.
+    /// A flag rather than a parameter, so that the walk through the groups
+    /// stays one piece of code for routing and for reading.
+    static PEEKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a walk through the groups, which never awaits) with
+/// load-balancing groups keeping their turn; see [`Registry::peek`].
+fn peeking<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PEEKING.with(|p| p.set(self.0));
+        }
+    }
+    let _restore = Restore(PEEKING.with(|p| p.replace(true)));
+    f()
 }
 
 /// Where a policy name leads.
@@ -928,6 +949,28 @@ impl Registry {
         self.walk(name, 0)
     }
 
+    /// What [`route`] would answer right now, without routing anything: a
+    /// load-balancing group, however deep, shows the member it would give
+    /// the next flow and does not take that turn. For everything that only
+    /// reads: status, diagnostics, delay tests, the health watch.
+    ///
+    /// [`route`]: Registry::route
+    pub fn peek(&self, name: &str) -> Result<Resolved, Failure> {
+        peeking(|| self.walk(name, 0))
+    }
+
+    /// [`route`] for a flow that is already under way and was routed through
+    /// `before` (a [`Resolved::chain`]): a load-balancing group on that chain
+    /// keeps the member it gave the flow, as long as that is still one of its
+    /// members and still leads to a node not known to be dead, and does not
+    /// take a turn for it. Everything else is decided afresh as in `route`:
+    /// selections, failure policies, groups not on `before`.
+    ///
+    /// [`route`]: Registry::route
+    pub fn route_keeping(&self, name: &str, before: &[String]) -> Result<Resolved, Failure> {
+        self.walk_keeping(name, 0, before)
+    }
+
     /// [`route`] for callers that only want the node and its chain.
     ///
     /// [`route`]: Registry::route
@@ -936,6 +979,13 @@ impl Registry {
     }
 
     fn walk(&self, name: &str, depth: usize) -> Result<Resolved, Failure> {
+        self.walk_keeping(name, depth, &[])
+    }
+
+    /// [`walk`](Registry::walk), keeping what [`route_keeping`] keeps.
+    ///
+    /// [`route_keeping`]: Registry::route_keeping
+    fn walk_keeping(&self, name: &str, depth: usize, keep: &[String]) -> Result<Resolved, Failure> {
         if let Some(node) = self.nodes.get(name) {
             return Ok(Resolved { node: node.clone(), chain: vec![name.to_string()], fallback: None });
         }
@@ -956,7 +1006,7 @@ impl Registry {
                 reason: format!("代理组 {name} 嵌套太深或互相引用"),
             });
         }
-        match self.choose(group, depth) {
+        match self.choose_keeping(group, depth, keep) {
             Ok(mut resolved) => {
                 resolved.chain.push(group.name.clone());
                 Ok(resolved)
@@ -977,6 +1027,13 @@ impl Registry {
     /// the first member, in their own order, that leads to a node not known
     /// to be dead; a member that leads nowhere is passed over.
     fn choose(&self, group: &Group, depth: usize) -> Result<Resolved, Failure> {
+        self.choose_keeping(group, depth, &[])
+    }
+
+    /// [`choose`](Registry::choose), keeping what [`route_keeping`] keeps.
+    ///
+    /// [`route_keeping`]: Registry::route_keeping
+    fn choose_keeping(&self, group: &Group, depth: usize, keep: &[String]) -> Result<Resolved, Failure> {
         if group.kind == GroupKind::Selector {
             if group.members.is_empty() {
                 return Err(self.empty(group));
@@ -1003,7 +1060,7 @@ impl Registry {
                     });
                 }
             };
-            let resolved = self.walk(&member, depth + 1).map_err(|inner| Failure {
+            let resolved = self.walk_keeping(&member, depth + 1, keep).map_err(|inner| Failure {
                 kind: FailureKind::Member,
                 at: group.name.clone(),
                 reason: format!("代理组 {} 当前选中的 {} 走不通（{}）", group.name, member, inner.reason),
@@ -1021,6 +1078,18 @@ impl Registry {
             };
         }
 
+        if group.kind == GroupKind::LoadBalance {
+            // The member before the group on the flow's chain is the one
+            // the group gave it.
+            let kept = keep.iter().position(|name| *name == group.name).filter(|at| *at > 0).map(|at| &keep[at - 1]);
+            if let Some(member) = kept.filter(|member| group.members.contains(member)) {
+                match self.walk_keeping(member, depth + 1, keep) {
+                    Ok(resolved) if resolved.node.last_delay() != Some(0) => return Ok(resolved),
+                    // Gone dead or unroutable: balanced like a new flow.
+                    _ => {}
+                }
+            }
+        }
         let n = group.members.len();
         let order: Vec<&String> = match group.kind {
             GroupKind::UrlTest => {
@@ -1029,14 +1098,19 @@ impl Registry {
                 first.into_iter().chain(group.members.iter().filter(|m| **m != current)).collect()
             }
             GroupKind::LoadBalance if n > 0 => {
-                let start = group.round_robin.fetch_add(1, Ordering::Relaxed);
+                // Only a flow being routed takes a turn (P5 item 10).
+                let start = if PEEKING.with(std::cell::Cell::get) {
+                    group.round_robin.load(Ordering::Relaxed)
+                } else {
+                    group.round_robin.fetch_add(1, Ordering::Relaxed)
+                };
                 (0..n).map(|i| &group.members[(start + i) % n]).collect()
             }
             _ => group.members.iter().collect(),
         };
         let mut dead = 0usize;
         for member in order {
-            match self.walk(member, depth + 1) {
+            match self.walk_keeping(member, depth + 1, keep) {
                 Ok(resolved) if resolved.node.last_delay() != Some(0) => return Ok(resolved),
                 Ok(_) => dead += 1,
                 Err(_) => {}
@@ -1067,11 +1141,12 @@ impl Registry {
         Failure { kind: FailureKind::Empty, at: group.name.clone(), reason }
     }
 
-    /// What the group `name` does with a connection right now.
+    /// What the group `name` does with a connection right now: what the
+    /// next connection would get. Changes nothing ([`Registry::peek`]).
     pub fn group_status(&self, name: &str) -> Option<GroupStatus> {
         let group = self.groups.get(name)?;
         let wanted = group.wanted();
-        Some(match self.route(name) {
+        Some(match self.peek(name) {
             Ok(resolved) => {
                 let exit = resolved.node.name.clone();
                 match resolved.fallback {
@@ -1123,7 +1198,7 @@ impl Registry {
 
     /// Latest delay of whatever `name` currently leads to.
     fn delay_of(&self, name: &str) -> Option<u16> {
-        self.route(name).ok().and_then(|r| r.node.last_delay())
+        self.peek(name).ok().and_then(|r| r.node.last_delay())
     }
 
     /// Re-evaluates the current member of an automatic group from the latest
@@ -1150,7 +1225,7 @@ impl Registry {
             }
             GroupKind::Fallback | GroupKind::LoadBalance => {
                 // The member last on the chain is the one the group picked.
-                if let Ok(resolved) = self.choose(group, 0) {
+                if let Ok(resolved) = peeking(|| self.choose(group, 0)) {
                     if let Some(member) = resolved.chain.last() {
                         group.set_now(member);
                     }
@@ -1162,12 +1237,13 @@ impl Registry {
     /// Whether an automatic group is refusing because every usable member
     /// failed its last test. Such a group is worth testing again soon.
     pub fn all_dead(&self, group: &Group) -> bool {
-        group.kind.is_automatic() && matches!(self.choose(group, 0), Err(f) if f.kind == FailureKind::AllDead)
+        group.kind.is_automatic() && matches!(peeking(|| self.choose(group, 0)), Err(f) if f.kind == FailureKind::AllDead)
     }
 
-    /// Tests the node `name` leads to.
+    /// Tests the node `name` leads to (for a load-balancing group, the
+    /// member the next connection would get; the test does not take its turn).
     pub async fn test(&self, name: &str, url: &str, timeout: Duration) -> io::Result<u16> {
-        let resolved = self.route(name).map_err(|failure| {
+        let resolved = self.peek(name).map_err(|failure| {
             let kind = match failure.kind {
                 FailureKind::Missing => io::ErrorKind::NotFound,
                 _ => io::ErrorKind::Other,
@@ -1893,6 +1969,36 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    /// P5 item 08: a flow under way keeps the member a load-balancing group
+    /// gave it, through nested groups, without taking the group's turn; a
+    /// member that has died is balanced again. Groups not on the flow's
+    /// chain, and selections, are decided afresh.
+    #[test]
+    fn route_keeping_keeps_the_member_a_flow_was_balanced_to() {
+        let mut r = net();
+        r.add_group(Group::new("INNER", GroupKind::LoadBalance, names(&["b", "c"])));
+        r.add_group(Group::new("LB", GroupKind::LoadBalance, names(&["a", "INNER"])));
+        r.add_group(Group::new("SEL", GroupKind::Selector, names(&["LB", "a"])));
+        let first = r.route("SEL").unwrap().chain;
+        assert_eq!(first, ["a", "LB", "SEL"]);
+        let second = r.route("SEL").unwrap().chain;
+        assert_eq!(second, ["b", "INNER", "LB", "SEL"]);
+        for _ in 0..5 {
+            assert_eq!(r.route_keeping("SEL", &first).unwrap().chain, first);
+            assert_eq!(r.route_keeping("SEL", &second).unwrap().chain, second);
+            // Reached through another name, the group still keeps it.
+            assert_eq!(r.route_keeping("LB", &second).unwrap().chain, ["b", "INNER", "LB"]);
+        }
+        // None of that took a turn: the next new flow gets LB's next member.
+        assert_eq!(r.route("SEL").unwrap().chain, ["a", "LB", "SEL"]);
+        // b dies: the flow is balanced again, inside INNER only.
+        r.node("b").unwrap().record(0);
+        assert_eq!(r.route_keeping("SEL", &second).unwrap().chain, ["c", "INNER", "LB", "SEL"]);
+        // A selection is not kept.
+        assert!(r.group("SEL").unwrap().select("a"));
+        assert_eq!(r.route_keeping("SEL", &second).unwrap().chain, ["a", "SEL"]);
+    }
+
     /// P5 item 03, reproduction two: a selector left on a name that is not
     /// one of its members used to look that name up among all the nodes
     /// and groups of the profile, and route through whatever answered.
@@ -2188,5 +2294,88 @@ mod tests {
         let u = parse_url("http://example.com:8080").unwrap();
         assert!(!u.https && u.port == 8080 && u.path == "/");
         assert!(parse_url("ftp://x").is_err());
+    }
+
+    /// P5 item 10: reading what a group does never takes a load-balancing
+    /// group's turn, nested or not: `group_status` (behind `/proxies`,
+    /// `/ferry/status`, the configuration check and the diagnostics),
+    /// `all_dead` (the health watch), `refresh_selection` (after tests and
+    /// provider updates) and `peek` (the node a delay test measures).
+    /// Polled hard from other threads while connections are routed, the
+    /// members the connections get are exactly the ones they get without
+    /// any polling.
+    #[test]
+    fn reading_group_state_never_moves_a_load_balancer_on() {
+        use std::sync::atomic::AtomicBool;
+        let build = || {
+            let mut r = net();
+            r.add_group(Group::new("INNER", GroupKind::LoadBalance, names(&["b", "c"])));
+            r.add_group(Group::new("LB", GroupKind::LoadBalance, names(&["a", "INNER"])));
+            r.add_group(Group::new("SEL", GroupKind::Selector, names(&["LB", "a"])));
+            r.add_group(Group::new("FB", GroupKind::Fallback, names(&["LB", "a"])));
+            r
+        };
+        const CONNECTIONS: usize = 3000;
+        let connect = |r: &Registry| -> Vec<String> {
+            (0..CONNECTIONS).map(|_| r.route("SEL").unwrap().chain[0].clone()).collect()
+        };
+        let quiet = connect(&build());
+        assert_eq!(quiet[..4], ["a", "b", "a", "c"], "round robin through the nested group");
+
+        // Each kind of read on its own, between two connections.
+        type Read = fn(&Registry, &str);
+        let reads: [(&str, Read); 4] = [
+            ("group_status", |r, name| drop(r.group_status(name))),
+            ("all_dead", |r, name| { let _ = r.all_dead(r.group(name).unwrap()); }),
+            ("refresh_selection", |r, name| r.refresh_selection(r.group(name).unwrap())),
+            ("peek", |r, name| drop(r.peek(name))),
+        ];
+        let turns = |r: &Registry| ["LB", "INNER"].map(|name| r.group(name).unwrap().round_robin.load(Ordering::Relaxed));
+        let mut moved = Vec::new();
+        for (what, read) in reads {
+            let r = build();
+            assert_eq!(r.route("SEL").unwrap().chain[0], quiet[0]);
+            let before = turns(&r);
+            for name in ["SEL", "LB", "INNER", "FB"] {
+                read(&r, name);
+            }
+            if turns(&r) != before {
+                moved.push(what);
+            }
+        }
+        assert!(moved.is_empty(), "these reads moved the load balancer on: {moved:?}");
+
+        let r = build();
+        let (done, polls) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let busy = std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        for name in ["SEL", "LB", "INNER", "FB"] {
+                            assert!(r.group_status(name).is_some());
+                            let group = r.group(name).unwrap();
+                            r.all_dead(group);
+                            r.refresh_selection(group);
+                            assert!(r.peek(name).is_ok());
+                        }
+                        polls.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            while polls.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let got = connect(&r);
+            done.store(true, Ordering::Relaxed);
+            got
+        });
+        let polls = polls.into_inner();
+        println!("{polls} rounds of status reads alongside {CONNECTIONS} connections");
+        assert!(polls > 0);
+        assert_eq!(busy, quiet, "status reads changed which member connections got");
+        // And what the status says is what the next connection gets.
+        let next = r.group_status("SEL").unwrap().exit;
+        assert_eq!(r.peek("SEL").unwrap().node.name, next);
+        assert_eq!(r.route("SEL").unwrap().node.name, next);
     }
 }

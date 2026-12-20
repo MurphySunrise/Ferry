@@ -305,6 +305,9 @@ pub struct Core {
     system_proxy_calls: Mutex<Vec<SysCall>>,
     /// Why strict mode switched itself off; cleared when it is turned on again.
     strict_error: Mutex<Option<String>>,
+    /// Removing strict mode's pf rules did not finish, and why (for the
+    /// user); retried by the strict mode loop until it does.
+    strict_cleanup: Mutex<Option<String>>,
     /// Setting up strict mode failed when TUN was started, so TUN is off.
     /// Not retried by itself (each try would bring the tunnel up and down
     /// again); cleared when the user changes strict mode or starts TUN.
@@ -519,6 +522,7 @@ impl Core {
             #[cfg(test)]
             system_proxy_calls: Mutex::new(Vec::new()),
             strict_error: Mutex::new(None),
+            strict_cleanup: Mutex::new(None),
             strict_start_failed: AtomicBool::new(false),
             strict_checked: Mutex::new(None),
             strict_wake: tokio::sync::Notify::new(),
@@ -573,7 +577,9 @@ impl Core {
         #[cfg(feature = "full")]
         if core.privileged {
             if want_tun && core.settings.lock().tun_strict {
-                core.tun_status.lock().strict.leftover = ferry_tun::strict_active(&core.dir);
+                // pf is asked too: rules whose record was lost count.
+                core.tun_status.lock().strict.leftover =
+                    ferry_tun::strict_active(&core.dir) || ferry_tun::strict_loaded().unwrap_or(false);
             } else {
                 core.clear_strict_rules();
             }
@@ -2022,6 +2028,7 @@ impl Core {
             status.strict.target_count = settings.strict_targets.len();
         }
         status.strict.switched_off = self.strict_error.lock().clone();
+        status.strict.cleanup = self.strict_cleanup.lock().clone();
         if !status.running {
             // Whatever the last look said, nothing is steered without a tunnel.
             status.strict.in_effect = false;
@@ -2241,12 +2248,47 @@ impl Core {
         if !self.privileged {
             return; // only the service can have loaded them
         }
-        match ferry_tun::strict_clear(&self.dir) {
-            Ok(true) => info!("严格模式的防火墙规则已移除"),
-            Ok(false) => {}
-            Err(e) => error!("严格模式的防火墙规则没能移除（重启电脑可以清除）：{e}"),
+        let outcome = ferry_tun::strict_clear(&self.dir);
+        match &outcome {
+            ferry_tun::Cleanup::Nothing => {}
+            ferry_tun::Cleanup::Done { already_gone } if already_gone.is_empty() => info!("严格模式的防火墙规则已移除"),
+            ferry_tun::Cleanup::Done { already_gone } => {
+                info!("严格模式的防火墙规则已移除（{} 已经不在了）", already_gone.join("、"))
+            }
+            unfinished => error!("严格模式的防火墙规则没能完全移除，会定时重试：{unfinished}"),
         }
+        *self.strict_cleanup.lock() = crate::strict::cleanup_reason(&outcome);
         self.tun_status.lock().strict.leftover = ferry_tun::strict_active(&self.dir);
+    }
+
+    /// Tries again to remove strict mode's pf rules when an earlier removal
+    /// did not finish (or a start of strict mode failed with rules left
+    /// behind), on `retry`'s schedule, and never while a tunnel with strict
+    /// mode runs: its rules are its own.
+    #[cfg(feature = "full")]
+    async fn retry_strict_cleanup(&self, retry: &mut crate::strict::CleanupRetry) {
+        let pending = self.strict_cleanup.lock().is_some()
+            || (self.strict_start_failed.load(Ordering::Relaxed) && self.tun_status.lock().strict.leftover);
+        if !self.privileged || !pending {
+            retry.reset();
+            return;
+        }
+        let now = Instant::now();
+        if !retry.due(now) {
+            return;
+        }
+        // Holding the slot keeps a tunnel from starting meanwhile.
+        let slot = self.tun.lock().await;
+        if slot.as_ref().is_some_and(|handle| handle.is_running()) && self.settings.lock().tun_strict {
+            return;
+        }
+        self.clear_strict_rules();
+        drop(slot);
+        if self.strict_cleanup.lock().is_some() {
+            retry.failed(now);
+        } else {
+            retry.reset();
+        }
     }
 
     /// Turns strict mode on or off. With TUN running the tunnel is restarted
@@ -2267,6 +2309,12 @@ impl Core {
                 if let Err(e) = handle.shutdown().await {
                     warn!("重启 TUN 时恢复网络设置出错：{e}");
                 }
+            }
+            if !strict {
+                // Tries again what the shutdown could not remove, and makes
+                // a failure visible: the tunnel that follows has no strict
+                // mode to report it.
+                self.clear_strict_rules();
             }
             return self.set_tun(true).await;
         }
@@ -2363,6 +2411,10 @@ impl Core {
                         info!("TUN 模式已开启，虚拟网卡 {device}{}", if strict { "，严格模式" } else { "" });
                         self.strict_start_failed.store(false, Ordering::Relaxed);
                         *self.strict_checked.lock() = None;
+                        if strict {
+                            // Starting removed whatever an earlier run left.
+                            *self.strict_cleanup.lock() = None;
+                        }
                         *self.tun_status.lock() = TunStatus {
                             enabled: true,
                             running: true,
@@ -2488,6 +2540,7 @@ impl Core {
         };
         if !wanted || !self.tun_status.lock().running {
             cadence.reset();
+            self.retry_strict_cleanup(&mut cadence.cleanup).await;
             return;
         }
         let (targets, bad_targets) = match strict::check_targets(&targets) {

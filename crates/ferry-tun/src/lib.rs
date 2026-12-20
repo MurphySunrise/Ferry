@@ -38,7 +38,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use strict::{
-    strict_active, strict_clear, strict_loaded, SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus,
+    strict_active, strict_clear, strict_loaded, Cleanup, Leftover, SteerProto, SteerSocket, SteerTarget, StrictScope,
+    StrictStatus,
 };
 pub use sys::{CommandRunner, SystemRunner, TunCheck};
 
@@ -358,7 +359,7 @@ impl TunHandle {
             // steer into. If it cannot be removed the rest is undone all the
             // same, and the record stays for `strict_clear`.
             let cleared = strict.map_or(Ok(()), |strict| {
-                strict.clear().map(drop).map_err(|e| {
+                strict.clear().into_result().map(drop).map_err(|e| {
                     io::Error::new(e.kind(), format!("the strict mode rules could not be removed: {e}"))
                 })
             });
@@ -566,9 +567,9 @@ pub async fn start(
     } else {
         let dir = opts.state_dir.clone();
         match tokio::task::spawn_blocking(move || strict_clear(&dir)).await {
-            Ok(Ok(true)) => tracing::info!("removed the strict mode rules of an earlier run"),
-            Ok(Err(e)) => tracing::warn!("could not remove the strict mode rules of an earlier run: {e}"),
-            _ => {}
+            Ok(Cleanup::Nothing) | Err(_) => {}
+            Ok(Cleanup::Done { .. }) => tracing::info!("removed the strict mode rules of an earlier run"),
+            Ok(unfinished) => tracing::warn!("could not remove the strict mode rules of an earlier run: {unfinished}"),
         }
         None
     };

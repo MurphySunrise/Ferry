@@ -157,7 +157,15 @@ pub(crate) fn domain_target(addr: SocketAddr) -> Target {
 
 /// The IPv4 address of `host:port`. The targets listen on 127.0.0.1 only, and
 /// "localhost" may resolve to ::1 first.
+///
+/// Made-up names under `.test` all stand for 127.0.0.1, as several names a
+/// DNS server answers with the same address would.
 async fn v4(host_port: &str) -> SocketAddr {
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.ends_with(".test") {
+            return SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+        }
+    }
     tokio::net::lookup_host(host_port).await.unwrap().find(SocketAddr::is_ipv4).unwrap()
 }
 
@@ -1882,4 +1890,86 @@ async fn a_domain_longer_than_255_bytes_is_refused_not_truncated() {
     let ss = node(with("ss", json!({ "cipher": "aes-128-gcm", "password": "p" })));
     let error = ss.connect_udp().await.unwrap().send_to(b"x", &long).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+// ---- P5 item 09: who a UDP reply comes from ----
+
+/// Sends to two names that resolve to the same address and to that address
+/// itself, all on one port, through one socket, and checks that each reply
+/// is reported as coming from exactly the destination it answers (the
+/// payload tells which), whatever address the server reports.
+pub(crate) async fn check_udp_reply_sources(out: &Arc<dyn Outbound>, echo: SocketAddr) {
+    let targets = [
+        Target::domain("a.test", echo.port()),
+        Target::domain("b.test", echo.port()),
+        ip_target(echo),
+    ];
+    let work = async {
+        let socket = out.connect_udp().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        for round in 0..3u8 {
+            for (i, target) in targets.iter().enumerate() {
+                socket.send_to(&[i as u8, round], target).await.unwrap();
+            }
+            for _ in 0..targets.len() {
+                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+                assert_eq!(n, 2);
+                assert_eq!(buf[1], round);
+                let sent_to = &targets[buf[0] as usize];
+                assert_eq!(&from, sent_to, "{}: the reply to {sent_to} came from {from}", out.kind());
+            }
+        }
+    };
+    tokio::time::timeout(STEP, work).await.expect("UDP reply check timed out");
+}
+
+/// A resolver for the DIRECT case: `.test` names are 127.0.0.1.
+struct TestNames;
+
+#[async_trait::async_trait]
+impl ferry_common::Resolver for TestNames {
+    async fn resolve(&self, host: &str) -> io::Result<Vec<std::net::IpAddr>> {
+        match host.ends_with(".test") {
+            true => Ok(vec![[127, 0, 0, 1].into()]),
+            false => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn udp_replies_come_from_the_destination_they_answer_on_every_protocol() {
+    let echo = udp_echo().await;
+    let mut nodes: Vec<Arc<dyn Outbound>> = Vec::new();
+    nodes.push(Arc::new(crate::Direct::new(Dialer::new(Arc::new(TestNames)))));
+    let ss = reference_ss::start("aes-128-gcm", "pw").await;
+    nodes.push(node(json!({
+        "name": "ss", "type": "ss", "server": "127.0.0.1", "port": ss.port(), "cipher": "aes-128-gcm",
+        "password": "pw", "udp": true,
+    })));
+    let trojan = serve(TLS, |s| trojan_handler(s, "trojan-pass")).await;
+    nodes.push(node(with_layers(
+        json!({
+            "name": "tj", "type": "trojan", "server": "127.0.0.1", "port": trojan.port(),
+            "password": "trojan-pass", "sni": "proxy.test", "udp": true,
+        }),
+        TLS,
+        false,
+    )));
+    let socks = SocksUdpServer::new(false, false);
+    let socks_server = serve(PLAIN, move |s| socks.clone().handle(s)).await;
+    nodes.push(socks5_udp_node(socks_server.port(), None));
+    let vless = serve(PLAIN, vless_handler).await;
+    nodes.push(node(json!({
+        "name": "vl", "type": "vless", "server": "127.0.0.1", "port": vless.port(), "uuid": UUID, "udp": true,
+    })));
+    let vmess = serve(PLAIN, |s| crate::vmess::tests::serve(s, UUID)).await;
+    nodes.push(node(json!({
+        "name": "vm", "type": "vmess", "server": "127.0.0.1", "port": vmess.port(), "uuid": UUID, "alterId": 0,
+        "cipher": "auto", "udp": true,
+    })));
+    let anytls = AnyTlsServer::new("p");
+    nodes.push(anytls_node(anytls_serve(&anytls).await.port(), "p"));
+    for out in &nodes {
+        check_udp_reply_sources(out, echo).await;
+    }
 }

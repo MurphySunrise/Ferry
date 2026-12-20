@@ -380,6 +380,10 @@ pub struct StrictView {
     pub leftover: bool,
     /// Why strict mode switched itself off, if it did.
     pub switched_off: Option<String>,
+    /// Removing strict mode's pf rules did not finish: which step failed,
+    /// what is still in pf, and the commands that remove it by hand. Tried
+    /// again on [`CleanupRetry`]'s schedule while no tunnel runs.
+    pub cleanup: Option<String>,
     /// Seconds since pf was last asked; absent before the first look.
     pub checked_ago: Option<u64>,
 }
@@ -393,13 +397,55 @@ pub struct Cadence {
     pushed: Option<Scope>,
     /// What was last logged about the state, so that it is said once.
     pub logged: String,
+    /// When to try again to remove rules whose removal did not finish.
+    /// Outlives [`Cadence::reset`]: that is when it is needed.
+    pub cleanup: CleanupRetry,
+}
+
+/// The first retry of a removal of strict mode's pf rules that did not
+/// finish comes this long after the failure...
+pub const CLEANUP_RETRY_FIRST: Duration = Duration::from_secs(10);
+/// ...each one after that twice as long after the last, up to this.
+pub const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The schedule for trying again to remove strict mode's pf rules.
+#[derive(Debug, Default)]
+pub struct CleanupRetry {
+    next: Option<Instant>,
+    wait: Duration,
+}
+
+impl CleanupRetry {
+    /// Whether to try now. The first call after a failure only sets the
+    /// clock: the failure was itself an attempt.
+    pub fn due(&mut self, now: Instant) -> bool {
+        match self.next {
+            None => {
+                self.wait = CLEANUP_RETRY_FIRST;
+                self.next = Some(now + self.wait);
+                false
+            }
+            Some(at) => now >= at,
+        }
+    }
+
+    /// The attempt failed again: the next one comes later.
+    pub fn failed(&mut self, now: Instant) {
+        self.wait = (self.wait * 2).clamp(CLEANUP_RETRY_FIRST, CLEANUP_RETRY_MAX);
+        self.next = Some(now + self.wait);
+    }
+
+    /// Nothing is left to remove.
+    pub fn reset(&mut self) {
+        *self = CleanupRetry::default();
+    }
 }
 
 impl Cadence {
     /// Strict mode is not running (TUN off or strict off): forget what was
     /// pushed, so that the next run starts afresh.
     pub fn reset(&mut self) {
-        *self = Cadence::default();
+        *self = Cadence { cleanup: std::mem::take(&mut self.cleanup), ..Cadence::default() };
     }
 
     /// Whether the socket tables need reading at all: only with programs
@@ -441,9 +487,12 @@ impl Cadence {
 }
 
 #[cfg(feature = "full")]
+pub use tun::cleanup_reason;
+
+#[cfg(feature = "full")]
 mod tun {
     use super::*;
-    use ferry_tun::{SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus};
+    use ferry_tun::{Cleanup, SteerProto, SteerSocket, SteerTarget, StrictScope, StrictStatus};
 
     impl Scope {
         pub fn to_tun(&self) -> StrictScope {
@@ -466,6 +515,45 @@ mod tun {
                     .collect(),
             }
         }
+    }
+
+    /// What the user is told when removing strict mode's pf rules did not
+    /// finish; `None` when nothing is left.
+    pub fn cleanup_reason(outcome: &Cleanup) -> Option<String> {
+        let (left, why, partly) = match outcome {
+            Cleanup::Partial { left, why } => (left, why, true),
+            Cleanup::Failed { left, why } => (left, why, false),
+            Cleanup::Nothing | Cleanup::Done { .. } => return None,
+        };
+        let mut parts = Vec::new();
+        if left.rules {
+            parts.push("Ferry 锚点里的导流规则".to_string());
+        }
+        if let Some(token) = &left.token {
+            parts.push(format!("Ferry 开启 pf 用的引用（token {token}）"));
+        }
+        if !left.flows.is_empty() {
+            parts.push(format!("{} 对主机之间被导入隧道的连接状态", left.flows.len()));
+        }
+        if left.record {
+            parts.push("恢复记录文件（pf 里已经清理干净）".to_string());
+        }
+        let mut commands = left.commands();
+        if commands.len() > 6 {
+            let more = commands.len() - 5;
+            commands.truncate(5);
+            commands.push(format!("……（另有 {more} 条）"));
+        }
+        let by_hand = if commands.is_empty() {
+            String::new()
+        } else {
+            format!("；也可以在终端里手动执行：{}", commands.join("；"))
+        };
+        Some(format!(
+            "严格模式的防火墙规则{}：{why}。还没清掉的：{}。Ferry 会定时重试{by_hand}；重启电脑也会清除",
+            if partly { "只清理了一部分" } else { "没能清理" },
+            parts.join("、"),
+        ))
     }
 
     impl StrictView {
@@ -667,5 +755,54 @@ mod tests {
         assert_eq!(cadence.status_age(t0 + Duration::from_secs(3)), Some(3));
         cadence.reset();
         assert!(cadence.status_due(t0) && cadence.last().is_none());
+    }
+
+    #[test]
+    fn a_removal_that_did_not_finish_is_retried_ever_less_often() {
+        let mut cadence = Cadence::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // The failure was an attempt: the first look only starts the clock.
+        assert!(!cadence.cleanup.due(t0));
+        assert!(!cadence.cleanup.due(t0 + s(9)));
+        cadence.reset();
+        assert!(cadence.cleanup.due(t0 + s(10)), "the schedule outlives a reset of the cadence");
+        let mut at = t0 + s(10);
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            cadence.cleanup.failed(at);
+            let next = (1..=400).map(|n| at + s(n)).find(|t| cadence.cleanup.due(*t)).unwrap();
+            waits.push(next.duration_since(at).as_secs());
+            at = next;
+        }
+        assert_eq!(waits, [20, 40, 80, 160, 300, 300, 300]);
+        cadence.cleanup.reset();
+        assert!(!cadence.cleanup.due(at), "after a success the next failure starts afresh");
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn the_reason_names_the_step_what_is_left_and_the_commands() {
+        use ferry_tun::{Cleanup, Leftover};
+        assert_eq!(cleanup_reason(&Cleanup::Nothing), None);
+        assert_eq!(cleanup_reason(&Cleanup::Done { already_gone: vec!["x".into()] }), None);
+        let left = Leftover {
+            token: Some("15307889221735170211".into()),
+            flows: vec![(Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(1, 1, 1, 1))],
+            ..Leftover::default()
+        };
+        let why = "releasing the pf enable reference 15307889221735170211 failed: pfctl: /dev/pf: Permission denied";
+        let reason = cleanup_reason(&Cleanup::Partial { left, why: why.into() }).unwrap();
+        for part in ["只清理了一部分", why, "token 15307889221735170211", "1 对主机", "sudo /sbin/pfctl -k 203.0.113.7 -k 1.1.1.1", "sudo /sbin/pfctl -X 15307889221735170211", "定时重试"] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+        assert!(!reason.contains(" -d") && !reason.contains("-F states"), "{reason}");
+        let many = Leftover {
+            rules: true,
+            flows: (0..20).map(|n| (Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(1, 1, 1, n))).collect(),
+            ..Leftover::default()
+        };
+        let reason = cleanup_reason(&Cleanup::Failed { left: many, why: "emptying the anchor failed".into() }).unwrap();
+        assert!(reason.contains("没能清理") && reason.contains("-a com.apple/250.Ferry -F all") && reason.contains("另有 16 条"), "{reason}");
     }
 }

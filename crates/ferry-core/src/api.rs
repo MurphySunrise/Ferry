@@ -205,8 +205,8 @@ async fn patch_configs(State(core): State<App>, Json(body): Json<Value>) -> ApiR
 
 fn proxy_json(registry: &Registry, name: &str) -> Option<Value> {
     if let Some(group) = registry.group(name) {
-        // One lookup answers everything: a second one would move a
-        // load-balancing group on to its next member.
+        // One lookup answers everything, and it changes nothing (a
+        // load-balancing group keeps its turn; P5 item 10).
         let status = registry.group_status(name)?;
         let history = registry.node(&status.exit).map(|node| node.history()).unwrap_or_default();
         let unavailable: Vec<Value> =
@@ -1150,6 +1150,40 @@ mod tests {
         let Json(body) = status(State(core.clone())).await;
         assert_eq!((body["tun"]["strict"]["enabled"].as_bool(), body["tun"]["strict"]["inEffect"].as_bool()), (Some(true), Some(false)));
         assert_eq!(core.settings().strict_apps, ["zoom.us"], "kept across a restart");
+        core.shutdown().await;
+    }
+
+    /// P5 item 10: the read-only endpoints (the proxies page, one group,
+    /// one node, the status, the rules page) leave a load-balancing group's
+    /// turn alone, nested in a selector or not; only a connection takes it.
+    /// (The nodes are SOCKS5 ones, which the minimal build does not have.)
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn reading_the_api_does_not_move_a_load_balancer_on() {
+        use crate::core::testing::{seed, start, TempDir};
+        use std::sync::atomic::Ordering;
+
+        let dir = TempDir::new("api-lb");
+        let yaml = "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, port: 18101}\n\
+                    \x20 - {name: n2, type: socks5, server: 127.0.0.1, port: 18102}\n\
+                    proxy-groups:\n  - {name: LB, type: load-balance, proxies: [n1, n2]}\n\
+                    \x20 - {name: SEL, type: select, proxies: [LB, DIRECT]}\n\
+                    rules:\n  - MATCH,SEL\n";
+        let id = seed(&dir, yaml);
+        let core = start(&dir, json!({ "activeProfile": id })).await;
+        let turn = || core.dispatcher.runtime.load().registry.group("LB").unwrap().round_robin.load(Ordering::Relaxed);
+        let before = turn();
+        for _ in 0..20 {
+            let _ = get_proxies(State(core.clone())).await;
+            for name in ["LB", "SEL", "GLOBAL", "n1"] {
+                let _ = get_proxy(State(core.clone()), Path(name.to_string())).await;
+            }
+            let _ = status(State(core.clone())).await;
+            let _ = get_rules(State(core.clone())).await;
+        }
+        assert_eq!(turn(), before, "reading the API took the load balancer's turn");
+        assert!(core.dispatcher.runtime.load().registry.route("SEL").is_ok());
+        assert_eq!(turn(), before + 1, "a connection takes it");
         core.shutdown().await;
     }
 

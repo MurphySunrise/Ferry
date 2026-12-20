@@ -22,7 +22,7 @@ use crate::dispatcher::{Runtime, RuntimeState};
 use crate::geoip::GeoIp;
 use crate::providers::{self, Fetched, HealthCheck, NodeFilter, Plan, ProviderEntry};
 use crate::proxies::{Group, GroupKind, OnFailure, PolicySource, Registry, DEFAULT_TEST_URL, GLOBAL};
-use crate::rules::{Inputs, PortSet, RuleEngine, RuleSet, HOLD_TARGET, UNREADABLE_TARGET};
+use crate::rules::{Inputs, PortSet, RuleEngine, RuleSet, HOLD_TARGET, PROGRAM_HOLD_TARGET, UNREADABLE_TARGET};
 
 pub struct LoadContext<'a> {
     /// The data directory; rule-set caches and relative paths live under it.
@@ -808,6 +808,10 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         "前面有规则集或 GEOSITE 数据还没有载入，那条规则指向的策略现在不是直连，这个连接本来可能该走那里；按后面的规则它会直连，所以先拒绝，数据载入后自动恢复",
     );
     registry.add_refusal(
+        PROGRAM_HOLD_TARGET,
+        "前面有一条按程序分流的规则，这个连接的程序认不出来（系统不让读、权限不够，或同一端口有几个不同程序），那条规则指向的策略现在不是直连，这个连接可能就是那个程序的；按后面的规则它会直连，所以拒绝",
+    );
+    registry.add_refusal(
         UNREADABLE_TARGET,
         "前面有一条读不懂的规则（规则类型不支持、写法有误，或引用的规则集、sub-rules 不存在），它指向的策略现在不是直连，这个连接本来可能该走那里；按后面的规则它会直连，所以拒绝。改好或删掉那条规则后恢复",
     );
@@ -838,7 +842,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     let declares_nodes = profile.declared_proxies > 0 || from_providers;
     if state == RuntimeState::Profile && declares_nodes && profile_nodes.is_empty() && provider_usable == 0 {
         let targets = rules.targets();
-        let carries = targets.iter().any(|t| registry.route(t).is_ok_and(|r| r.node.outbound.kind() != "Reject"));
+        let carries = targets.iter().any(|t| registry.peek(t).is_ok_and(|r| r.node.outbound.kind() != "Reject"));
         if !carries {
             let mut parts = Vec::new();
             if profile.declared_proxies > 0 {

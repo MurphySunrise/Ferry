@@ -685,7 +685,11 @@ pub(crate) mod tests {
             let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             loop {
                 let packet = read_chunk(&mut reader, &mut request).await?;
-                let to = tokio::net::lookup_host((host.as_str(), port)).await?.find(std::net::SocketAddr::is_ipv4).unwrap();
+                // Made-up `.test` names stand for loopback (see `loopback_tests::v4`).
+                let to = match host.ends_with(".test") {
+                    true => std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    false => tokio::net::lookup_host((host.as_str(), port)).await?.find(std::net::SocketAddr::is_ipv4).unwrap(),
+                };
                 socket.send_to(&packet, to).await?;
                 let mut reply = vec![0u8; 65536];
                 let (n, _) = socket.recv_from(&mut reply).await?;

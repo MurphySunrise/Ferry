@@ -333,6 +333,17 @@ impl NameLink {
                     }
                     received = datagram.recv_from(&mut buf) => {
                         let Ok((n, from)) = received else { return };
+                        // Servers report the address they got the reply
+                        // from, which for a name is what they resolved it
+                        // to. This association carries packets to the one
+                        // name only, so a reply from an address on the
+                        // name's port answers the name, and is reported
+                        // as coming from it: the dispatcher matches replies
+                        // to what was sent by the exact destination.
+                        let from = match from.host {
+                            Host::Ip(_) if from.port == target.port => target.clone(),
+                            _ => from,
+                        };
                         if inbox.send((Bytes::copy_from_slice(&buf[..n]), from)).await.is_err() {
                             return;
                         }
@@ -355,6 +366,11 @@ impl NameLink {
 /// opened, and each destination name gets an association of its own, opened
 /// on its first packet, in which it is the first destination. Names come
 /// from the fake-IP DNS, so this is the usual case under TUN.
+///
+/// Replies on a name's own association are reported as coming from the
+/// name (see `NameLink::open`), so that two names served by the same
+/// address on the same port are never confused with each other or with
+/// that address.
 pub struct NamesApart {
     shared: BoxDatagram,
     open: OpenDatagram,

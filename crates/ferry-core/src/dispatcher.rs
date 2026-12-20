@@ -362,10 +362,17 @@ impl Dispatcher {
     /// naming DIRECT, a group's failure policy, or having no profile at all.
     /// Whatever else cannot be routed is refused.
     async fn route(&self, rt: &Runtime, session: &mut Session) -> Decision {
+        self.route_keeping(rt, session, &[]).await
+    }
+
+    /// [`route`](Self::route) for a UDP flow under way that went out through
+    /// the chain `keep`: a load-balancing group the flow reaches again keeps
+    /// the member it gave it (see [`Registry::route_keeping`]).
+    async fn route_keeping(&self, rt: &Runtime, session: &mut Session, keep: &[String]) -> Decision {
         if let RuntimeState::Blocked(why) = &rt.state {
             return Decision::Refuse(Refusal { reason: format!("没有可用的配置：{why}"), rule: None, decided: None });
         }
-        let to = |name: &str, kind: &str, payload: &str| match rt.registry.route(name) {
+        let to = |name: &str, kind: &str, payload: &str| match rt.registry.route_keeping(name, keep) {
             Ok(resolved) => Decision::Go(Route {
                 node: resolved.node,
                 chains: resolved.chain,
@@ -429,6 +436,7 @@ impl Dispatcher {
             process: process.as_deref(),
             process_path: process_path.as_deref(),
             process_origin: process_origin.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
+            process_hidden: matches!(session.process_state, ProcessState::Denied | ProcessState::Ambiguous(_)),
         };
         let mut hit = rt.rules.lookup(&input);
         if let (None, Some(name)) = (input.ip, input.domain) {
@@ -607,6 +615,9 @@ impl Dispatcher {
             }
             Identity::Ambiguous(all) => ProcessState::Ambiguous(all.iter().map(|p| p.label()).collect()),
             Identity::Unknown => ProcessState::Unknown,
+            // The system would not let the socket tables be read: as denied
+            // as it gets, with not even a pid.
+            Identity::Unavailable => ProcessState::Denied,
         };
         true
     }
@@ -863,17 +874,15 @@ impl InboundHandler for Dispatcher {
             let moved = assoc.source().filter(|source| *source != session.source);
             let every = self.udp_reidentify_every();
             if moved.is_some() || identified_at.elapsed() >= every {
-                // A new socket must be looked for in a reading made after
-                // its packet arrived. The periodic check is satisfied by a
-                // reading from the last fifth of the period, so that many
-                // associations checking at about the same time share one.
-                let since = match moved {
-                    Some(source) => {
-                        session.source = source;
-                        Instant::now()
-                    }
-                    None => identified_at + every - every / 5,
-                };
+                // Only a reading made after this packet arrived will do,
+                // for the periodic check too: the port may have passed to
+                // another program since any earlier reading, which would
+                // still show the old owner (P5 item 07). Checks that arrive
+                // together still share one reading.
+                if let Some(source) = moved {
+                    session.source = source;
+                }
+                let since = Instant::now();
                 let before = owner(&session);
                 if !self.identify(&rt, &mut session, dst.socket_addr(), since) {
                     debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
@@ -906,7 +915,16 @@ impl InboundHandler for Dispatcher {
                 }
             };
             packet_session.target = out_target.clone();
-            let route = match self.route(&rt, &mut packet_session).await {
+            // The packet is routed afresh, so rules, reloads and selections
+            // apply to flows under way; but a flow keeps the member a
+            // load-balancing group gave it when it began (see `UdpFlow`).
+            let keep: &[String] = match flows.get(&out_target) {
+                // A flow closed from outside (the API, a group's selection
+                // or failure policy changing) starts over as a new one.
+                Some(flow) if !flow.repick && !flow.conn.is_closed() => &flow.chains,
+                _ => &[],
+            };
+            let route = match self.route_keeping(&rt, &mut packet_session, keep).await {
                 Decision::Go(route) => route,
                 Decision::Refuse(refusal) => {
                     self.report_refusal(&packet_session, &out_target, &refusal);
@@ -945,6 +963,9 @@ impl InboundHandler for Dispatcher {
                 Some(t) => (t.id, t.socket.clone(), t.alive.clone(), t.dialled),
                 None => {
                     if retry_at.get(&name).is_some_and(|t| tokio::time::Instant::now() < *t) {
+                        if let Some(flow) = flows.get_mut(&out_target) {
+                            flow.repick = true;
+                        }
                         continue;
                     }
                     let opened =
@@ -958,6 +979,11 @@ impl InboundHandler for Dispatcher {
                             };
                             warn!("[UDP] {why}");
                             retry_at.insert(name.clone(), tokio::time::Instant::now() + UDP_RETRY_AFTER);
+                            // The node the flow was kept on cannot be reached:
+                            // its next packet is balanced like a new flow's.
+                            if let Some(flow) = flows.get_mut(&out_target) {
+                                flow.repick = true;
+                            }
                             if note_failure(&out_target) {
                                 self.stats.record_unrouted(packet_session, route.chains, route.rule, route.payload, Some(association), Outcome::Failed, &why);
                             }
@@ -1011,6 +1037,7 @@ impl InboundHandler for Dispatcher {
             }
             let Some(flow) = flows.get_mut(&out_target) else { continue };
             flow.last = Instant::now();
+            flow.repick = false;
             let conn = flow.conn.clone();
 
             {
@@ -1052,6 +1079,18 @@ type Origins = Arc<Mutex<HashMap<(u64, Target), (Target, Arc<ConnGuard>)>>>;
 /// One destination of a UDP association: the route its packets take and
 /// its own entry in the connection table, so that destinations sent
 /// different ways each show their real exit and their own byte counts.
+///
+/// It is also what a UDP flow is: protocol UDP, the application's socket
+/// (the association: its source address and port, and the program found
+/// behind it) and one destination as the application addressed it. A
+/// load-balancing group chooses a member when the flow begins and the
+/// flow keeps it (`chains`, passed to [`Registry::route_keeping`]) until
+/// the flow ends: idle for [`UDP_FLOW_IDLE`], pushed out by
+/// [`UDP_FLOWS_MAX`], closed (from the API, a change of selection or
+/// failure policy of a group on its chain, a reload that closes
+/// connections), its program changing, or the association ending. A
+/// member failing its health check, or its tunnel failing to open
+/// (`repick`), makes the next packet choose again.
 struct UdpFlow {
     node: Arc<Node>,
     chains: Vec<String>,
@@ -1059,6 +1098,9 @@ struct UdpFlow {
     payload: String,
     conn: Arc<ConnGuard>,
     last: Instant,
+    /// The tunnel through the flow's node could not be opened: route the
+    /// next packet without keeping the member.
+    repick: bool,
 }
 
 impl UdpFlow {
@@ -1070,6 +1112,7 @@ impl UdpFlow {
             payload: route.payload.clone(),
             conn,
             last: Instant::now(),
+            repick: false,
         }
     }
 
@@ -1140,19 +1183,23 @@ async fn udp_replies(
                 return;
             }
         };
-        // The app must see the reply coming from the address it sent to. A
-        // proxy answers a domain target with the resolved IP, so fall back to
-        // the destination with the same port when there is exactly one.
-        let found = {
-            let map = origins.lock();
-            map.get(&(tunnel, from.clone())).cloned().or_else(|| {
-                let mut same_port = map.iter().filter(|((id, sent), _)| *id == tunnel && sent.port == from.port);
-                match (same_port.next(), same_port.next()) {
-                    (Some((_, found)), None) => Some(found.clone()),
-                    _ => None,
-                }
-            })
+        // The app must see the reply coming from the address it sent to (the
+        // fake IP under TUN, the name a SOCKS5 client gave), and its bytes
+        // count towards that destination's entry. Outbounds report a reply
+        // to a name as coming from that name (DIRECT and the protocols whose
+        // packets carry no address know it from the socket or stream it came
+        // in on; the others give each name an association of its own), so
+        // the reply is matched by exactly the destination it was sent to.
+        // Anything else is not guessed at, by port or otherwise: it goes to
+        // the app as it came and counts towards no entry.
+        let from = match from.host {
+            Host::Ip(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+                Some(v4) => Target::ip(IpAddr::V4(v4), from.port),
+                None => from,
+            },
+            _ => from,
         };
+        let found = origins.lock().get(&(tunnel, from.clone())).cloned();
         let (origin, conn) = match found {
             Some((origin, conn)) => (origin, Some(conn)),
             None => (from, None),
@@ -1986,11 +2033,14 @@ mod tests {
         name: &'static str,
         log: Arc<Mutex<Vec<(String, String)>>>,
         opened: Arc<std::sync::atomic::AtomicUsize>,
+        /// Nodes whose server is down: no new tunnel opens, open ones fail.
+        down: Arc<Mutex<Vec<&'static str>>>,
     }
 
     struct RecordTunnel {
         name: &'static str,
         log: Arc<Mutex<Vec<(String, String)>>>,
+        down: Arc<Mutex<Vec<&'static str>>>,
         tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Target)>,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, Target)>>,
     }
@@ -1998,6 +2048,9 @@ mod tests {
     #[async_trait]
     impl OutboundDatagram for RecordTunnel {
         async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+            if self.down.lock().contains(&self.name) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             self.log.lock().push((self.name.to_string(), target.to_string()));
             let mut reply = data.to_vec();
             reply.extend_from_slice(b"!");
@@ -2034,9 +2087,18 @@ mod tests {
             Echo(self.name).connect_tcp(target).await
         }
         async fn connect_udp(&self) -> io::Result<ferry_common::BoxDatagram> {
+            if self.down.lock().contains(&self.name) {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
             self.opened.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            Ok(Box::new(RecordTunnel { name: self.name, log: self.log.clone(), tx, rx: tokio::sync::Mutex::new(rx) }))
+            Ok(Box::new(RecordTunnel {
+                name: self.name,
+                log: self.log.clone(),
+                down: self.down.clone(),
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }))
         }
     }
 
@@ -2046,20 +2108,27 @@ mod tests {
     struct UdpWorld {
         log: Arc<Mutex<Vec<(String, String)>>>,
         opened: Arc<std::sync::atomic::AtomicUsize>,
+        down: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl UdpWorld {
         fn new() -> UdpWorld {
-            UdpWorld { log: Arc::default(), opened: Arc::default() }
+            UdpWorld { log: Arc::default(), opened: Arc::default(), down: Arc::default() }
         }
 
         fn runtime(&self, rules: &[&str]) -> Arc<Runtime> {
             let mut registry = Registry::default();
             for name in ["DIRECT", "node-a", "node-b"] {
-                registry.add_node(Arc::new(RecordUdp { name, log: self.log.clone(), opened: self.opened.clone() }));
+                registry.add_node(Arc::new(RecordUdp {
+                    name,
+                    log: self.log.clone(),
+                    opened: self.opened.clone(),
+                    down: self.down.clone(),
+                }));
             }
             registry.add_node(Arc::new(Echo("REJECT")));
             registry.add_group(Group::new("PROXY", GroupKind::Selector, vec!["node-a".into(), "node-b".into()]));
+            registry.add_group(Group::new("LB", GroupKind::LoadBalance, vec!["node-a".into(), "node-b".into()]));
             let lines: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
             let (rules, report) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
             assert!(report.skipped.is_empty(), "{:?}", report.skipped);
@@ -2107,11 +2176,15 @@ mod tests {
 
     impl App {
         fn open(d: &Arc<Dispatcher>, source: std::net::SocketAddr, first: Target) -> App {
+            App::open_from(d, InboundKind::Socks5, source, first)
+        }
+
+        fn open_from(d: &Arc<Dispatcher>, inbound: InboundKind, source: std::net::SocketAddr, first: Target) -> App {
             let (tx, outgoing) = tokio::sync::mpsc::unbounded_channel();
             let (incoming, rx) = tokio::sync::mpsc::unbounded_channel();
             let source_cell = Arc::new(Mutex::new(None));
             let side = AppSide { outgoing: tokio::sync::Mutex::new(outgoing), incoming, source: source_cell.clone() };
-            let session = Session::new(Network::Udp, InboundKind::Socks5, source, first);
+            let session = Session::new(Network::Udp, inbound, source, first);
             let d = d.clone();
             let task = tokio::spawn(async move { d.handle_udp(Box::new(side), session).await });
             App { tx: Some(tx), rx, source: source_cell, task }
@@ -2314,11 +2387,16 @@ mod tests {
     }
 
     /// 8.2: a port shared by two programs is ambiguous; a program rule
-    /// matches neither, both are listed.
+    /// matches neither, both are listed. P5 item 07: and the connection does
+    /// not fall through to `MATCH,DIRECT` either, since it may be either
+    /// program's: it is refused. A last rule that is not DIRECT is followed.
+    /// Where the other process cannot be looked at (a sandbox), it is
+    /// listed without a name, with the same outcome.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_port_shared_by_two_programs_matches_no_program_rule() {
-        use crate::process::tests::{reuseport_udp, Holder, OtherProgram};
+        use crate::process::tests::{reuseport_udp, sees_other_processes, Holder, OtherProgram};
+        let sees = sees_other_processes();
         let me = std::env::current_exe().unwrap();
         let name = me.file_name().unwrap().to_str().unwrap().to_string();
         let world = UdpWorld::new();
@@ -2329,17 +2407,27 @@ mod tests {
         let other = OtherProgram::new();
         let holder = Holder::start(&other.0, at);
         let mut app = App::open(&d, at, Target::from_host_port("9.9.9.9", 53));
-        app.ask("9.9.9.9:53", b"1").await.unwrap();
-        assert_eq!(world.sent()[0].0, "DIRECT", "neither program's rule matched a guess");
-        let row = d.stats.snapshot().remove(0);
+        assert_eq!(app.ask("9.9.9.9:53", b"1").await, None);
+        assert!(world.sent().is_empty(), "neither program's rule matched a guess, and it did not leave by DIRECT");
+        let row = d.stats.recent().remove(0);
+        assert_eq!((row.chains[0].as_str(), row.rule.as_str()), (crate::rules::PROGRAM_HOLD_TARGET, "PROCESS-NAME"));
         match &row.session.process_state {
             ProcessState::Ambiguous(all) => {
                 assert_eq!(all.len(), 2, "{all:?}");
-                assert!(all.iter().any(|c| c.starts_with(&name)) && all.iter().any(|c| c.starts_with("ferry-other-program")), "{all:?}");
+                assert!(all.iter().any(|c| c.starts_with(&name)), "{all:?}");
+                let other = if sees { "ferry-other-program (" } else { "? (" };
+                assert!(all.iter().any(|c| c.starts_with(other)), "others visible: {sees}: {all:?}");
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(row.session.process, None);
+        app.close().await;
+
+        // The same, with a last rule that does not go out directly.
+        let d = world.dispatcher(&[&format!("PROCESS-NAME,{name},node-a"), "MATCH,node-b"]);
+        let mut app = App::open(&d, at, Target::from_host_port("9.9.9.9", 53));
+        app.ask("9.9.9.9:53", b"2").await.unwrap();
+        assert_eq!(world.sent()[0].0, "node-b");
         app.close().await;
         drop(holder);
     }
@@ -2349,11 +2437,14 @@ mod tests {
     /// port). The association's next packets follow the new owner's rule
     /// once it is looked up again, never the old owner's. (A TCP connection
     /// is looked up when it arrives; see the test above for a port nobody
-    /// owns.)
+    /// owns.) P5 item 07: where the new owner cannot be looked at (a
+    /// sandbox), it is reported as denied with its pid, and its packets are
+    /// refused rather than given to the old owner's rule or to DIRECT.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_port_taken_over_by_another_program_does_not_keep_the_old_attribution() {
-        use crate::process::tests::{Holder, OtherProgram};
+        use crate::process::tests::{sees_other_processes, Holder, OtherProgram};
+        let sees = sees_other_processes();
         let me = std::env::current_exe().unwrap();
         let name = me.file_name().unwrap().to_str().unwrap().to_string();
         let world = UdpWorld::new();
@@ -2370,21 +2461,32 @@ mod tests {
         drop(mine);
         let other = OtherProgram::new();
         let holder = Holder::start(&other.0, at);
-        // A reading of the socket table may be shared by lookups made
-        // close together (11.4); one begun while the port was free answers
-        // "nobody" for one round. Never the old owner, and the next round
-        // sees the new one.
+        // The re-check uses a reading made after the packet arrived (P5
+        // item 07; it used to accept one from the last fifth of the
+        // period, which could predate the change of hands), so the very
+        // first round already sees the new owner.
+        // What a packet was given: the node it went out by, or "refused".
+        let exit = |sent: Vec<(String, String)>| sent.first().map_or("refused".to_string(), |(node, _)| node.clone());
         tokio::time::sleep(Duration::from_millis(150)).await;
-        app.ask("9.9.9.9:53", b"2").await.unwrap();
-        let first = world.sent()[0].0.clone();
-        assert!(first == "node-b" || first == "DIRECT", "never the old owner's node-a: {first}");
+        app.ask("9.9.9.9:53", b"2").await;
+        let first = exit(world.sent());
+        let new_owner = if sees { "node-b" } else { "refused" };
+        assert_eq!(first, new_owner, "never the old owner's node-a, nor nobody's DIRECT");
         tokio::time::sleep(Duration::from_millis(150)).await;
-        app.ask("9.9.9.9:53", b"2").await.unwrap();
-        assert_eq!(world.sent()[0].0, "node-b", "the new owner's rule");
-        let row = d.stats.snapshot().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
-        assert_eq!(row.session.process.as_deref(), Some("ferry-other-program"));
-        assert_eq!(row.session.process_pid, Some(holder.pid));
-        assert_eq!(row.chains[0], "node-b");
+        app.ask("9.9.9.9:53", b"2").await;
+        assert_eq!(exit(world.sent()), new_owner, "the new owner's rule (others visible: {sees})");
+        if sees {
+            let row = d.stats.snapshot().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
+            assert_eq!(row.session.process.as_deref(), Some("ferry-other-program"));
+            assert_eq!(row.session.process_pid, Some(holder.pid));
+            assert_eq!(row.chains[0], "node-b");
+        } else {
+            // The refused packet: the new owner's pid, nothing named.
+            let row = d.stats.recent().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
+            assert_eq!(row.chains[0], crate::rules::PROGRAM_HOLD_TARGET);
+            assert_eq!((row.session.process.as_deref(), row.session.process_pid), (None, Some(holder.pid)));
+            assert_eq!(row.session.process_state, ProcessState::Denied);
+        }
 
         // And when it lets the port go too: nobody's, so no program rule.
         drop(holder);
@@ -2397,6 +2499,45 @@ mod tests {
         let row = d.stats.snapshot().into_iter().find(|c| c.session.network == Network::Udp).unwrap();
         assert_eq!((row.session.process.as_deref(), &row.session.process_state), (None, &ProcessState::Unknown));
         app.close().await;
+    }
+
+    /// P5 item 07: the periodic re-check of an association does not take
+    /// its answer from a reading of the socket table made before the packet
+    /// that triggers it. Here a reading is made (by any other lookup) while
+    /// this program still holds the port, late in the period; the port then
+    /// passes to another program, whose packet follows. That reading still
+    /// shows the old owner, so using it would send the new owner's packet
+    /// by the old owner's rule.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_reading_from_before_a_takeover_is_not_used_for_the_new_owners_packets() {
+        use crate::process::tests::{sees_other_processes, Holder, OtherProgram};
+        let sees = sees_other_processes();
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_str().unwrap().to_string();
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&[&format!("PROCESS-NAME,{name},node-a"), "PROCESS-NAME,ferry-other-program,node-b", "MATCH,DIRECT"]);
+        d.set_udp_reidentify_every(Duration::from_millis(1000));
+
+        let mine = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = mine.local_addr().unwrap();
+        let mut app = App::open(&d, at, Target::from_host_port("9.9.9.9", 53));
+        app.ask("9.9.9.9:53", b"1").await.unwrap();
+        assert_eq!(world.sent()[0].0, "node-a");
+
+        // Late in the period some other lookup reads the table.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let query = Query { network: Network::Udp, local: at, remote: None };
+        assert!(matches!(crate::process::identify_since(&query, Instant::now()), Identity::Found(p) if p.pid == std::process::id()));
+        drop(mine);
+        let other = OtherProgram::new();
+        let holder = Holder::start(&other.0, at);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        app.ask("9.9.9.9:53", b"2").await;
+        let exit = world.sent().first().map_or("refused".to_string(), |(node, _)| node.clone());
+        assert_eq!(exit, if sees { "node-b" } else { "refused" }, "the new owner's packet (others visible: {sees})");
+        app.close().await;
+        drop(holder);
     }
 
     /// A listener's own proxy: every mode, past every rule, and nowhere
@@ -2427,5 +2568,343 @@ mod tests {
         let before = d.refused();
         assert_eq!(through("NOWHERE", Target::domain("other.test", 80)).await, "");
         assert_eq!(d.refused(), before + 1, "refused, not sent direct");
+    }
+
+    // ------------------------------- P5 08: load balancing chooses per flow
+
+    /// The nodes the packets to `to` left through, in order.
+    fn exits_to(sent: &[(String, String)], to: &str) -> Vec<String> {
+        sent.iter().filter(|(_, t)| t == to).map(|(node, _)| node.clone()).collect()
+    }
+
+    /// P5 08: a load-balancing group chooses when a UDP flow (one socket,
+    /// one destination) begins; the flow's later packets keep that exit.
+    /// Another destination of the same socket is a flow of its own. TCP
+    /// connections are still balanced one by one.
+    #[tokio::test]
+    async fn a_udp_flow_keeps_the_exit_load_balancing_gave_it() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["DST-PORT,443,LB", "MATCH,DIRECT"]);
+        let mut app = App::open(&d, "127.0.0.1:40101".parse().unwrap(), Target::from_host_port("9.9.9.9", 443));
+        for i in 0..6u8 {
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+        }
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-a"; 6], "one flow, one exit");
+
+        for i in 0..6u8 {
+            app.ask("1.1.1.1:443", &[i]).await.unwrap();
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+        }
+        let sent = world.sent();
+        assert_eq!(exits_to(&sent, "1.1.1.1:443"), ["node-b"; 6], "the second flow got the next member");
+        assert_eq!(exits_to(&sent, "9.9.9.9:443"), ["node-a"; 6]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            table(&d),
+            [("1.1.1.1:443".to_string(), "node-b".to_string(), 6, 12), ("9.9.9.9:443".to_string(), "node-a".to_string(), 12, 24)],
+            "one row per flow with all its bytes"
+        );
+
+        // Two flows were balanced, so the group is at its first member again.
+        assert_eq!(talk(&d, Target::from_host_port("9.9.9.9", 443)).await, "node-a|9.9.9.9:443|ping");
+        assert_eq!(talk(&d, Target::from_host_port("9.9.9.9", 443)).await, "node-b|9.9.9.9:443|ping");
+        app.close().await;
+    }
+
+    /// P5 08: a rule change or a reload that still leads the flow to the
+    /// same group keeps its exit. A member that fails its health check, or
+    /// whose tunnel cannot be reopened, loses the flow to another member,
+    /// where the flow then stays, also once the first one works again.
+    #[tokio::test]
+    async fn a_pinned_udp_flow_survives_reloads_and_leaves_a_failed_node() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["DST-PORT,443,LB", "MATCH,DIRECT"]);
+        let mut other = App::open(&d, "127.0.0.1:40102".parse().unwrap(), Target::from_host_port("8.8.8.8", 443));
+        other.ask("8.8.8.8:443", b"x").await.unwrap();
+        let mut app = App::open(&d, "127.0.0.1:40103".parse().unwrap(), Target::from_host_port("9.9.9.9", 443));
+        app.ask("9.9.9.9:443", b"1").await.unwrap();
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-b"]);
+
+        // Another rule, then a reload (new nodes, the group's turn back at
+        // its first member): both still lead to LB.
+        d.runtime.store(world.runtime(&["IP-CIDR,9.9.9.9/32,LB", "MATCH,DIRECT"]));
+        app.ask("9.9.9.9:443", b"2").await.unwrap();
+        app.ask("9.9.9.9:443", b"3").await.unwrap();
+        d.runtime.store(world.runtime(&["IP-CIDR,9.9.9.9/32,LB", "MATCH,DIRECT"]));
+        app.ask("9.9.9.9:443", b"4").await.unwrap();
+        app.ask("9.9.9.9:443", b"5").await.unwrap();
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-b"; 4]);
+
+        // node-b fails its health check: the flow moves, and stays moved.
+        let node_b = d.runtime.load().registry.node("node-b").unwrap().clone();
+        node_b.record(0);
+        for i in 0..3u8 {
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+        }
+        node_b.record(80);
+        for i in 0..3u8 {
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+        }
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-a"; 6]);
+
+        // node-a's server goes away with no health check noticing: packets
+        // are lost until the flow is moved, then all arrive.
+        world.down.lock().push("node-a");
+        let mut lost = 0;
+        while app.ask("9.9.9.9:443", b"?").await.is_none() {
+            lost += 1;
+            assert!(lost <= 4, "the flow should have left node-a");
+        }
+        world.down.lock().clear();
+        for i in 0..5u8 {
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+        }
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-b"; 6]);
+        let rows = table(&d);
+        assert_eq!(rows.iter().filter(|r| r.0 == "9.9.9.9:443").count(), 1, "{rows:?}");
+        other.close().await;
+        app.close().await;
+    }
+
+    /// P5 08: many sockets at once, each one flow through LB: every flow
+    /// stays on one member, and the group alternates per flow, so with no
+    /// packet moving it on the members get exactly half each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_udp_flows_are_balanced_by_flow_not_by_packet() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["DST-PORT,443,LB", "MATCH,DIRECT"]);
+        let mut tasks = Vec::new();
+        for i in 0..64u16 {
+            let d = d.clone();
+            tasks.push(tokio::spawn(async move {
+                let to = format!("10.0.0.{i}:443");
+                let source = format!("127.0.0.1:{}", 41000 + i).parse().unwrap();
+                let mut app = App::open(&d, source, Target::from_host_port_str(&to));
+                for j in 0..20u8 {
+                    app.ask(&to, &[j]).await.expect("every packet is answered");
+                }
+                app.close().await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let sent = world.sent();
+        assert_eq!(sent.len(), 64 * 20);
+        let mut exit_of: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        for (node, to) in &sent {
+            exit_of.entry(to.clone()).or_default().insert(node.clone());
+        }
+        assert_eq!(exit_of.len(), 64);
+        assert!(exit_of.values().all(|nodes| nodes.len() == 1), "a flow switched exits");
+        let on_a = exit_of.values().filter(|nodes| nodes.contains("node-a")).count();
+        assert_eq!((on_a, 64 - on_a), (32, 32));
+        assert_eq!(d.stats.count(), 0);
+    }
+
+    /// P5 08: a long-lived flow, looked up again every few milliseconds,
+    /// keeps its exit and its one row.
+    #[tokio::test]
+    async fn a_long_lived_udp_flow_keeps_its_exit_across_reidentification() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["DST-PORT,443,LB", "MATCH,DIRECT"]);
+        d.set_udp_reidentify_every(Duration::from_millis(10));
+        let mut app = App::open(&d, "127.0.0.1:40104".parse().unwrap(), Target::from_host_port("9.9.9.9", 443));
+        for i in 0..40u8 {
+            app.ask("9.9.9.9:443", &[i]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(exits_to(&world.sent(), "9.9.9.9:443"), ["node-a"; 40]);
+        assert_eq!(table(&d), [("9.9.9.9:443".to_string(), "node-a".to_string(), 40, 80)]);
+        app.close().await;
+    }
+
+    // ------------------------------- P5 09: who a UDP reply comes from
+
+    /// Fake IPs 198.18.0.1 and .2 for a.test and b.test.
+    struct TwoFakes;
+    impl FakeIp for TwoFakes {
+        fn is_fake_ip(&self, ip: IpAddr) -> bool {
+            matches!(ip, IpAddr::V4(a) if a.octets()[..2] == [198, 18])
+        }
+        fn fake_to_domain(&self, ip: IpAddr) -> Option<String> {
+            match ip.to_string().as_str() {
+                "198.18.0.1" => Some("a.test".into()),
+                "198.18.0.2" => Some("b.test".into()),
+                _ => None,
+            }
+        }
+    }
+
+    /// A UDP outbound that, like a protocol that cannot tell names apart,
+    /// reports every reply to a name as coming from 10.0.0.1, the address
+    /// all names resolve to. A packet starting with `slow` is answered late.
+    struct OneAddress;
+
+    struct OneAddressTunnel {
+        tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Target)>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, Target)>>,
+    }
+
+    #[async_trait]
+    impl OutboundDatagram for OneAddressTunnel {
+        async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
+            let from = match target.host {
+                Host::Domain(_) => Target::from_host_port("10.0.0.1", target.port),
+                Host::Ip(_) => target.clone(),
+            };
+            let (tx, reply) = (self.tx.clone(), data.to_vec());
+            let late = data.starts_with(b"slow");
+            tokio::spawn(async move {
+                if late {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let _ = tx.send((reply, from));
+            });
+            Ok(())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Target)> {
+            match self.rx.lock().await.recv().await {
+                Some((data, from)) => {
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok((data.len(), from))
+                }
+                None => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Outbound for OneAddress {
+        fn name(&self) -> &str {
+            "node-x"
+        }
+        fn kind(&self) -> &'static str {
+            "Socks5"
+        }
+        fn supports_udp(&self) -> bool {
+            true
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        async fn connect_udp(&self) -> io::Result<ferry_common::BoxDatagram> {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Ok(Box::new(OneAddressTunnel { tx, rx: tokio::sync::Mutex::new(rx) }))
+        }
+    }
+
+    fn one_address_runtime() -> Arc<Runtime> {
+        let mut registry = Registry::default();
+        registry.add_node(Arc::new(OneAddress));
+        registry.add_node(Arc::new(Echo("REJECT")));
+        let lines = ["MATCH,node-x".to_string()];
+        let (rules, report) = RuleEngine::build(&lines, &HashMap::new(), None, |t| registry.contains(t));
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        Arc::new(Runtime { registry, rules, custom_rules: 0, state: RuntimeState::Profile })
+    }
+
+    /// P5 09: a reply the outbound reports from an address that is not one
+    /// the association sent to is not pinned on a destination that merely
+    /// has the same port. Before, a late reply to a.test, whose entry had
+    /// been closed, reached the application as coming from b.test and was
+    /// counted on b.test's entry.
+    #[tokio::test]
+    async fn a_udp_reply_is_never_matched_to_a_destination_by_its_port() {
+        let d = Arc::new(Dispatcher::new(
+            Names { resolver: Arc::new(SystemResolver), fake: Some(Arc::new(TwoFakes)) },
+            Arc::new(Stats::default()),
+        ));
+        d.runtime.store(one_address_runtime());
+        let mut app = App::open_from(&d, InboundKind::Tun, "127.0.0.1:40201".parse().unwrap(), Target::from_host_port("198.18.0.1", 443));
+        app.tx.as_ref().unwrap().send((bytes::Bytes::from_static(b"slow-a"), Target::from_host_port("198.18.0.1", 443))).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // a.test's entry is closed (from the API) before its reply is in.
+        let id = d.stats.snapshot().iter().find(|c| c.session.target.to_string() == "a.test:443").unwrap().id;
+        assert!(d.stats.close(&id));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (reply, from) = app.ask("198.18.0.2:443", b"b").await.unwrap();
+        assert_eq!(reply, b"b");
+        assert_eq!(from.to_string(), "10.0.0.1:443", "no reply to a name reported as the name: none is guessed");
+        let (reply, from) = tokio::time::timeout(Duration::from_secs(1), app.rx.recv()).await.unwrap().unwrap();
+        assert_eq!(reply, b"slow-a");
+        assert_ne!(from.to_string(), "198.18.0.2:443", "a.test's late reply is not b.test's");
+        assert_eq!(from.to_string(), "10.0.0.1:443");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rows = table(&d);
+        assert_eq!(rows, [("b.test:443".to_string(), "node-x".to_string(), 1, 0)], "nothing counted on b.test that was not its own");
+        app.close().await;
+    }
+
+    /// A resolver for the DIRECT outbound: `.test` names are 127.0.0.1.
+    #[cfg(feature = "full")]
+    struct TestNames;
+
+    #[cfg(feature = "full")]
+    #[async_trait]
+    impl Resolver for TestNames {
+        async fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+            match host.ends_with(".test") {
+                true => Ok(vec![[127, 0, 0, 1].into()]),
+                false => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+
+    /// P5 09, the whole path through the real DIRECT outbound to a loopback
+    /// echo server: two names that resolve to the same address, and that
+    /// address itself, all on one port and one application socket. Every
+    /// reply reaches the application from where it was sent (the fake IP
+    /// under TUN, the name for a SOCKS5 client) and counts towards its own
+    /// entry.
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn udp_replies_from_one_address_for_two_names_keep_their_names() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        let mut registry = Registry::default();
+        let dialer = ferry_common::Dialer::new(Arc::new(TestNames));
+        registry.add_node(Arc::new(ferry_proxy::Direct::new(dialer)));
+        registry.add_node(Arc::new(ferry_proxy::Reject::new()));
+        let (rules, _) = RuleEngine::build(&["MATCH,DIRECT".to_string()], &HashMap::new(), None, |t| registry.contains(t));
+        let d = Arc::new(Dispatcher::new(
+            Names { resolver: Arc::new(TestNames), fake: Some(Arc::new(TwoFakes)) },
+            Arc::new(Stats::default()),
+        ));
+        d.runtime.store(Arc::new(Runtime { registry, rules, custom_rules: 0, state: RuntimeState::Profile }));
+
+        let cases = [
+            (InboundKind::Tun, ["198.18.0.1", "198.18.0.2", "127.0.0.1"]),
+            (InboundKind::Socks5, ["a.test", "b.test", "127.0.0.1"]),
+        ];
+        for (inbound, hosts) in cases {
+            let to: Vec<String> = hosts.iter().map(|h| format!("{h}:{port}")).collect();
+            let mut app = App::open_from(&d, inbound, "127.0.0.1:40202".parse().unwrap(), Target::from_host_port_str(&to[0]));
+            for round in 0..3u8 {
+                for (i, to) in to.iter().enumerate() {
+                    app.tx.as_ref().unwrap().send((bytes::Bytes::copy_from_slice(&[i as u8, round]), Target::from_host_port_str(to))).unwrap();
+                }
+                for _ in 0..to.len() {
+                    let (reply, from) = tokio::time::timeout(Duration::from_secs(2), app.rx.recv()).await.unwrap().unwrap();
+                    assert_eq!(reply[1], round);
+                    assert_eq!(from.to_string(), to[reply[0] as usize], "{inbound:?}: the reply to {} came from {from}", to[reply[0] as usize]);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let rows = table(&d);
+            let want: Vec<(String, String, u64, u64)> = {
+                let mut w: Vec<_> = ["a.test", "b.test", "127.0.0.1"].iter().map(|h| (format!("{h}:{port}"), "DIRECT".to_string(), 6, 6)).collect();
+                w.sort();
+                w
+            };
+            assert_eq!(rows, want, "{inbound:?}: each destination counts its own bytes");
+            app.close().await;
+        }
     }
 }

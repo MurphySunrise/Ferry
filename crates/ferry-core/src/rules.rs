@@ -54,6 +54,15 @@
 //! true; otherwise undecided wins over true/false. An undecided rule is
 //! passed over like one that does not match.
 //!
+//! That is for a connection with no program behind it as far as the
+//! kernel's tables go (nothing fits: a machine on the LAN, a socket that is
+//! gone). When a program is there but could not be named
+//! ([`MatchInput::process_hidden`]: the system would not say, or sockets
+//! of several programs fit), the program condition is *pending* instead,
+//! as described next, with its own refusal ([`PROGRAM_HOLD_TARGET`]): a
+//! `PROCESS-NAME,x,PROXY` in front of `MATCH,DIRECT` does not let a
+//! connection that may be x's leave by DIRECT (P5 item 07).
+//!
 //! The values combine as: `AND` is false if any part is false, else the
 //! "most unknown" of its parts (true < undecided < pending < needs-IP);
 //! `OR` is true if any part is true, else the most unknown; `NOT` swaps
@@ -132,6 +141,12 @@ pub const HOLD_TARGET: &str = "（规则数据未就绪）";
 /// the DIRECT rule that would decide it might have sent it elsewhere. The
 /// loader registers it as a refusal.
 pub const UNREADABLE_TARGET: &str = "（有规则读不懂）";
+
+/// The policy a connection is sent to when a program rule before the DIRECT
+/// rule that would decide it could not be evaluated because the program
+/// behind the connection could not be named for certain. The loader
+/// registers it as a refusal.
+pub const PROGRAM_HOLD_TARGET: &str = "（无法确定程序）";
 
 // ---------------------------------------------------------------- domain set
 
@@ -666,7 +681,20 @@ impl Matcher {
 
     /// Whether the condition can be pending (see the module documentation).
     fn may_pend(&self) -> bool {
-        matches!(self, Matcher::RuleSet(_) | Matcher::GeoSitePending | Matcher::Unreadable)
+        matches!(self, Matcher::RuleSet(_) | Matcher::GeoSitePending | Matcher::Unreadable) || self.is_program()
+    }
+
+    /// A program condition (PROCESS-NAME, -PATH and their forms).
+    fn is_program(&self) -> bool {
+        matches!(
+            self,
+            Matcher::ProcessName(_)
+                | Matcher::ProcessPath(_)
+                | Matcher::ProcessNameRegex(_)
+                | Matcher::ProcessPathRegex(_)
+                | Matcher::ProcessNameWildcard(_)
+                | Matcher::ProcessPathWildcard(_)
+        )
     }
 
     fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
@@ -804,9 +832,12 @@ fn eval_leaf(m: &Matcher, no_resolve: bool, input: &MatchInput<'_>, view: Visibl
         return Tri::Yes;
     }
     // A program rule that did not match only says "no" when the program is
-    // known; the router names a program only when it is certain.
+    // known; the router names a program only when it is certain. When a
+    // program is there but could not be named, the rule may well have
+    // matched: pending, so that the connection does not fall through to
+    // DIRECT in its place.
     if m.program_unknown(input) {
-        return Tri::Undecided;
+        return if input.process_hidden { Tri::Pending } else { Tri::Undecided };
     }
     // Not known yet, but the router can find out: ask instead of saying no.
     if m.needs_ip() && !no_resolve && view.ip.is_none() && input.domain.is_some() {
@@ -1045,6 +1076,12 @@ pub struct MatchInput<'a> {
     pub process_path: Option<&'a str>,
     /// Name and path of the program it was opened by or for, when different.
     pub process_origin: Option<(&'a str, &'a str)>,
+    /// A program on this machine is behind the connection but could not be
+    /// named for certain: the system would not say (another user's process
+    /// without root, a sandbox, socket tables that cannot be read), or
+    /// sockets of several programs fit. A program condition that this
+    /// leaves open is pending, not undecided (see the module documentation).
+    pub process_hidden: bool,
 }
 
 impl<'a> MatchInput<'a> {
@@ -1464,10 +1501,19 @@ impl RuleEngine {
                 continue;
             }
             let unreadable = matches!(engine.rules[i].cond, Cond::Leaf { m: Matcher::Unreadable, .. });
+            // Pending only for want of the program, never for rule data.
+            let program = !engine.rules[i].cond.any_leaf(&|m, _| m.may_pend() && !m.is_program());
+            let target = if unreadable {
+                UNREADABLE_TARGET
+            } else if program {
+                PROGRAM_HOLD_TARGET
+            } else {
+                HOLD_TARGET
+            };
             let hold = Rule {
                 kind: engine.rules[i].kind.clone(),
                 payload: engine.rules[i].payload.clone(),
-                target: Arc::from(if unreadable { UNREADABLE_TARGET } else { HOLD_TARGET }),
+                target: Arc::from(target),
                 cond: Cond::Leaf { m: Matcher::Match, no_resolve: false },
                 sub: None,
                 hold: NONE,
@@ -1511,7 +1557,7 @@ impl RuleEngine {
 
     /// Any rule a [`Found`] names: one of [`rules`], a rule of a sub-rule
     /// list, or a refusal standing in for a pending rule (its target is
-    /// [`HOLD_TARGET`] or [`UNREADABLE_TARGET`], its kind and payload those
+    /// [`HOLD_TARGET`], [`PROGRAM_HOLD_TARGET`] or [`UNREADABLE_TARGET`], its kind and payload those
     /// of the pending rule).
     ///
     /// [`rules`]: RuleEngine::rules
@@ -1542,7 +1588,7 @@ impl RuleEngine {
     /// Every policy a rule (or a sub-rule) can send a connection to.
     pub fn targets(&self) -> Vec<&str> {
         let mut t: Vec<&str> = self.rules.iter().filter(|r| r.sub.is_none()).map(|r| &*r.target).collect();
-        t.retain(|t| *t != HOLD_TARGET);
+        t.retain(|t| *t != HOLD_TARGET && *t != PROGRAM_HOLD_TARGET);
         t.sort_unstable();
         t.dedup();
         t

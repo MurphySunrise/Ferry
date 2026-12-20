@@ -132,6 +132,11 @@
 //! longer known; their states expire by themselves once their programs stop
 //! sending.
 //!
+//! Removal is done step by step (anchor, states, reference, record), and
+//! what it came to is a [`Cleanup`], not a yes or no. What a step could not
+//! remove stays in the record, so that the next attempt does only what is
+//! left; see [`clear_with`] for which pfctl answers count as "already gone".
+//!
 //! A crash leaves rules and record in place, pointing at a TUN device that
 //! is gone. What pf does with a packet it is told to route to a missing
 //! interface could not be tried when this was written (it needs root): most
@@ -1057,30 +1062,208 @@ fn live_record(state_dir: &Path, boot: &str, discard: bool) -> io::Result<Option
     Ok(None)
 }
 
+/// What is still in pf (or on disk) after a removal that did not finish.
+/// The record in the state directory lists the same, so that the next
+/// attempt does only what is left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Leftover {
+    /// The anchor may still hold rules: emptying it failed.
+    pub rules: bool,
+    /// Ferry's pf enable reference, not released yet.
+    pub token: Option<String>,
+    /// (source, destination) of steered flows whose states were not killed.
+    pub flows: Vec<(Ipv4Addr, Ipv4Addr)>,
+    /// The record itself could not be read, updated or removed.
+    pub record: bool,
+}
+
+impl Leftover {
+    fn of(state: &StrictState, rules: bool) -> Self {
+        Self { rules, token: state.token.clone(), flows: state.flows.clone(), record: false }
+    }
+
+    /// The commands that take out by hand what is left, as text for the
+    /// user (they need root). Only Ferry's anchor, its own reference and the
+    /// recorded host pairs are named.
+    pub fn commands(&self) -> Vec<String> {
+        let mut commands = Vec::new();
+        if self.rules {
+            commands.push(format!("sudo {PFCTL} -a {ANCHOR} -F all"));
+        }
+        for (source, destination) in &self.flows {
+            commands.push(format!("sudo {PFCTL} -k {source} -k {destination}"));
+        }
+        if let Some(token) = &self.token {
+            commands.push(format!("sudo {PFCTL} -X {token}"));
+        }
+        commands
+    }
+}
+
+impl fmt::Display for Leftover {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if self.rules {
+            parts.push(format!("the rules in {ANCHOR}"));
+        }
+        if let Some(token) = &self.token {
+            parts.push(format!("the pf enable reference {token}"));
+        }
+        if !self.flows.is_empty() {
+            parts.push(format!("the states of {} steered flows", self.flows.len()));
+        }
+        if self.record {
+            parts.push(format!("the record {STRICT_FILE}"));
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+/// What removing strict mode from pf came to; see [`strict_clear`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    /// There was nothing to remove: no record from this boot, no rules in
+    /// the anchor.
+    Nothing,
+    /// Everything is gone. `already_gone` names what pf had dropped before
+    /// it was asked to (a reference released by somebody's `pfctl -d`).
+    Done { already_gone: Vec<String> },
+    /// Some of it is gone; `left` is not, and the record says so.
+    Partial { left: Leftover, why: String },
+    /// Nothing was removed; the record stays.
+    Failed { left: Leftover, why: String },
+}
+
+impl Cleanup {
+    /// Nothing of strict mode is left in pf: there was nothing, or all of
+    /// it was removed.
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Cleanup::Nothing | Cleanup::Done { .. })
+    }
+
+    /// What is left, if the removal did not finish.
+    pub fn left(&self) -> Option<&Leftover> {
+        match self {
+            Cleanup::Partial { left, .. } | Cleanup::Failed { left, .. } => Some(left),
+            _ => None,
+        }
+    }
+
+    /// `Ok(whether anything was removed)` if nothing is left, otherwise an
+    /// error that says what is.
+    pub fn into_result(self) -> io::Result<bool> {
+        match self {
+            Cleanup::Nothing => Ok(false),
+            Cleanup::Done { .. } => Ok(true),
+            unfinished => Err(io::Error::other(unfinished.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for Cleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (left, why, what) = match self {
+            Cleanup::Nothing => return f.write_str("there were no strict mode rules to remove"),
+            Cleanup::Done { already_gone } if already_gone.is_empty() => {
+                return f.write_str("the strict mode rules were removed")
+            }
+            Cleanup::Done { already_gone } => {
+                return write!(f, "the strict mode rules were removed ({} was gone already)", already_gone.join(", "))
+            }
+            Cleanup::Partial { left, why } => (left, why, "only partly removed"),
+            Cleanup::Failed { left, why } => (left, why, "not removed"),
+        };
+        write!(f, "the strict mode rules were {what}: {why}; still left: {left}")?;
+        let commands = left.commands();
+        if !commands.is_empty() {
+            write!(f, "; to remove it by hand: {}", commands.join("; "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `-X <token>` failed because pf no longer holds the reference
+/// (somebody ran `pfctl -d`, which drops every reference), rather than
+/// because pfctl could not do its work. pfctl's own words for an unknown
+/// reference count, and so does pf being off: a disabled pf holds no
+/// reference of ours. Anything else, an answer that cannot be had included,
+/// is a failure.
+fn reference_gone(runner: &dyn CommandRunner, error: &io::Error) -> bool {
+    let text = error.to_string();
+    let unknown = ["DIOCSTOPREF: Invalid argument", "DIOCSTOPREF: No such file or directory", "pf not enabled"];
+    if unknown.iter().any(|words| text.contains(words)) {
+        return true;
+    }
+    runner.run(PFCTL, &["-s", "info"]).is_ok_and(|info| parse_enabled(&info) == Some(false))
+}
+
 /// Removes the strict rules for good, kills the states of the flows they
-/// steered, releases the pf reference and deletes the record. Returns
-/// whether there was anything to remove: a record from this boot, or rules
-/// in the anchor (the record may have been lost). `flows` are steered flows
-/// the caller knows of besides the ones in the record.
+/// steered, releases the pf reference and deletes the record, in that
+/// order. `flows` are steered flows the caller knows of besides the ones in
+/// the record.
 ///
-/// On an error the record stays, so the attempt can be repeated.
+/// Each step that fails leaves what it was to remove on record, and the
+/// steps after it still run, except after the anchor could not be emptied:
+/// then nothing else is touched (the rules would only make new states, and
+/// pf should stay referenced while they are there). What has been done is
+/// written to the record as it goes (after the kills, after the release), so
+/// that a later attempt, also after a crash in between, neither kills
+/// states again nor releases a reference twice.
 pub(crate) fn clear_with(
     runner: &dyn CommandRunner,
     state_dir: &Path,
     boot: &str,
     flows: &[(Ipv4Addr, Ipv4Addr)],
-) -> io::Result<bool> {
-    let record = live_record(state_dir, boot, false)?;
+) -> Cleanup {
+    let path = state_dir.join(STRICT_FILE);
+    let record = match live_record(state_dir, boot, false) {
+        Ok(record) => record,
+        Err(e) => {
+            return Cleanup::Failed {
+                left: Leftover { rules: true, record: true, ..Leftover::default() },
+                why: format!("the record {} could not be read: {e}", path.display()),
+            };
+        }
+    };
     // Fails without root; then the record alone decides.
     let has_rules = runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !normal_rules(&rules).is_empty());
     if record.is_none() && !has_rules {
         // At most a stale or unusable file is left; tidy it away.
         let _ = live_record(state_dir, boot, true);
-        return Ok(false);
+        return Cleanup::Nothing;
     }
+    let on_record = record.is_some();
+    let mut state = record.unwrap_or_else(|| StrictState {
+        anchor: ANCHOR.to_string(),
+        boot: boot.to_string(),
+        ..StrictState::default()
+    });
+    let mut pairs: BTreeSet<(Ipv4Addr, Ipv4Addr)> = state.flows.iter().copied().collect();
+    pairs.extend(flows.iter().copied());
+    if pairs.len() > 2 * MAX_FLOWS {
+        state.flows_lost = true;
+    }
+    state.flows = pairs.into_iter().take(2 * MAX_FLOWS).collect();
+    if state.flows_lost {
+        tracing::warn!(
+            "more than {MAX_FLOWS} flows were steered; the states of the oldest are not known and expire by themselves"
+        );
+    }
+    let save = |state: &StrictState| sys::write_state(&path, state);
+
     // Rules and table of this anchor only; everybody else's rules are not
     // touched, and neither are the states.
-    runner.run(PFCTL, &["-a", ANCHOR, "-F", "all"])?;
+    if let Err(e) = runner.run(PFCTL, &["-a", ANCHOR, "-F", "all"]) {
+        let mut left = Leftover::of(&state, true);
+        let mut why = format!("emptying the anchor failed: {e}");
+        // The record has to list what the caller knew besides it.
+        if (!on_record || !flows.is_empty()) && save(&state).is_err() {
+            left.record = true;
+            why.push_str("; the record could not be written either");
+        }
+        return Cleanup::Failed { left, why };
+    }
+    let mut errors = Vec::new();
 
     // A state made by a route-to rule carries the route-to with it. A
     // program that keeps sending on its socket (a WebRTC call) keeps that
@@ -1096,51 +1279,78 @@ pub(crate) fn clear_with(
     // keep a state for another connection between the same two hosts, it
     // goes too; its packets are then judged by the rules again, which lets
     // them through unless that ruleset only passes opening packets, in which
-    // case that one connection has to be made again.
-    let mut pairs: BTreeSet<(Ipv4Addr, Ipv4Addr)> = flows.iter().copied().collect();
-    if let Some(record) = &record {
-        pairs.extend(record.flows.iter().copied());
-        if record.flows_lost {
-            tracing::warn!(
-                "more than {MAX_FLOWS} flows were steered; the states of the oldest are not known and expire by \
-                 themselves"
-            );
+    // case that one connection has to be made again. A pair whose states are
+    // gone already is no error: pfctl kills nothing and says so.
+    if !state.flows.is_empty() {
+        let mut failed = Vec::new();
+        let mut first = None;
+        for (source, destination) in std::mem::take(&mut state.flows) {
+            if let Err(e) = runner.run(PFCTL, &["-k", &source.to_string(), "-k", &destination.to_string()]) {
+                first.get_or_insert_with(|| format!("killing the states from {source} to {destination} failed: {e}"));
+                failed.push((source, destination));
+            }
         }
-    }
-    for (source, destination) in pairs.into_iter().take(2 * MAX_FLOWS) {
-        if let Err(e) = runner.run(PFCTL, &["-k", &source.to_string(), "-k", &destination.to_string()]) {
-            tracing::debug!("states from {source} to {destination} not killed: {e}");
+        if let Some(first) = first {
+            errors.push(match failed.len() {
+                1 => first,
+                n => format!("{first} (and {} more pairs)", n - 1),
+            });
+        }
+        state.flows = failed;
+        if on_record {
+            let _ = save(&state);
         }
     }
 
-    if let Some(token) = record.and_then(|r| r.token) {
-        // Fails if pf was switched off by somebody in the meantime, which
-        // took the reference with it.
-        if let Err(e) = runner.run(PFCTL, &["-X", &token]) {
-            tracing::debug!("pf enable reference not released: {e}");
+    let mut already_gone = Vec::new();
+    if let Some(token) = state.token.clone() {
+        match runner.run(PFCTL, &["-X", &token]) {
+            Ok(_) => state.token = None,
+            Err(e) if reference_gone(runner, &e) => {
+                already_gone.push(format!("the pf enable reference {token}"));
+                state.token = None;
+            }
+            Err(e) => errors.push(format!("releasing the pf enable reference {token} failed: {e}")),
+        }
+        if on_record && state.token.is_none() {
+            let _ = save(&state);
         }
     }
-    match std::fs::remove_file(state_dir.join(STRICT_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(true),
+
+    if errors.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Cleanup::Partial {
+                left: Leftover { record: true, ..Leftover::default() },
+                why: format!("pf is clean, but the record {} could not be removed: {e}", path.display()),
+            },
+            _ => Cleanup::Done { already_gone },
+        };
     }
+    let mut left = Leftover::of(&state, false);
+    if let Err(e) = save(&state) {
+        left.record = true;
+        errors.push(format!("the record could not be updated: {e}"));
+    }
+    Cleanup::Partial { left, why: errors.join("; ") }
 }
 
 /// Removes the strict mode rules a run of Ferry left in pf (after a crash,
-/// or a handle that was dropped instead of shut down), and returns whether
-/// there was anything to remove. pf itself is asked whether the anchor holds
-/// rules, so rules whose record was lost are found too. Until this is
-/// called, or TUN mode is started again with strict mode, those rules keep
-/// pointing the traffic they name at a TUN device that is gone.
+/// or a handle that was dropped instead of shut down), and says what that
+/// came to. pf itself is asked whether the anchor holds rules, so rules
+/// whose record was lost are found too. Until this is called, or TUN mode
+/// is started again with strict mode, those rules keep pointing the traffic
+/// they name at a TUN device that is gone.
 ///
 /// Only Ferry's own things are removed: its anchor (rules and table), its
 /// own pf enable reference, and the pf states of the flows it steered, each
 /// by its source and destination address as the record lists them. Other
 /// rules and other states are not touched, and pf is not switched off.
 ///
-/// Needs root, like [`crate::start`]: without it, a record that exists is
-/// an error, and rules whose record was lost go unnoticed.
-pub fn strict_clear(state_dir: &Path) -> io::Result<bool> {
+/// What could not be removed stays on record, and calling this again does
+/// the rest (see [`Cleanup`]). Needs root, like [`crate::start`]: without
+/// it, a record that exists ends in [`Cleanup::Failed`], and rules whose
+/// record was lost go unnoticed.
+pub fn strict_clear(state_dir: &Path) -> Cleanup {
     clear_with(&SystemRunner, state_dir, &boot_session(), &[])
 }
 
@@ -1336,8 +1546,14 @@ impl Strict {
         // A run that crashed left rules for a device that is gone, states
         // that steer into it, and a pf reference. All of it goes before
         // anything new is loaded.
-        if clear_with(&*self.runner, &self.state_dir, &self.boot, &[])? {
-            tracing::info!("removed the strict mode rules of an earlier run");
+        // Should some of it stay, nothing new is loaded: the new record
+        // would take the place of the one that says what is left.
+        match clear_with(&*self.runner, &self.state_dir, &self.boot, &[]) {
+            Cleanup::Nothing => {}
+            Cleanup::Done { .. } => tracing::info!("removed the strict mode rules of an earlier run"),
+            unfinished => {
+                return Err(io::Error::other(format!("what an earlier run left in pf could not be removed: {unfinished}")))
+            }
         }
         inner.scope = scope;
         self.sync(inner)?;
@@ -1443,14 +1659,19 @@ impl Strict {
     }
 
     /// Removes the rules; see [`clear_with`]. Afterwards this `Strict` loads
-    /// nothing any more.
-    pub fn clear(&self) -> io::Result<bool> {
+    /// nothing any more. Calling it again after a removal that did not
+    /// finish does what is left.
+    pub fn clear(&self) -> Cleanup {
         let mut inner = self.inner.lock().unwrap();
         inner.closed = true;
         let flows = self.flows.lock().unwrap().pairs();
-        let removed = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows)?;
+        let outcome = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows);
+        // The flows whose states are gone must not be killed again by the
+        // next attempt; those that are not are in the record as well.
+        let left = outcome.left().map(|left| left.flows.clone()).unwrap_or_default();
+        self.flows.lock().unwrap().seen = left.into_iter().map(|pair| (pair, 0)).collect();
         *inner = Inner { closed: true, ..Inner::default() };
-        Ok(removed)
+        outcome
     }
 
     /// Writes the steered flows into the record if there are new ones. Does
@@ -1543,7 +1764,10 @@ impl Strict {
         };
         if first {
             let flows = self.flows.lock().unwrap().pairs();
-            if let Err(undo) = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows) {
+            let undo = clear_with(&*self.runner, &self.state_dir, &self.boot, &flows);
+            if !undo.is_complete() {
+                // The record stays and says what is left; the next load
+                // finishes the removal first (see `load_file`).
                 tracing::warn!("could not take the strict mode rules out again: {undo}");
             }
             (inner.engaged, inner.enabled, inner.token) = (false, false, None);
@@ -1596,8 +1820,16 @@ impl Strict {
                 inner.plan.rules.len()
             )));
         }
-        // On record before the first change, like everything else here.
+        // On record before the first change, like everything else here. A
+        // record that is there already is what an earlier removal could not
+        // finish: that goes first, or it would be overwritten.
         if !inner.engaged {
+            if live_record(&self.state_dir, &self.boot, false)?.is_some() {
+                let earlier = clear_with(&*self.runner, &self.state_dir, &self.boot, &[]);
+                if !earlier.is_complete() {
+                    return Err(io::Error::other(format!("nothing was loaded: {earlier}")));
+                }
+            }
             self.write_record(inner)?;
             inner.engaged = true;
         }

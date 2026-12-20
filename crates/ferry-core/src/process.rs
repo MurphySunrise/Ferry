@@ -34,7 +34,18 @@
 //! kernel about each candidate afresh. A process id can be reused once its
 //! process has exited, so the process found for an id is also checked to
 //! have started before the table was read; one that started after it cannot
-//! own a socket that was in it.
+//! own a socket that was in it. A process whose start time cannot be read
+//! is not named at all ([`Identity::Denied`]).
+//!
+//! What can be read depends on the caller (P5 item 07, measured on macOS
+//! 26.4; see `examples/process_visibility.rs`): the socket tables, for
+//! every user; for a process of another user, without root, the path
+//! (`proc_pidpath`) but not `proc_pidinfo` or `proc_name`, so the start
+//! time comes from `kern.proc.pid`, which `ps` uses too. A sandbox can
+//! hide other processes altogether, the caller's own children included:
+//! their sockets are then [`Identity::Denied`] without a name, or
+//! [`Identity::Ambiguous`] when they share a port with a process that can
+//! be named.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
@@ -91,10 +102,17 @@ pub enum Identity {
     Unknown,
     /// Sockets of different programs fit; all of them.
     Ambiguous(Vec<ProcessInfo>),
-    /// The socket belongs to another user's process, which cannot be looked
-    /// at in full without root. What could be read: the pid, and the short
-    /// name if the kernel gave it.
+    /// The socket belongs to a process this core may not look at in full
+    /// (another user's process without root, or any other process when the
+    /// core runs under a sandbox that hides other processes), or whose start
+    /// time cannot be read, so that it cannot be told apart from a later
+    /// process under the same pid. What could be read: the pid, and the
+    /// short name if the kernel gave it (never when the start time is
+    /// unknown).
     Denied(ProcessInfo),
+    /// The socket tables could not be read at all (the system refused the
+    /// `sysctl`). Nobody can be named, and nobody can be ruled out.
+    Unavailable,
 }
 
 /// Who owns the socket a connection came from. See the module docs for
@@ -449,26 +467,69 @@ mod imp {
         Some((info.pbi_uid, start, name))
     }
 
+    /// The owner and start time of a process from `sysctl kern.proc.pid`,
+    /// which every user may read (`ps` uses it), unlike
+    /// `proc_pidinfo(PROC_PIDTBSDINFO)` for another user's process without
+    /// root. `None` when the process does not exist or the answer does not
+    /// have the expected layout.
+    pub(super) fn kinfo(pid: u32) -> Option<(u32, u64)> {
+        // struct kinfo_proc on 64-bit macOS: kp_proc (struct extern_proc)
+        // starts with p_starttime (a struct timeval) and has p_pid at 40;
+        // kp_eproc.e_ucred.cr_uid is at 420. Checked against proc_pidinfo
+        // by a test.
+        const SIZE: usize = 648;
+        const P_PID: usize = 40;
+        const CR_UID: usize = 420;
+        let mut buf = [0u8; SIZE];
+        let mut len: libc::size_t = SIZE;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as libc::c_int];
+        // SAFETY: `buf` is writable for `len` bytes; `mib` holds 4 names.
+        let rc = unsafe {
+            libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        };
+        // A pid nobody has answers with nothing at all.
+        if rc != 0 || len != SIZE || u32_at(&buf, P_PID) != pid {
+            return None;
+        }
+        let sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap());
+        let usec = i32::from_ne_bytes(buf[8..12].try_into().unwrap());
+        let start = u64::try_from(sec).ok()?.saturating_mul(1_000_000).saturating_add(u64::try_from(usec).ok()?);
+        Some((u32_at(&buf, CR_UID), start))
+    }
+
     /// Looks one process up. `None` when it no longer exists, or when the
     /// process now under this pid started after `scanned_at` (the pid was
-    /// reused: the socket's owner is gone).
+    /// reused: the socket's owner is gone). A process whose start time
+    /// cannot be read at all is described as denied, with nothing named:
+    /// it could be a newer process under the same pid.
     pub(super) fn describe(pid: u32, scanned_at: u64) -> Option<Described> {
         let bsd = bsd_info(pid);
-        let start = bsd.as_ref().map(|(_, start, _)| *start);
+        let (uid, start) = match &bsd {
+            Some((uid, start, _)) => (Some(*uid), Some(*start)),
+            None => kinfo(pid).map_or((None, None), |(uid, start)| (Some(uid), Some(start))),
+        };
         if start.is_some_and(|start| start > scanned_at) {
             return None;
         }
+        let unknown_start =
+            || Some(Described { info: ProcessInfo { pid, path: String::new(), name: String::new(), origin: None, start: None }, denied: true });
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: `buf` is writable for its whole length.
         let n = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if n > 0 {
+            if start.is_none() {
+                return unknown_start();
+            }
             let path = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
             let name = path.rsplit('/').next().unwrap_or_default().to_string();
             return Some(Described { info: ProcessInfo { pid, path, name, origin: None, start }, denied: false });
         }
         let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone && bsd.is_none() {
+        if gone && start.is_none() {
             return None;
+        }
+        if start.is_none() {
+            return unknown_start();
         }
         // The path of another user's process is off limits without root, but
         // its short name may still be readable.
@@ -481,16 +542,17 @@ mod imp {
         }
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
-        let denied = me != 0 && bsd.as_ref().is_none_or(|(uid, _, _)| *uid != me);
+        let denied = me != 0 && uid.is_none_or(|uid| uid != me);
         Some(Described { info: ProcessInfo { pid, path: String::new(), name, origin: None, start }, denied })
     }
 
-    pub(super) fn entries(network: Network) -> Vec<Entry> {
+    /// `None` when the table cannot be read.
+    pub(super) fn entries(network: Network) -> Option<Vec<Entry>> {
         let name = match network {
             Network::Tcp => c"net.inet.tcp.pcblist_n",
             Network::Udp => c"net.inet.udp.pcblist_n",
         };
-        sysctl_entries(name).unwrap_or_default()
+        sysctl_entries(name)
     }
 
     /// One reading of a socket table.
@@ -502,6 +564,9 @@ mod imp {
         /// process ids apart (see [`describe`]).
         pub scanned_at: u64,
         pub entries: Vec<Entry>,
+        /// False when the system would not let the table be read: `entries`
+        /// is then empty without meaning that no socket fits.
+        pub readable: bool,
     }
 
     /// The latest reading of one table, and whether one is under way.
@@ -557,7 +622,9 @@ mod imp {
         let reading = Reading(i);
         let read_at = Instant::now();
         let scanned_at = now_micros();
-        let table = Arc::new(Table { read_at, scanned_at, entries: entries(network) });
+        let read = entries(network);
+        let readable = read.is_some();
+        let table = Arc::new(Table { read_at, scanned_at, entries: read.unwrap_or_default(), readable });
         TABLES.slots[i].lock().unwrap_or_else(|e| e.into_inner()).latest = Some(table.clone());
         drop(reading);
         table
@@ -603,6 +670,9 @@ mod imp {
 
     pub fn identify(query: &Query, since: Instant) -> Identity {
         let table = table(query.network, since);
+        if !table.readable {
+            return Identity::Unavailable;
+        }
         let found = candidates(&table.entries, query);
         decide(&found, |pid| describe(pid, table.scanned_at))
     }
@@ -665,7 +735,7 @@ mod imp {
 
     pub fn tcp_port_holders(want: SocketAddr) -> Vec<PortHolder> {
         let scanned_at = now_micros();
-        holders(&entries(Network::Tcp), want)
+        holders(&entries(Network::Tcp).unwrap_or_default(), want)
             .into_iter()
             .map(|e| PortHolder {
                 local: local_of(&e),
@@ -972,6 +1042,33 @@ pub(crate) mod tests {
         assert_eq!(imp::describe(gone, now + 60_000_000), None);
     }
 
+    /// P5 item 07: the start time and owner read from `kern.proc.pid` (the
+    /// fallback for another user's process, where `proc_pidinfo` is denied
+    /// without root) agree with `proc_pidinfo`, which checks the offsets
+    /// against the macOS version the tests run on. A pid nobody has gives
+    /// nothing.
+    #[test]
+    fn the_start_time_of_a_process_is_read_the_same_both_ways() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        for pid in [std::process::id(), child.id()] {
+            // SAFETY: a zeroed proc_bsdinfo is valid and writable for its size.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+            let (uid, start) = imp::kinfo(pid).expect("kern.proc.pid answers for a live process");
+            if n != size {
+                println!("proc_pidinfo is not allowed here; kern.proc.pid gave uid {uid}, start {start}");
+                continue;
+            }
+            assert_eq!(uid, info.pbi_uid, "pid {pid}");
+            assert_eq!(start, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, "pid {pid}");
+        }
+        let _ = child.kill();
+        let gone = child.id();
+        child.wait().unwrap();
+        assert_eq!(imp::kinfo(gone), None);
+    }
+
     /// `socket(2)` + `SO_REUSEPORT` + `bind(2)`, which std cannot do.
     pub(crate) fn reuseport_udp(at: SocketAddr) -> UdpSocket {
         let SocketAddr::V4(at) = at else { panic!("IPv4 only") };
@@ -1023,7 +1120,7 @@ pub(crate) mod tests {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .unwrap();
+                .unwrap_or_else(|e| panic!("this environment cannot run a second program ({}): {e}", exe.display()));
             let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
             loop {
                 match lines.next() {
@@ -1051,9 +1148,10 @@ pub(crate) mod tests {
     impl OtherProgram {
         pub(crate) fn new() -> OtherProgram {
             let dir = std::env::temp_dir().join(format!("ferry-other-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
-            std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("ferry-other-program");
-            std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::copy(std::env::current_exe().unwrap(), &path))
+                .unwrap_or_else(|e| panic!("this environment cannot make a second program in {}: {e}", dir.display()));
             OtherProgram(path)
         }
     }
@@ -1066,21 +1164,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whether this environment lets the lookup name another process of
+    /// this user, found out the way a socket's owner is looked up: a child
+    /// is started and described. A sandbox can forbid it even for this
+    /// process's own children (P5 item 07; `examples/process_visibility.rs`).
+    /// The tests with a second process check the real owner where it can
+    /// be seen, and otherwise that it is reported as not identifiable,
+    /// never as somebody else.
+    pub(crate) fn sees_other_processes() -> bool {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap_or_else(|e| panic!("this environment cannot start a second process: {e}"));
+        let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64 + 60_000_000;
+        let found = imp::describe(child.id(), later);
+        let _ = child.kill();
+        let _ = child.wait();
+        let seen = found.as_ref().is_some_and(|d| !d.denied && !d.info.name.is_empty() && d.info.start.is_some());
+        println!("[probe] another process of this user can be named: {seen} ({found:?})");
+        seen
+    }
+
     /// 8.2 with real sockets: two sockets of this process on one port agree;
     /// a second process of the same program agrees too; a different program
-    /// on the same port makes the answer ambiguous, listing both.
+    /// on the same port makes the answer ambiguous, listing both. Where the
+    /// second process cannot be named, it is not taken to be the same
+    /// program either: ambiguous, with it listed without a name.
     #[test]
     fn a_shared_port_is_ambiguous_only_between_different_programs() {
+        let sees = sees_other_processes();
         let first = reuseport_udp("127.0.0.1:0".parse().unwrap());
         let at = first.local_addr().unwrap();
         let _second = reuseport_udp(at);
         let q = query(Network::Udp, at, None);
         assert!(matches!(identify(&q), Identity::Found(info) if info.pid == std::process::id()), "two sockets, one process");
+        let both = |all: &[ProcessInfo], other: u32| {
+            let mut pids: Vec<u32> = all.iter().map(|p| p.pid).collect();
+            pids.sort_unstable();
+            let mut want = vec![std::process::id(), other];
+            want.sort_unstable();
+            assert_eq!(pids, want, "{all:?}");
+            let unnamed = all.iter().find(|p| p.pid == other).is_some_and(|p| p.name.is_empty() && p.path.is_empty());
+            assert_eq!(unnamed, !sees, "the other process is named exactly when it can be seen: {all:?}");
+        };
 
         let same_program = Holder::start(&std::env::current_exe().unwrap(), at);
         match identify(&q) {
-            Identity::Found(info) => assert!([std::process::id(), same_program.pid].contains(&info.pid)),
-            other => panic!("one program in two processes: {other:?}"),
+            Identity::Found(info) if sees => assert!([std::process::id(), same_program.pid].contains(&info.pid)),
+            Identity::Ambiguous(all) if !sees => both(&all, same_program.pid),
+            other => panic!("one program in two processes (others visible: {sees}): {other:?}"),
         }
         drop(same_program);
 
@@ -1088,14 +1220,10 @@ pub(crate) mod tests {
         let holder = Holder::start(&other.0, at);
         match identify(&q) {
             Identity::Ambiguous(all) => {
-                let mut pids: Vec<u32> = all.iter().map(|p| p.pid).collect();
-                pids.sort_unstable();
-                let mut want = vec![std::process::id(), holder.pid];
-                want.sort_unstable();
-                assert_eq!(pids, want);
-                assert!(all.iter().any(|p| p.name == "ferry-other-program"), "{all:?}");
+                both(&all, holder.pid);
+                assert_eq!(all.iter().any(|p| p.name == "ferry-other-program"), sees, "{all:?}");
             }
-            other => panic!("two programs: {other:?}"),
+            other => panic!("two programs (others visible: {sees}): {other:?}"),
         }
         assert_eq!(lookup(Network::Udp, at), None, "no guess");
         drop(holder);
@@ -1105,9 +1233,12 @@ pub(crate) mod tests {
     /// A socket made by this process and used by a child it handed the
     /// descriptor to. Shows what the kernel itself records about such a
     /// hand-over (no delegation privilege involved): the process that used
-    /// the socket last is the one reported.
+    /// the socket last is the one reported. Where the child cannot be
+    /// looked at, it is still the one reported, as denied and unnamed:
+    /// never this process, which made the socket.
     #[test]
     fn a_socket_handed_to_a_child_is_reported_for_the_process_using_it() {
+        let sees = sees_other_processes();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let at = socket.local_addr().unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1129,14 +1260,18 @@ pub(crate) mod tests {
         assert_eq!(peer.recv(&mut buf).unwrap(), 1, "the child's packet arrived");
         let q = query(Network::Udp, at, Some(peer.local_addr().unwrap()));
         match identify(&q) {
-            Identity::Found(info) => {
+            Identity::Found(info) if sees => {
                 assert_eq!(info.pid, child.id(), "the last user of the socket: {info:?}");
                 // Whether the creator shows up as the origin is the kernel's
                 // business (it does only for delegated sockets); either way
                 // the rules see the program that sent.
                 assert!(info.origin.is_none() || info.origin.as_ref().unwrap().pid == std::process::id(), "{info:?}");
             }
-            other => panic!("{other:?}"),
+            Identity::Denied(info) if !sees => {
+                assert_eq!(info.pid, child.id(), "the last user of the socket: {info:?}");
+                assert!(info.name.is_empty() && info.path.is_empty() && info.origin.is_none(), "{info:?}");
+            }
+            other => panic!("others visible: {sees}: {other:?}"),
         }
         drop(child.stdin.take());
         child.wait().unwrap();
@@ -1230,8 +1365,8 @@ pub(crate) mod tests {
             kept = sockets_where(steerable).len();
         }
         let filtered = started.elapsed() / n;
-        let tcp = super::imp::entries(Network::Tcp).len();
-        let udp = super::imp::entries(Network::Udp).len();
+        let tcp = super::imp::entries(Network::Tcp).unwrap_or_default().len();
+        let udp = super::imp::entries(Network::Udp).unwrap_or_default().len();
         println!("{tcp} TCP + {udp} UDP sockets; all with owners: {full:?} per scan ({all} sockets); steerable only: {filtered:?} per scan ({kept} sockets)");
     }
 
@@ -1248,8 +1383,24 @@ pub(crate) mod tests {
             for _ in 0..n {
                 assert!(lookup(network, addr).is_some());
             }
-            let sockets = super::imp::entries(network).len();
+            let sockets = super::imp::entries(network).unwrap_or_default().len();
             println!("{network:?}: {:?} per lookup, {sockets} sockets in the table", started.elapsed() / n);
         }
+        // P5 item 07: describing another user's process (pid 1, root) as an
+        // ordinary user takes the `kern.proc.pid` path for its start time.
+        let n = 2000;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            assert!(super::imp::describe(1, now).is_some());
+        }
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        println!("describe(pid 1) as uid {uid}: {:?} each", started.elapsed() / n);
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            assert!(super::imp::kinfo(1).is_some());
+        }
+        println!("kern.proc.pid alone: {:?} each", started.elapsed() / n);
     }
 }
