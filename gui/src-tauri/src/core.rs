@@ -8,7 +8,7 @@
 //! The two modes keep separate data. The child uses the user's own data
 //! directory. The service uses a directory only root can write to (a root
 //! process must not work in a directory other programs can tamper with), and
-//! from there this app can read just the API secret and the saved settings.
+//! from there this app reads the API secret and the recovery hint.
 //! Subscriptions are carried over through the API when the service is
 //! installed.
 
@@ -359,53 +359,140 @@ impl Core {
     /// subscriptions (a reinstall).
     #[cfg(target_os = "macos")]
     fn carry_over_to_service(&self) -> Result<(), String> {
-        use serde_json::{json, Value};
+        use serde_json::Value;
         let call = |method: &str, path: &str, body: Option<&Value>| -> Result<Value, String> {
             let text = body.map(Value::to_string);
             let (status, reply) = self.http(method, path, text.as_deref(), SLOW).map_err(|e| e.to_string())?;
             if status >= 300 {
-                return Err(format!("{method} {path} -> {status}: {reply}"));
+                return Err(format!("服务未完成迁移请求（HTTP {status}）"));
             }
             Ok(serde_json::from_str(&reply).unwrap_or(Value::Null))
         };
-        if call("GET", "/ferry/profiles", None)?.as_array().is_some_and(|list| !list.is_empty()) {
+        self.migrate(call)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn migrate(&self, mut call: impl FnMut(&str, &str, Option<&serde_json::Value>) -> Result<serde_json::Value, String>) -> Result<(), String> {
+        use serde_json::{json, Value};
+        let existing = call("GET", "/ferry/profiles", None)?;
+        if !existing.as_array().ok_or("无法核对服务端订阅")?.is_empty() {
+            return Ok(()); // never overwrite an existing installation
+        }
+        let read_json = |path: PathBuf, missing: Value| -> Result<Value, String> {
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => {
+                    let bytes = std::fs::read(path).map_err(|_| "无法读取迁移数据")?;
+                    serde_json::from_slice(&bytes).map_err(|_| "迁移数据格式有误".into())
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(missing),
+                _ => Err("无法读取迁移数据".into()),
+            }
+        };
+        let dir = self.data_dir.join("profiles");
+        let settings = read_json(self.data_dir.join("settings.json"), Value::Null)?;
+        let index = read_json(dir.join("index.json"), json!([]))?;
+        let items = index.as_array().ok_or("订阅索引格式有误")?;
+        if settings.is_null() && items.is_empty() {
             return Ok(());
         }
-        let read_json = |path: PathBuf| -> Value {
-            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
-        };
-        let settings = read_json(self.data_dir.join("settings.json"));
-        let index = read_json(self.data_dir.join("profiles").join("index.json"));
+        if !settings.is_object() || (!settings["appExits"].is_null() && !settings["appExits"].is_object()) {
+            return Err("请先恢复普通模式的设置".into());
+        }
+        // Preflight every body before any PUT or POST. Let the ordinary
+        // core finish interrupted file transactions instead of guessing.
+        let active = settings["activeProfile"].as_str();
+        let mut ids = std::collections::HashSet::new();
+        let mut plan = Vec::new();
+        for meta in items {
+            let id = meta["id"].as_str().filter(|s| !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+                .ok_or("订阅编号无效")?;
+            if !ids.insert(id) { return Err("订阅编号重复".into()); }
+            let path = dir.join(format!("{id}.yaml"));
+            if path.with_added_extension("next").try_exists().unwrap_or(true) {
+                return Err("请先在普通模式完成订阅恢复".into());
+            }
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                return Err("订阅文件不完整".into());
+            }
+            let text = std::fs::read_to_string(path).map_err(|_| "订阅文件不完整")?;
+            if let Some(wanted) = meta["fingerprint"].as_str() {
+                // Same content marker as ferry_core::profiles::fingerprint.
+                let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64,
+                    |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+                if format!("{h:016x}-{}", text.len()) != wanted {
+                    return Err("订阅文件与索引不一致".into());
+                }
+            }
+            plan.push((id, meta, text));
+        }
+        if active.is_some_and(|id| !ids.contains(id)) {
+            return Err("找不到原来启用的订阅".into());
+        }
+        // The first POST activates automatically. Do not temporarily route
+        // through an unrelated profile from the front of the saved list.
+        plan.sort_by_key(|(id, _, _)| Some(*id) != active);
+        let mut pinned = false;
         // Restore pinned identities before the first imported profile can
         // become active. Never silently trust a new server with the same name.
         for app in ["claude", "skydive"] {
             let pin = &settings["appExits"][app];
-            if let Some(name) = pin["name"].as_str() {
+            if !pin.is_null() {
+                let name = pin["name"].as_str().ok_or("应用出口记录不完整")?;
+                pinned = true;
                 let state = call("GET", "/ferry/app-exits", None)?;
                 let target = if app == "skydive" { settings["appExits"]["udpTarget"].clone() } else { Value::Null };
                 let body = json!({"revision":state["revision"],"app":app,"name":name,"restore":pin,"udpTarget":target});
                 call("PUT", "/ferry/app-exits", Some(&body))?;
             }
         }
-        let was_active = settings["activeProfile"].as_str().unwrap_or_default();
-
-        let mut activate = None;
-        for meta in index.as_array().into_iter().flatten() {
-            let Some(id) = meta["id"].as_str().filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric())) else {
-                continue;
-            };
-            let Ok(content) = std::fs::read_to_string(self.data_dir.join("profiles").join(format!("{id}.yaml"))) else {
-                continue;
-            };
-            let body = json!({ "name": meta["name"], "url": meta["url"], "content": content });
-            match call("POST", "/ferry/profiles", Some(&body)) {
-                Ok(created) if id == was_active => activate = created["id"].as_str().map(String::from),
-                Ok(_) => {}
-                Err(e) => eprintln!("subscription {id} was not carried over: {e}"),
+        if settings["strictApps"].is_array() && settings["strictTargets"].is_array() {
+            let scope = json!({"apps":settings["strictApps"], "targets":settings["strictTargets"]});
+            call("PUT", "/ferry/tun/strict-scope", Some(&scope))?;
+        }
+        if settings["autoUpdate"] == false {
+            call("PUT", "/ferry/autoupdate", Some(&json!({"enable":false})))?;
+        }
+        for (id, meta, text) in plan {
+            let body = json!({ "name": meta["name"], "url": meta["url"], "content": text });
+            let created = call("POST", "/ferry/profiles", Some(&body))?;
+            if created["id"].as_str().is_none_or(str::is_empty)
+                || (Some(id) == active && created["active"] != true) {
+                return Err("订阅迁移后活动配置不符".into());
             }
         }
-        if let Some(id) = activate {
-            call("PUT", &format!("/ferry/profiles/{id}/activate"), None)?;
+        if let Some(rules) = settings["customRules"].as_array().filter(|r| !r.is_empty()) {
+            let result = call("PUT", "/ferry/rules", Some(&json!({"rules": rules})))?;
+            if result["skipped"].as_array().is_none_or(|s| !s.is_empty()) {
+                return Err("部分自定义规则未生效".into());
+            }
+        }
+        if let Some(id) = active {
+            for section in ["onFailure", "selected"] {
+                if let Some(groups) = settings[section][id].as_object() {
+                    for (group, value) in groups {
+                        let path = encode_group(group);
+                        if section == "selected" {
+                            call("PUT", &format!("/proxies/{path}"), Some(&json!({"name":value})))?;
+                        } else {
+                            call("PUT", &format!("/ferry/groups/{path}/failure"), Some(&json!({"policy":value})))?;
+                        }
+                    }
+                }
+            }
+        }
+        if pinned {
+            let check = call("GET", "/ferry/app-exits", None)?;
+            for app in ["claude", "skydive"] {
+                if let Some(name) = settings["appExits"][app]["name"].as_str() {
+                    if check[app]["name"] != name || check[app]["verified"] != true {
+                        return Err("服务端应用出口未通过复核".into());
+                    }
+                }
+            }
+            if settings["appExits"]["udpTarget"] != check["udpTarget"] {
+                return Err("服务端 UDP 目标不一致".into());
+            }
         }
         let mut configs = serde_json::Map::new();
         if let Some(port) = settings["mixedPort"].as_u64().filter(|p| *p != 7890) {
@@ -524,6 +611,19 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn encode_group(group: &str) -> String {
+    let mut out = String::new();
+    for b in group.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Quotes a string for /bin/sh so that spaces and quotes stay literal.
 #[cfg(target_os = "macos")]
 fn sh_quote(s: &str) -> String {
@@ -533,6 +633,67 @@ fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p54_incomplete_service_transfer_is_never_reported_as_success() {
+        use serde_json::{json, Value};
+        let dir = std::env::temp_dir().join(format!("ferry-transfer-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let profiles = dir.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Clean(dir.clone());
+        let c = Core::new(dir.clone(), None);
+        std::fs::write(dir.join("settings.json"), r#"{"activeProfile":"live"}"#).unwrap();
+        std::fs::write(profiles.join("index.json"), r#"[{"id":"spare"},{"id":"live"}]"#).unwrap();
+        std::fs::write(profiles.join("spare.yaml"), "spare").unwrap();
+        let mut posted = Vec::new();
+        let mut api = |method: &str, path: &str, body: Option<&Value>| {
+            if path == "/ferry/profiles" && method == "GET" { return Ok(json!([])); }
+            if method == "POST" {
+                posted.push(body.unwrap()["content"].as_str().unwrap().to_owned());
+                return Ok(json!({"id":"new","active":true}));
+            }
+            Ok(Value::Null)
+        };
+        assert!(c.migrate(&mut api).is_err(), "missing active profile");
+        std::fs::write(profiles.join("live.yaml"), "live").unwrap();
+        c.migrate(&mut api).unwrap();
+        assert_eq!(posted, ["live", "spare"]);
+        assert!(c.migrate(|method,_,_| if method=="POST" { Err("refused".into()) } else { Ok(json!([])) }).is_err());
+        std::fs::write(dir.join("settings.json"), r#"{
+            "activeProfile":"live", "strictApps":["demo"], "strictTargets":[],
+            "autoUpdate":false, "customRules":["MATCH,REJECT"],
+            "appExits":{"skydive":{"name":"voice"},"udpTarget":"192.0.2.9:3478"},
+            "selected":{"live":{"A/B":"voice"}}, "onFailure":{"live":{"A/B":"reject"}}
+        }"#).unwrap();
+        for verified in [true, false] {
+            let mut trace = Vec::new();
+            let result = c.migrate(|method,path,_| {
+                trace.push(format!("{method} {path}"));
+                Ok(match path {
+                    "/ferry/profiles" if method == "GET" => json!([]),
+                    "/ferry/profiles" => json!({"id":"new","active":true}),
+                    "/ferry/app-exits" => json!({"revision":"test","skydive":{"name":"voice","verified":verified},
+                        "udpTarget":"192.0.2.9:3478"}),
+                    "/ferry/rules" => json!({"skipped":[]}),
+                    _ => Value::Null,
+                })
+            });
+            assert_eq!(result.is_ok(), verified);
+            let pos = |value| trace.iter().position(|s| s == value).unwrap();
+            assert!(pos("PUT /ferry/app-exits") < pos("POST /ferry/profiles"));
+            assert!(pos("PUT /ferry/tun/strict-scope") < pos("POST /ferry/profiles"));
+            assert!(pos("PUT /ferry/groups/A%2FB/failure") < pos("PUT /proxies/A%2FB"));
+            assert_eq!(trace.last().unwrap(), "GET /ferry/app-exits");
+        }
+        std::fs::write(dir.join("settings.json"), "corrupt").unwrap();
+        assert!(c.migrate(|_,_,_| Ok(json!([]))).is_err());
+    }
 
     #[test]
     fn parses_content_length_and_chunked() {
