@@ -251,6 +251,8 @@ struct Shared {
     book: Mutex<Book>,
     /// Whether IPv6 addresses may be used (the DNS IPv6 policy).
     ipv6: AtomicBool,
+    /// Stronger than AAAA suppression. Also covers literal and pinned peers.
+    block_v6: AtomicBool,
     /// Counts network changes.
     generation: AtomicU64,
     connect: ConnectFn,
@@ -286,6 +288,7 @@ impl Dialer {
             shared: Arc::new(Shared {
                 book: Mutex::new(Book::default()),
                 ipv6: AtomicBool::new(true),
+                block_v6: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 connect,
             }),
@@ -311,8 +314,19 @@ impl Dialer {
         self.shared.ipv6.load(Ordering::Relaxed)
     }
 
+    pub fn block_ipv6(&self, blocked: bool) {
+        self.shared.block_v6.store(blocked, Ordering::Release);
+    }
+
+    fn check_peer(&self, ip: IpAddr) -> io::Result<()> {
+        if ip.is_ipv6() && self.shared.block_v6.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "IPv6 is blocked by policy"));
+        }
+        Ok(())
+    }
+
     fn allowed(&self, ip: &IpAddr) -> bool {
-        ip.is_ipv4() || self.ipv6()
+        ip.is_ipv4() || (self.ipv6() && self.check_peer(*ip).is_ok())
     }
 
     fn literal(host: &str) -> Option<IpAddr> {
@@ -344,6 +358,7 @@ impl Dialer {
     /// IPv6 addresses are left out while IPv6 is off.
     pub async fn lookup(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         if let Some(ip) = Self::literal(host) {
+            self.check_peer(ip)?;
             return Ok(vec![ip]);
         }
         let mut ips = self.answer(host).await?.0;
@@ -437,13 +452,14 @@ impl Dialer {
 
     async fn candidates(&self, target: &Target) -> io::Result<(Vec<SocketAddr>, Duration)> {
         let host = match &target.host {
-            Host::Ip(ip) => return Ok((vec![SocketAddr::new(*ip, target.port)], DEFAULT_ADDRESS_TTL)),
+            Host::Ip(ip) => {
+                self.check_peer(*ip)?;
+                return Ok((vec![SocketAddr::new(*ip, target.port)], DEFAULT_ADDRESS_TTL));
+            }
             Host::Domain(d) => d,
         };
-        if let Some(ip) = pinned_ip() {
-            return Ok((vec![SocketAddr::new(ip, target.port)], DEFAULT_ADDRESS_TTL));
-        }
-        if let Some(ip) = Self::literal(host) {
+        if let Some(ip) = pinned_ip().or_else(|| Self::literal(host)) {
+            self.check_peer(ip)?;
             return Ok((vec![SocketAddr::new(ip, target.port)], DEFAULT_ADDRESS_TTL));
         }
         let (ips, ttl) = match self.answer(host).await {
@@ -494,10 +510,13 @@ impl Dialer {
     async fn staggered(&self, host: Option<&str>, addrs: Vec<SocketAddr>, ttl: Duration, generation: u64) -> io::Result<TcpStream> {
         type Attempt = (SocketAddr, Instant, io::Result<TcpStream>);
         let launch = |set: &mut tokio::task::JoinSet<Attempt>, addr: SocketAddr| {
-            let connect = self.shared.connect.clone();
+            let dialer = self.clone();
             set.spawn(async move {
                 let started = Instant::now();
-                let result = connect(addr).await;
+                let result = match dialer.check_peer(addr.ip()) {
+                    Ok(()) => (dialer.shared.connect)(addr).await,
+                    Err(e) => Err(e),
+                };
                 (addr, started, result)
             });
         };

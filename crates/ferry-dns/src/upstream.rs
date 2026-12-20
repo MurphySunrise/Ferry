@@ -176,6 +176,7 @@ pub(crate) struct Net<'a> {
 }
 
 pub(crate) struct Upstream {
+    pub block_ipv6: bool,
     pub label: String,
     pub transport: Transport,
     /// Hostname or IP literal, used for TLS verification and the Host header.
@@ -228,6 +229,7 @@ impl Upstream {
             _ => None,
         };
         Ok(Upstream {
+            block_ipv6: false,
             label: spec.label.clone(),
             transport: spec.transport.clone(),
             ip: spec.ip,
@@ -297,6 +299,7 @@ impl Upstream {
         }
         // IPv4 first; a server with only an IPv6 address is found too.
         for qtype in [TYPE_A, TYPE_AAAA] {
+            if qtype == TYPE_AAAA && self.block_ipv6 { break; }
             let q = Question { name: self.host.to_ascii_lowercase(), qtype, qclass: CLASS_IN };
             let query = message::build_query(rand::random(), &q)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nameserver host is not a valid name"))?;
@@ -328,6 +331,11 @@ impl Upstream {
         query: &[u8],
         dialer: Option<&Arc<dyn UpstreamDialer>>,
     ) -> io::Result<Vec<u8>> {
+        // Both bootstrap and ordinary upstreams pass here before opening
+        // a fresh connection or checking an idle one out of the pool.
+        if self.block_ipv6 && ip.is_ipv6() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "IPv6 DNS upstream blocked by policy"));
+        }
         let response = self.exchange_unchecked(ip, query, dialer).await?;
         if !message::same_question(query, &response) {
             return Err(io::Error::new(

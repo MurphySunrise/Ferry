@@ -240,7 +240,29 @@ fn raise_open_file_limit() -> u64 {
     }
 }
 
+fn control_address(address: &str, privileged: bool) -> Result<String, String> {
+    if !privileged { return Ok(address.to_string()); }
+    let local = address.parse::<std::net::SocketAddr>()
+        .map_err(|_| "特权服务的控制接口需要本机回环 IP 和端口".to_string())?;
+    if !local.ip().is_loopback() {
+        return Err("特权服务的控制接口仅允许本机回环地址".to_string());
+    }
+    Ok(local.to_string())
+}
+
+#[test]
+fn audit_privileged_control_stays_on_loopback() {
+    assert!(control_address(DEFAULT_API_ADDR, true).is_ok());
+    assert!(control_address("[::1]:0", true).is_ok());
+    for host in ["0.0.0.0:0", "[::]:9790", "192.0.2.1:9790"] {
+        assert!(control_address(host, true).is_err());
+        assert!(control_address(host, false).is_ok());
+    }
+}
+
 fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool, owner_uid: Option<u32>) -> Result<(), String> {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let api_addr = control_address(&api_addr, unsafe { libc::geteuid() } == 0)?;
     let open_files = raise_open_file_limit();
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();

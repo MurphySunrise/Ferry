@@ -410,7 +410,8 @@ impl Engine {
                 return Some(found.clone());
             }
             match Upstream::build(spec, routed, &mut tls) {
-                Ok(upstream) => {
+                Ok(mut upstream) => {
+                    upstream.block_ipv6 = plan.ipv6 == Ipv6Policy::Block;
                     let upstream = Arc::new(upstream);
                     known.insert(key, upstream.clone());
                     Some(upstream)
@@ -1030,7 +1031,15 @@ impl Dns {
         let socket = Arc::new(UdpSocket::bind(addr).await?);
         Ok(tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
+            // Keep duplicate waiters bounded too. Dropping the listener
+            // cancels its replies and releases every clone of the socket.
+            let mut replies = tokio::task::JoinSet::new();
             loop {
+                while replies.try_join_next().is_some() {}
+                if replies.len() >= 4 * FORWARD_LIMIT {
+                    replies.join_next().await;
+                    continue;
+                }
                 let (n, from) = match socket.recv_from(&mut buf).await {
                     Ok(v) => v,
                     Err(e) => {
@@ -1042,7 +1051,7 @@ impl Dns {
                 let packet = buf[..n].to_vec();
                 let dns = self.clone();
                 let socket = socket.clone();
-                tokio::spawn(async move {
+                replies.spawn(async move {
                     if let Some(resp) = dns.handle_query(&packet).await {
                         let _ = socket.send_to(&resp, from).await;
                     }

@@ -222,3 +222,41 @@ async fn suppressing_aaaa_does_not_stop_ipv6_and_block_does() {
     assert_eq!(connect6(&core, p6).await, "HIT");
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn audit_ipv6_block_includes_proxy_servers_and_pins() {
+    let dir = TempDir::new("audit-v6");
+    let core = start(&dir, json!({})).await;
+    let profile = |p: &str| format!("dns:\n  ipv6-policy: {p}\nrules: ['MATCH,REJECT']\n");
+    switch_to(&core, "deny", profile("block")).await;
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let literal = Target::from(SocketAddr::new(ip, 443));
+    let target = Target::domain("node.invalid", 443);
+    for dialer in [&core.dialer, &core.direct_dialer] {
+        assert!(dialer.resolve(&literal).await.is_err());
+        assert!(dialer.lookup("[::1]").await.is_err());
+        assert!(ferry_common::net::with_pinned_ip(ip, dialer.resolve(&target)).await.is_err());
+    }
+    switch_to(&core, "suppress", profile("suppress-aaaa")).await;
+    assert!(core.dialer.resolve(&literal).await.is_ok());
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_ipv6_block_keeps_dns_off_v6_upstream() {
+    let dir = TempDir::new("audit-v6-dns");
+    let core = start(&dir, json!({})).await;
+    let socket = UdpSocket::bind("[::1]:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let profile = format!("dns:\n  enhanced-mode: redir-host\n  nameserver: ['{addr}']\n  ipv6-policy: block\nrules: ['MATCH,REJECT']\n");
+    switch_to(&core, "deny", profile).await;
+    let mut packet = [0; 512];
+    let attempt = core.dns.resolve("only-v4.test");
+    tokio::select! {
+        result = socket.recv_from(&mut packet) => panic!("unexpected upstream packet: {result:?}"),
+        reply = attempt => assert!(reply.is_err()),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("query did not finish"),
+    }
+    assert!(socket.try_recv_from(&mut packet).is_err());
+    core.shutdown().await;
+}

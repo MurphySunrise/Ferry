@@ -68,7 +68,8 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn new(cfg: &CacheConfig) -> Self {
-        let size = NonZeroUsize::new(cfg.size).unwrap_or(NonZeroUsize::MIN);
+        // Bound initial allocation even for an out-of-range subscription.
+        let size = NonZeroUsize::new(cfg.size.clamp(1, 65_536)).unwrap();
         let mut cfg = cfg.clone();
         // Keep the limits in order whatever was configured.
         cfg.max_ttl = cfg.max_ttl.max(1);
@@ -273,4 +274,10 @@ mod tests {
         stale.clear();
         assert_eq!((stale.stats().entries, stale.stats().flushes), (0, 1));
     }
+}
+
+#[test]
+fn audit_external_cache_size_has_a_hard_limit() {
+    let cfg = CacheConfig { size: usize::MAX, ..Default::default() };
+    assert_eq!(Cache::new(&cfg).stats().capacity, 65_536);
 }

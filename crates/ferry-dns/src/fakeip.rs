@@ -12,9 +12,8 @@ use lru::LruCache;
 /// recycled instead.
 const MAX_PROBES: u64 = 64;
 
-/// Mappings the IPv6 pool keeps at most. The range itself is practically
-/// endless, so this, not the range, is what bounds its memory.
-const V6_MAX_ENTRIES: usize = 65_536;
+/// Bound retained mappings independently of the size of either address range.
+const MAX_MAPPINGS: usize = 65_536;
 
 /// FNV-1a. Must give the same result in every run and every build, which the
 /// standard library's hashers do not promise.
@@ -142,7 +141,7 @@ impl FakeIpPool {
         let first = network + 3;
         let last = broadcast - 1;
         let capacity = (last - first + 1) as u64;
-        Ok(Self { network, mask, first, last, slots: Slots::new(capacity, capacity as usize) })
+        Ok(Self { network, mask, first, last, slots: Slots::new(capacity, MAX_MAPPINGS) })
     }
 
     /// The TUN device's own address (first host).
@@ -232,7 +231,7 @@ impl FakeIpPool6 {
         }
         let size = 1u128 << (128 - prefix as u32);
         let capacity = (size - 3).min(u64::MAX as u128) as u64;
-        Ok(Self { network, mask, prefix, first: network + 3, slots: Slots::new(capacity, V6_MAX_ENTRIES) })
+        Ok(Self { network, mask, prefix, first: network + 3, slots: Slots::new(capacity, MAX_MAPPINGS) })
     }
 
     /// The TUN device's own IPv6 address (first host).
@@ -501,10 +500,10 @@ mod tests {
         // A large one stops at the mapping limit, dropping the oldest names.
         let pool = FakeIpPool6::new("fdfe:dcba:9876::/64").unwrap();
         let first = pool.assign("first.example");
-        for i in 0..V6_MAX_ENTRIES {
+        for i in 0..MAX_MAPPINGS {
             pool.assign(&format!("n{i}.example"));
         }
-        assert_eq!(pool.len(), V6_MAX_ENTRIES);
+        assert_eq!(pool.len(), MAX_MAPPINGS);
         assert_eq!(pool.domain_of(first), None, "the oldest mapping went first");
         let inner = pool.slots.inner.lock().unwrap();
         assert_eq!(inner.by_domain.len(), inner.by_ip.len());
@@ -529,4 +528,11 @@ mod tests {
         assert!(!f.matches("example.org"));
         assert!(!DomainFilter::new::<&str>(&[]).matches("anything.example"));
     }
+}
+
+#[test]
+fn audit_large_v4_range_is_sparse_and_bounded() {
+    let pool = FakeIpPool::new("10.0.0.1/8").unwrap();
+    assert!(pool.capacity() > MAX_MAPPINGS);
+    assert_eq!(pool.slots.max_entries, MAX_MAPPINGS);
 }

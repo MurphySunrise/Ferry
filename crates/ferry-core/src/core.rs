@@ -452,10 +452,16 @@ fn load_settings(dir: &std::path::Path) -> anyhow::Result<Settings> {
 /// another user.
 fn load_or_create_secret(dir: &std::path::Path, owner: Option<u32>) -> anyhow::Result<String> {
     let path = dir.join("secret");
-    let secret = std::fs::read_to_string(&path)
-        .ok()
+    use std::os::unix::fs::MetadataExt;
+    // Only reuse a private, regular file held by the intended user. Merely
+    // changing ownership would leave the previous user's copy valid.
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let uid = owner.unwrap_or_else(|| unsafe { libc::geteuid() });
+    let secret = std::fs::symlink_metadata(&path).ok()
+        .filter(|m| m.is_file() && m.uid() == uid && m.mode() & 0o077 == 0 && m.nlink() == 1 && m.len() <= 4096)
+        .and_then(|_| std::fs::read_to_string(&path).ok())
         .map(|s| s.trim().to_string())
-        .filter(|s| s.len() >= 16)
+        .filter(|s| s.len() >= 16 && s.bytes().all(|b| b.is_ascii_graphic()))
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     fsutil::write_private_for(&path, secret.as_bytes(), owner)?;
     Ok(secret)
@@ -523,7 +529,12 @@ impl Core {
             }
         }
         #[cfg(feature = "full")]
-        dialer.set_ipv6(dns.ipv6_policy().answers_aaaa());
+        {
+            let policy = dns.ipv6_policy();
+            dialer.set_ipv6(policy.answers_aaaa());
+            dialer.block_ipv6(policy == ferry_dns::Ipv6Policy::Block);
+            direct_dialer.block_ipv6(policy == ferry_dns::Ipv6Policy::Block);
+        }
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
         dispatcher.app_exits.store(Arc::new(settings.app_exits.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
@@ -1313,6 +1324,8 @@ impl Core {
                 // `block`: no IPv6 destination is carried, from any entry.
                 self.dispatcher.set_ipv6_block(policy == ferry_dns::Ipv6Policy::Block);
                 // Proxy servers' IPv6 addresses only while AAAA is answered.
+                self.dialer.block_ipv6(policy == ferry_dns::Ipv6Policy::Block);
+                self.direct_dialer.block_ipv6(policy == ferry_dns::Ipv6Policy::Block);
                 self.dialer.set_ipv6(policy.answers_aaaa());
                 *self.dns_state.lock() = DnsState { cfg: Some(cfg), findings, error: None };
             }
@@ -1464,7 +1477,7 @@ impl Core {
         release_free_memory();
         // The caller (an import or update request) still holds the profile
         // text at this point; ask again once it has let go.
-        tokio::spawn(async {
+        let deferred_trim = tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             release_free_memory();
         });
@@ -1473,7 +1486,7 @@ impl Core {
         // now that it runs; updates and health checks start (see providers).
         crate::providers::persist(&loaded.cache_writes);
         let provider_tasks = crate::providers::spawn(self, &runtime, loaded.plan);
-        let mut tasks = vec![tokio::spawn(health_checks(self.clone(), runtime))];
+        let mut tasks = vec![deferred_trim, tokio::spawn(health_checks(self.clone(), runtime))];
         tasks.extend(provider_tasks);
         if !loaded.pending_sets.is_empty() || loaded.wants_geoip {
             tasks.push(tokio::spawn(fetch_assets(self.clone(), self.dispatcher.runtime.load_full(), loaded.pending_sets, loaded.wants_geoip, geox)));
@@ -4541,4 +4554,16 @@ mod audit_regressions {
         let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut reply)).await.unwrap().unwrap();
         assert_eq!(n, 0);
     }
+}
+
+#[test]
+fn audit_reissue_control_secret_after_unsafe_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = testing::TempDir::new("audit-key");
+    let path = dir.0.join("secret");
+    let previous = load_or_create_secret(&dir.0, None).unwrap();
+    assert!(load_or_create_secret(&dir.0, None).unwrap() == previous);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load_or_create_secret(&dir.0, None).unwrap() != previous);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 }
