@@ -154,6 +154,8 @@ pub struct Checked {
 enum Consent {
     /// The user saw the report and wants the update.
     Accepted,
+    /// Approved a snapshot from the held-update report.
+    Held,
     /// The user is there and has not seen the report: new risks are
     /// answered with 409, the GUI shows the report and asks.
     Ask,
@@ -1421,7 +1423,7 @@ impl Core {
             let source = Source::Text { id: target.as_deref(), text: &content };
             let (mut report, _) = self.examine(source, None, Some(&fetched), true)?;
             if let Some(id) = &target {
-                report.mark_new_given(&self.stored_report(id), &self.accepted(id));
+                self.check_update(id, &content, &mut report);
             }
             report
         };
@@ -1437,6 +1439,16 @@ impl Core {
     /// compare); empty when it cannot be read.
     fn stored_report(&self, id: &str) -> crate::compat::Report {
         self.examine(Source::Stored(id), None, None, true).map(|(report, _)| report).unwrap_or_default()
+    }
+
+    /// Preview, held reports and unattended updates must make the same decision.
+    fn check_update(&self, id: &str, content: &str, report: &mut crate::compat::Report) {
+        report.mark_new_given(&self.stored_report(id), &self.accepted(id));
+        if let Ok(old) = self.profiles.read(id) {
+            if old != content {
+                crate::compat::check_transition(&old, content, report);
+            }
+        }
     }
 
     /// Imports a profile [`check_profile`] kept. `accept`: the user saw the
@@ -1537,7 +1549,7 @@ impl Core {
         accept: bool,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let staged = self.profiles.take_staged(token).ok_or_else(stage_gone)?;
-        if staged.target.as_deref() != Some(id) {
+        if staged.from_held || staged.target.as_deref() != Some(id) {
             return Err(CoreError::BadRequest("这份检查结果不是这个订阅的更新".into()));
         }
         let consent = if accept { Consent::Accepted } else { Consent::Ask };
@@ -1552,13 +1564,23 @@ impl Core {
     /// compatibility report as of now, the new findings marked.
     ///
     /// [`update_unconfirmed`]: Core::update_unconfirmed
-    pub async fn held_report(self: &Arc<Self>, id: &str) -> CoreResult<crate::compat::Report> {
+    pub async fn held_report(self: &Arc<Self>, id: &str) -> CoreResult<(crate::profiles::HeldUpdate, Checked)> {
         let content = self.held_content(id)?;
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
         let _guard = self.reload_lock.lock().await;
+        if self.held_content(id)? != content {
+            return Err(CoreError::Conflict("待确认的更新已经变化，请重新查看".into()));
+        }
+        let held = self.profiles.get(id).and_then(|m| m.held)
+            .ok_or_else(|| CoreError::Conflict("这份更新已经失效".into()))?;
         let (mut report, _) = self.examine(Source::Text { id: Some(id), text: &content }, None, Some(&fetched), true)?;
-        report.mark_new_given(&self.stored_report(id), &self.accepted(id));
-        Ok(report)
+        self.check_update(id, &content, &mut report);
+        let stage = (!report.is_blocking()).then(|| {
+            let mut staged = crate::profiles::Staged::new(content, SubscriptionInfo::default(), None, None, Some(id.into()), fetched);
+            staged.from_held = true;
+            self.profiles.stage(staged)
+        });
+        Ok((held, Checked { report, stage }))
     }
 
     fn held_content(&self, id: &str) -> CoreResult<String> {
@@ -1570,22 +1592,21 @@ impl Core {
 
     /// Applies the update held for profile `id`: the user saw why it was
     /// held and wants it. What it brings is remembered as accepted.
-    pub async fn apply_held(self: &Arc<Self>, id: &str) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
-        let content = self.held_content(id)?;
-        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
-        // The quota and the rhythm the server sent were noted when it was held.
-        let info = SubscriptionInfo::default();
-        self.replace_content(id, &content, &info, &fetched, Consent::Accepted).await.map(Updated::into_applied)
+    pub async fn apply_held(self: &Arc<Self>, id: &str, token: &str) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        let staged = self.profiles.take_staged(token)
+            .filter(|s| s.from_held && s.target.as_deref() == Some(id))
+            .ok_or_else(|| CoreError::Conflict("请重新查看待确认的更新后再应用".into()))?;
+        self.replace_content(id, &staged.content, &staged.info, &staged.fetched, Consent::Held).await.map(Updated::into_applied)
     }
 
     /// Drops the update held for profile `id`: the user does not want it.
     /// The automatic update leaves the same content alone from then on; a
     /// different version is checked like any other.
-    pub async fn discard_held(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
+    pub async fn discard_held(self: &Arc<Self>, id: &str, fingerprint: &str) -> CoreResult<ProfileMeta> {
         let _guard = self.reload_lock.lock().await;
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
-        if meta.held.is_none() {
-            return Err(CoreError::Conflict("这个订阅没有等待确认的更新".into()));
+        if meta.held.as_ref().is_none_or(|v| v.fingerprint != fingerprint) {
+            return Err(CoreError::Conflict("待确认的更新已经变化，请重新查看".into()));
         }
         self.profiles.discard_held(id, true).map_err(|e| CoreError::Internal(format!("没能保存：{e:#}")))
     }
@@ -1614,6 +1635,11 @@ impl Core {
         consent: Consent,
     ) -> CoreResult<Updated> {
         let _guard = self.reload_lock.lock().await;
+        // Atomic with the replacement, even if another download ran while
+        // the user was reading the report. Never fetch the providers again.
+        if consent == Consent::Held && self.held_content(id)? != content {
+            return Err(CoreError::Conflict("待确认的更新已经变化，请重新查看".into()));
+        }
         let (mut report, prepared) = self.examine(Source::Text { id: Some(id), text: content }, None, Some(fetched), true)?;
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -1629,13 +1655,13 @@ impl Core {
         // report says now is what restarting with the stored file would do.
         let unchanged = self.profiles.read(id).is_ok_and(|stored| stored == content);
         if !unchanged {
-            report.mark_new_given(&self.stored_report(id), &meta.accepted);
+            self.check_update(id, content, &mut report);
         }
         let mut accepted = Vec::new();
         if report.has_new_problems() {
             let risks = report.new_risks().count();
             match consent {
-                Consent::Accepted => accepted = report.new_risks().map(crate::compat::Finding::identity).collect(),
+                Consent::Accepted | Consent::Held => accepted = report.new_risks().map(crate::compat::Finding::identity).collect(),
                 Consent::Ask => {
                     return Err(CoreError::Conflict(format!("这次更新带来 {risks} 处新的兼容性问题，确认后才能更新")));
                 }

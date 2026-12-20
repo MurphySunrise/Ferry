@@ -263,6 +263,8 @@ pub struct Staged {
     pub target: Option<String>,
     /// What the check downloaded for its providers and rule sets.
     pub fetched: crate::providers::Fetched,
+    /// This approval is valid only while the same update is still held.
+    pub from_held: bool,
     at: Instant,
 }
 
@@ -275,7 +277,7 @@ impl Staged {
         target: Option<String>,
         fetched: crate::providers::Fetched,
     ) -> Staged {
-        Staged { content, info, url, name, target, fetched, at: Instant::now() }
+        Staged { content, info, url, name, target, fetched, from_held: false, at: Instant::now() }
     }
 }
 

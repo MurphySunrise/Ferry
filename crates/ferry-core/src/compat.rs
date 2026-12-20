@@ -1401,3 +1401,76 @@ pub fn listener_refs(section: &listeners::Section, registry: &Registry) -> Vec<F
 #[cfg(all(test, feature = "full"))]
 #[path = "compat_tests.rs"]
 mod tests;
+
+/// A valid new file can still remove a restriction. Compare the two versions
+/// after marking ordinary findings, so earlier approvals of a generic message
+/// never authorise removal of an unrelated binding or protected destination.
+pub(crate) fn check_transition(old: &str, new: &str, report: &mut Report) {
+    let mut hold = |message: &str, field: &str| {
+        let mut finding = warning(Category::Direct, message).at(field);
+        finding.new = true;
+        report.push(finding);
+    };
+    let (Ok(before), Ok(after)) = (Profile::parse(old), Profile::parse(new)) else {
+        hold("无法对比更新前后的出口限制，请核对后再应用", "rules");
+        return;
+    };
+    let has_nodes = |p: &Profile| !p.proxies.is_empty() || !p.proxy_providers.is_empty();
+    if has_nodes(&before) && !has_nodes(&after) {
+        hold("更新会移除所有节点和节点集，原有代理出口将不可用", "proxies");
+    }
+    #[cfg(feature = "full")]
+    {
+        let blocks = |p: &Profile| crate::dns::plan(Some(p)).is_ok_and(|plan| plan.ipv6() == ferry_dns::Ipv6Policy::Block);
+        if blocks(&before) && !blocks(&after) {
+            hold("更新会取消 IPv6 阻断", "dns.ipv6-policy");
+        }
+    }
+    let previous = listeners::parse(old);
+    for next in listeners::parse(new).specs {
+        for prior in previous.specs.iter().filter(|s| s.name == next.name || s.port == next.port) {
+            if prior.proxy.is_some() && prior.proxy != next.proxy {
+                hold("独立端口指定的出口被替换或取消", &format!("listeners › {}", next.name));
+            }
+            if !prior.users.is_empty() && next.users.is_empty() {
+                hold("独立端口将不再要求身份验证", &format!("listeners › {}", next.name));
+            }
+        }
+    }
+
+    let mut direct = std::collections::HashSet::from(["DIRECT"]);
+    direct.extend(after.proxies.iter().filter(|p| p.kind.eq_ignore_ascii_case("direct")).map(|p| p.name.as_str()));
+    if before.proxies.iter().any(|p| !p.kind.eq_ignore_ascii_case("direct") && direct.contains(p.name.as_str())) {
+        hold("原有代理节点变成了同名直连出口", "proxies");
+    }
+
+    // A direct rule moved ahead of a previous exception no longer protects
+    // that destination. Compare the prefix of each existing direct rule.
+    let mut prior_positions = HashMap::new();
+    for (index, line) in before.rules.iter().enumerate() {
+        prior_positions.entry(line.trim()).or_insert(index);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut checked = 0;
+    for line in &after.rules {
+        let parts = crate::rules::split_top(line);
+        let catch_all = matches!(parts[0].to_ascii_uppercase().as_str(), "MATCH" | "FINAL");
+        let target = parts.get(if catch_all { 1 } else { 2 });
+        if target.is_some_and(|name| direct.contains(name)) {
+            if let Some(&end) = prior_positions.get(line.trim()) {
+                while checked < end {
+                    let earlier = before.rules[checked].trim();
+                    checked += 1;
+                    let prev = crate::rules::split_top(earlier);
+                    if !seen.contains(earlier) && !prev.get(2).is_some_and(|name| direct.contains(name)) {
+                        hold("直连规则之前的保护规则已删除、修改或后移，请核对出口", "rules");
+                        return;
+                    }
+                }
+            } else if !catch_all {
+                hold("新增了可能让部分流量直接连接的规则", "rules");
+            }
+        }
+        seen.insert(line.trim());
+    }
+}

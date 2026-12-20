@@ -405,8 +405,8 @@ export default {
     // update) and brings new risks is not applied: the core keeps it with
     // the profile (`held`) until the user applies or discards it here.
     const heldPath = (profile) => `/ferry/profiles/${encodeURIComponent(profile.id)}/held`;
-    async function applyHeld(profile, button) {
-      const done = await busy(button, '更新中…', () => call('POST', heldPath(profile)));
+    async function applyHeld(profile, button, stage) {
+      const done = await busy(button, '更新中…', () => call('POST', heldPath(profile), { stage }));
       if (!done) return;
       closeReport();
       toast(`${profile.name} 已更新`, 'ok');
@@ -414,7 +414,7 @@ export default {
       load();
     }
     async function discardHeld(profile, button) {
-      const done = await busy(button, '放弃中…', () => call('DELETE', heldPath(profile)));
+      const done = await busy(button, '放弃中…', () => call('DELETE', heldPath(profile), { fingerprint: profile.held.fingerprint }));
       if (!done) return;
       closeReport();
       toast(`已放弃 ${profile.name} 的这次更新，仍在使用原来的版本`);
@@ -431,10 +431,10 @@ export default {
       }
       showReport(reportPanel(held.report, {
         title: `「${profile.name}」等待确认的更新`,
-        subtitle: `${relTime(profile.held.at)}下载`,
+        subtitle: `${relTime(held.held.at)}下载`,
         mode: 'held',
-        apply: held.report.verdict === 'blocking' ? null : (btn) => applyHeld(profile, btn),
-        discard: (btn) => discardHeld(profile, btn),
+        apply: held.report.verdict === 'blocking' ? null : (btn) => applyHeld(profile, btn, held.stage),
+        discard: (btn) => discardHeld({ ...profile, held: held.held }, btn),
         close: closeReport,
       }));
     }

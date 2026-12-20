@@ -1444,7 +1444,10 @@ async function handle(req, res) {
       if (seg[3] === 'held') {
         if (!profile.held) return fail(res, 409, '这个订阅没有等待确认的更新');
         await later(300);
-        if (method === 'GET') return send(res, 200, { held: profile.held, report: compatReport('update-new') });
+        if (method === 'GET') return send(res, 200, { held: profile.held, stage: 'held-mock', report: compatReport('update-new') });
+        const decision = await readJson(req).catch(() => ({}));
+        if (method === 'POST' && decision.stage !== 'held-mock') return fail(res, 409, '请重新查看待确认的更新');
+        if (method === 'DELETE' && decision.fingerprint !== profile.held.fingerprint) return fail(res, 409, '待确认的更新已经变化');
         if (method === 'POST') {
           delete profile.held;
           profile.updatedAt = new Date().toISOString();

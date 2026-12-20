@@ -969,7 +969,7 @@ fn parse_matcher(kind: &str, payload: &str, ctx: &ParseCtx<'_>) -> Result<Matche
 }
 
 /// Splits at commas that are not inside parentheses.
-fn split_top(s: &str) -> Vec<&str> {
+pub(crate) fn split_top(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;

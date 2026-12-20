@@ -880,20 +880,23 @@ async fn update_profile(State(core): State<App>, Path(id): Path<String>, body: a
 /// The update held for a profile: when it was downloaded, why it is held
 /// (`reasons`) and its whole compatibility report as of now.
 async fn held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let report = core.held_report(&id).await?;
-    let held = core.profiles.get(&id).and_then(|meta| meta.held);
-    Ok(Json(json!({ "held": held, "report": report.to_json() })))
+    let (held, checked) = core.held_report(&id).await?;
+    Ok(Json(json!({ "held": held, "report": checked.report.to_json(), "stage": checked.stage })))
 }
 
-/// Applies the held update: the user saw why it was held.
-async fn apply_held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let (meta, report) = core.apply_held(&id).await?;
+fn held_field(body: &[u8], key: &str) -> ApiResult<String> {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    value[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+        .ok_or_else(|| CoreError::Conflict("请重新查看待确认的更新".into()).into())
+}
+
+async fn apply_held_update(State(core): State<App>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let (meta, report) = core.apply_held(&id, &held_field(&body, "stage")?).await?;
     Ok(profile_with_report(&core, &meta, &report))
 }
 
-/// Discards the held update; the version in use stays.
-async fn discard_held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let meta = core.discard_held(&id).await?;
+async fn discard_held_update(State(core): State<App>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let meta = core.discard_held(&id, &held_field(&body, "fingerprint")?).await?;
     Ok(Json(profile_json(&core, &meta)))
 }
 

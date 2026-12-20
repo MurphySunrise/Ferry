@@ -260,7 +260,9 @@ async fn a_held_update_is_shown_applied_on_request_and_what_was_accepted_does_no
     assert!(api.profile(&id).await["held"]["reasons"][0]["message"].as_str().unwrap().contains("MATCH,DIRECT"));
 
     // Accepting it applies exactly what was held.
-    let (code, applied) = api.call("POST", &format!("/ferry/profiles/{id}/held"), None).await;
+    let held_path = format!("/ferry/profiles/{id}/held");
+    let shown = api.get(&held_path).await;
+    let (code, applied) = api.call("POST", &held_path, Some(serde_json::json!({"stage": shown["stage"]}))).await;
     assert_eq!(code, 200, "{applied}");
     assert!(applied.get("held").is_none() && applied["report"]["findings"].is_array(), "{applied}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
@@ -305,7 +307,7 @@ async fn a_held_update_is_shown_applied_on_request_and_what_was_accepted_does_no
     // A later version without the risk replaces what was held, unasked;
     // what it changes is harmless: a setting Ferry does not know (an
     // `info` finding that is new) and one more rule.
-    let harmless = format!("some-setting-ferry-does-not-know: 1\n{}", third.replace("example.test", "example.org"));
+    let harmless = format!("some-setting-ferry-does-not-know: 1\n{}", third.replace("  - MATCH,DIRECT", "  - DOMAIN,example.org,PROXY\n  - MATCH,DIRECT"));
     server.serve(200, &harmless);
     let checked = core.check_profile(CheckRequest { id: Some(id.clone()), update: true, ..Default::default() }).await.unwrap();
     assert!(checked.report.findings.iter().any(|f| f.new && !f.risky()), "it does bring a new finding: {:?}", checked.report.findings);
@@ -361,7 +363,8 @@ async fn every_way_to_update_goes_through_the_same_check() {
 
     // Discarded: gone, the version in use stays, and the automatic update
     // leaves the same content alone...
-    let (code, body) = api.call("DELETE", &held, None).await;
+    let fingerprint = api.profile(&id).await["held"]["fingerprint"].clone();
+    let (code, body) = api.call("DELETE", &held, Some(serde_json::json!({"fingerprint": fingerprint}))).await;
     assert_eq!(code, 200, "{body}");
     assert!(body.get("held").is_none());
     assert_eq!(api.call("DELETE", &held, None).await.0, 409);
@@ -376,7 +379,8 @@ async fn every_way_to_update_goes_through_the_same_check() {
     server.serve(200, &risky_again);
     automatic_update(&core).await;
     assert!(core.profiles.get(&id).unwrap().held.is_some());
-    assert_eq!(api.call("DELETE", &held, None).await.0, 200);
+    let fingerprint = api.profile(&id).await["held"]["fingerprint"].clone();
+    assert_eq!(api.call("DELETE", &held, Some(serde_json::json!({"fingerprint": fingerprint}))).await.0, 200);
     // ... and the user asking for the update by hand sees it again.
     assert_eq!(api.call("POST", &update, None).await.0, 409);
     assert!(core.profiles.get(&id).unwrap().held.is_some());
@@ -438,4 +442,68 @@ async fn an_update_that_cannot_be_held_is_not_applied_either() {
     let reopened = ProfileStore::open(&profiles).unwrap();
     assert!(reopened.get(&id).unwrap().held.is_none());
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn approving_or_discarding_an_old_report_cannot_change_its_replacement() {
+    let (node, dest, own) = (Node::new().await, Probe::new().await, Probe::new().await);
+    let first = v1(&node, &own);
+    let server = Subscription::new(&first).await;
+    let dir = TempDir::new("stale-approval");
+    let core = start(&dir, serde_json::json!({})).await;
+    let id = core.import_profile(None, Some(server.url.clone()), None).await.unwrap().id;
+    let api = Api::of(&core).await;
+    let path = format!("/ferry/profiles/{id}/held");
+    server.serve(200, &node_unusable(&node, &own));
+    automatic_update(&core).await;
+    let shown = api.get(&path).await;
+    let next = goes_direct_by_rule(&node, &own);
+    server.serve(200, &next);
+    automatic_update(&core).await;
+    let approve = serde_json::json!({"stage": shown["stage"]});
+    let drop_old = serde_json::json!({"fingerprint": shown["held"]["fingerprint"]});
+    assert_eq!(api.call("POST", &path, Some(approve)).await.0, 409);
+    assert_eq!(api.call("DELETE", &path, Some(drop_old)).await.0, 409);
+    assert_eq!(api.call("POST", &path, None).await.0, 409);
+    assert_eq!(core.profiles.held_content(&id).unwrap(), next);
+    assert_eq!(core.profiles.read(&id).unwrap(), first);
+    assert_eq!(exit(&core, &node, &dest).await, "node");
+    let stage = api.get(&path).await["stage"].clone();
+    let approve = serde_json::json!({"stage": stage});
+    assert_eq!(api.call("POST", &path, Some(approve.clone())).await.0, 200);
+    assert_eq!(api.call("POST", &path, Some(approve)).await.0, 409);
+    assert_eq!(exit(&core, &node, &dest).await, "direct");
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn automatic_updates_cannot_remove_local_restrictions_silently() {
+    let (node, dest, own) = (Node::new().await, Probe::new().await, Probe::new().await);
+    let v = v1(&node, &own);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let listener = |proxy: &str| format!("listeners:\n  - {{name: work, type: http, port: {}, proxy: {proxy}}}\n{v}", port);
+    let mut changes = vec![
+        ("all nodes removed", v.clone(), "rules: ['MATCH,DIRECT']".to_string()),
+        ("remove binding", listener("REJECT"), listener("REJECT").replace(", proxy: REJECT", "")),
+        ("logical catch-all", v.clone(), v.replace("MATCH,PROXY", "OR,((NETWORK,TCP),(NETWORK,UDP)),DIRECT\n  - MATCH,PROXY")),
+        ("remove protected rule", v.replace("MATCH,PROXY", "DST-PORT,3478,PROXY\n  - MATCH,DIRECT"), goes_direct_by_rule(&node, &own)),
+    ];
+    #[cfg(feature = "full")]
+    changes.push(("disable block", format!("dns:\n  ipv6-policy: block\n{v}"), format!("dns:\n  ipv6-policy: direct\n{v}")));
+    for (label, old, next) in changes {
+        let dir = TempDir::new("downgrade");
+        let core = start(&dir, serde_json::json!({})).await;
+        let server = Subscription::new(&old).await;
+        let id = core.import_profile(None, Some(server.url.clone()), None).await.unwrap().id;
+        server.serve(200, &next);
+        let checked = core.check_profile(CheckRequest { id: Some(id.clone()), update: true, ..Default::default() }).await.unwrap();
+        assert!(checked.report.has_new_problems(), "{label}");
+        automatic_update(&core).await;
+        assert_eq!(core.profiles.read(&id).unwrap(), old, "{label}");
+        assert_eq!(core.profiles.held_content(&id).unwrap(), next, "{label}");
+        if !old.contains("MATCH,DIRECT") {
+            assert_eq!(exit(&core, &node, &dest).await, "node", "{label}");
+        }
+        core.shutdown().await;
+    }
 }
