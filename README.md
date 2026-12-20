@@ -20,6 +20,30 @@
 | 代理开着，却不知道规则有没有生效 | 在「连接」里按程序、协议、规则或出口筛选，查看实际节点、接管方式及双向流量。 |
 | 退出代理后，原来的网络设置丢了 | 接管前记录各网络服务的代理设置，默认避开已有代理。关闭时按记录恢复，卸载遇到未完成的恢复操作会保留记录供重试。 |
 
+## 与主流代理软件相比，Ferry 优化了什么？
+
+[Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) 内置 Mihomo。它的[自动选择](https://wiki.metacubex.one/config/proxy-groups/url-test/)和 [sing-box 的 URLTest](https://sing-box.sagernet.org/configuration/outbound/urltest/) 都可以在多个节点之间择优。[Surge 的智能策略组](https://manual.nssurge.com/policy-groups/smart.html)还会参考真实连接质量。Ferry 重点处理三个更具体的问题。
+
+### 选定一个节点后，能不能只换入口？
+
+**可以，前提是节点域名解析出了多个 IP。** 比如同一节点有三个入口，晚高峰其中一个开始丢包。Ferry 会结合各入口的延迟、抖动、成功率和实际连接结果，为新连接挑选地址。你可以在「代理」页查看每个地址的表现和切换原因，无需把同一节点拆成多条配置。
+
+当前入口仍可用时，只有同一个候选地址连续两轮的[综合评分](crates/ferry-common/src/net/quality.rs)都比当前入口低至少 15%，且每轮相差至少 15 毫秒，Ferry 才会切换。这样可以避免因短时波动频繁换入口。当前入口失败时，Ferry 可以直接换到可用的备选地址。
+
+### 开了虚拟网卡，为什么有些 UDP 连接仍然绕过去？
+
+[Mihomo 的 TUN](https://wiki.metacubex.one/config/inbound/tun/) 和 [Surge 的增强模式](https://manual.nssurge.com/features/enhanced-mode.html) 都能接管不使用系统代理的流量。但应用如果把连接绑定到物理网卡地址，单靠默认路由可能接不住。
+
+Ferry 的 macOS 严格模式会[每秒检查所选程序的 IPv4 端口](crates/ferry-core/src/strict.rs)，用系统防火墙将符合条件的流量引入 TUN。应用重连换了源端口，规则会跟着更新。扫描有时间差，归属不明的共享端口不会按程序强行接管。
+
+在「连接」页找到对应的 UDP 记录，查看接管方式是「TUN（路由）」还是「TUN（严格模式）」，再核对实际出口和收发字节数，就能判断这条连接有没有收到回包。
+
+### 订阅更新后，同名节点还是原来那个吗？
+
+[按程序分流](https://manual.nssurge.com/rules/process.html)可以指定应用使用哪条策略。对支持出口保护的应用，Ferry 还会[核对已确认的节点配置](crates/ferry-core/src/exits.rs)。例如节点仍叫「工作线路」，但订阅把服务器地址换了，Ferry 会阻止匹配的新连接，等你重新确认。检查的是节点配置，服务商在后台更换公网出口 IP 未必会触发提示。
+
+以上对比针对公开文档描述的功能和 Ferry 当前实现。尚未进行同一设备、同一线路下的横向性能测试，无法据此判断哪款软件更快或更省内存。
+
 ## 第一次使用
 
 1. 在「订阅」导入自己的 Clash 格式订阅链接或本地 YAML 文件，检查兼容性提示。Ferry 不提供节点或订阅。
