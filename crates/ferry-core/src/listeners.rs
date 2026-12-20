@@ -598,24 +598,20 @@ impl Listeners {
     /// Records the user's choice for one listener (`None`: follow the
     /// profile) and saves it.
     pub fn set_override(&self, name: &str, enable: Option<bool>) -> std::io::Result<()> {
-        let snapshot = {
-            let mut overrides = self.overrides.lock();
-            match enable {
-                Some(on) => {
-                    overrides.insert(name.to_string(), on);
-                }
-                None => {
-                    overrides.remove(name);
-                }
-            }
-            overrides.clone()
-        };
-        let mut doc = json!({ "enabled": snapshot });
+        // Serialize the whole read/modify/publish, including the rename.
+        let mut current = self.overrides.lock();
+        let mut next = current.clone();
+        match enable {
+            Some(on) => { next.insert(name.to_string(), on); }
+            None => { next.remove(name); }
+        }
+        let mut doc = json!({ "enabled": next });
         if let Some(why) = &self.held {
             doc["held"] = json!(why);
         }
-        let bytes = serde_json::to_vec_pretty(&doc).unwrap_or_default();
-        crate::fsutil::write(&self.path, &bytes)
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&doc)?)?;
+        *current = next;
+        Ok(())
     }
 
     /// Brings the running listeners in line with the profile, the user's
@@ -762,6 +758,7 @@ impl Core {
     /// Turns one of the profile's listeners on or off (`None`: as the
     /// profile says), remembered across restarts and profile updates.
     pub async fn set_listener_enabled(&self, name: &str, enable: Option<bool>) -> CoreResult<()> {
+        let _change = self.listener_change().await?;
         if !self.listeners.has(name) {
             return Err(CoreError::NotFound(format!("当前配置里没有名为 {name} 的监听器")));
         }
@@ -773,6 +770,7 @@ impl Core {
             Some(false) => info!("监听器「{name}」已停用"),
             None => info!("监听器「{name}」恢复为按配置文件"),
         }
+        drop(_change);
         self.sync_listeners().await;
         Ok(())
     }
@@ -1749,4 +1747,15 @@ mod live_tests {
         std::fs::remove_file(&record).unwrap();
         assert_eq!(read_overrides(&record), (BTreeMap::new(), None));
     }
+}
+
+#[test]
+fn audit_listener_switch_save_error_preserves_overrides() {
+    let dir = crate::core::testing::TempDir::new("audit-switch");
+    let listeners = Listeners::new(&dir.0);
+    listeners.set_override("local", Some(false)).unwrap();
+    std::fs::remove_file(&listeners.path).unwrap();
+    std::fs::create_dir(&listeners.path).unwrap();
+    assert!(listeners.set_override("local", Some(true)).is_err());
+    assert_eq!(listeners.overrides().get("local"), Some(&false));
 }

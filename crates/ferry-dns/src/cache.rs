@@ -146,6 +146,19 @@ impl Cache {
     }
 
     /// Empties the cache (the network changed, or the domain sets did).
+    pub fn prune_expired(&mut self, now: Instant) {
+        // Expiration order differs from LRU order. Preserve live and
+        // deliberately stale entries without changing their recency.
+        let expired: Vec<_> = self.map.iter()
+            .filter(|(_, entry)| entry.stale_until <= now)
+            .map(|(question, _)| question.clone())
+            .collect();
+        for question in expired {
+            self.map.pop(&question);
+            self.stats.expired += 1;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.map.clear();
         self.stats.flushes += 1;
@@ -253,6 +266,19 @@ mod tests {
         assert_eq!((stats.entries, stats.capacity, stats.evictions), (3, 3, 1));
         // A size of zero still holds one answer instead of panicking.
         assert_eq!(Cache::new(&CacheConfig { size: 0, ..CacheConfig::default() }).stats().capacity, 1);
+    }
+
+    #[test]
+    fn audit_expiry_keeps_stale_window_without_new_queries() {
+        let mut cache = Cache::new(&CacheConfig { min_ttl: 1, serve_stale: 5, ..Default::default() });
+        let now = Instant::now();
+        let (bytes, parsed) = answer("short.test", 1);
+        cache.put(question("short.test"), bytes, &parsed, now);
+        cache.prune_expired(now + secs(2));
+        assert_eq!(cache.map.len(), 1);
+        cache.prune_expired(now + secs(6));
+        assert_eq!(cache.map.len(), 0);
+        assert_eq!(cache.stats().expired, 1);
     }
 
     #[test]

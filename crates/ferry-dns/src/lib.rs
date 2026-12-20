@@ -1090,6 +1090,19 @@ impl Dns {
         }
     }
 
+    /// Return unused answers and idle upstream connections even when
+    /// no further question arrives. Fake-IP leases are deliberately kept.
+    pub fn prune_expired(&self) {
+        let engine = self.engine();
+        let now = std::time::Instant::now();
+        for set in engine.sets() {
+            set.cache.lock().unwrap().prune_expired(now);
+        }
+        for upstream in &engine.upstreams {
+            upstream.prune_idle();
+        }
+    }
+
     /// Cache and pool counters.
     pub fn stats(&self) -> DnsStats {
         let engine = self.engine();

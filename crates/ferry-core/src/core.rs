@@ -671,6 +671,12 @@ impl Core {
         Ok(core)
     }
 
+    pub(crate) async fn listener_change(&self) -> CoreResult<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.reload_lock.lock().await;
+        self.running()?;
+        Ok(guard)
+    }
+
     fn running(&self) -> CoreResult<()> {
         if self.dispatcher.stopping() {
             return Err(CoreError::Conflict("内核正在退出".into()));
@@ -744,12 +750,14 @@ impl Core {
         Ok(())
     }
 
-    fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
+    // A request to stop capture must work even if the disk is full. Make
+    // that choice effective in memory and tell the caller if it is temporary.
+    fn disable_capture(&self, change: impl FnOnce(&mut Settings)) -> CoreResult<()> {
         let mut current = self.settings.lock();
         change(&mut current);
-        if let Err(e) = self.write_settings(&current) {
-            warn!("{}", e.message());
-        }
+        self.write_settings(&current).map_err(|e| CoreError::Internal(format!(
+            "关闭请求已执行，但重启后可能恢复旧设置：{}", e.message()
+        )))
     }
 
     pub fn mixed_port(&self) -> u16 {
@@ -2264,12 +2272,12 @@ impl Core {
             // and the next restore (at exit, or recover at the next start)
             // finishes it.
             self.sysproxy_on.store(false, Ordering::Relaxed);
-            self.update_settings(|s| s.sys_proxy = false);
+            let saved = self.disable_capture(|s| s.sys_proxy = false);
             return match result {
                 Ok(report) => {
                     self.log_restore(&report);
                     info!("系统代理已关闭");
-                    Ok(())
+                    saved
                 }
                 Err(e) => {
                     let message = format!("{e:#}");
@@ -2282,7 +2290,10 @@ impl Core {
         // Pointing the system at the core then cuts the machine off, so the
         // wish is recorded and acted on when a configuration loads.
         if let Some(message) = self.hold_while_blocked(&self.held_sysproxy, "系统代理") {
-            self.update_settings(|s| s.sys_proxy = true);
+            if let Err(e) = self.save_settings(|s| s.sys_proxy = true) {
+                self.held_sysproxy.store(false, Ordering::Relaxed);
+                return Err(e);
+            }
             return Err(CoreError::BadRequest(message));
         }
         if let Some(e) = self.listener_error() {
@@ -2306,9 +2317,22 @@ impl Core {
                 return Err(CoreError::Internal(message));
             }
         }
+        if !self.settings.lock().sys_proxy {
+            if let Err(e) = self.save_settings(|s| s.sys_proxy = true) {
+                self.sysproxy_on.store(false, Ordering::Relaxed);
+                let message = match self.sys_restore().await {
+                    Ok(report) => {
+                        self.log_restore(&report);
+                        format!("{}。已执行系统代理恢复，请检查恢复结果", e.message())
+                    }
+                    Err(why) => format!("{}。系统代理恢复也失败，已保留恢复记录：{why:#}", e.message()),
+                };
+                *self.sysproxy_error.lock() = Some(message.clone());
+                return Err(CoreError::Internal(message));
+            }
+        }
         *self.sysproxy_error.lock() = None;
         self.sysproxy_on.store(true, Ordering::Relaxed);
-        self.update_settings(|s| s.sys_proxy = true);
         info!("系统代理已开启{}", if force { "（强制接管）" } else { "" });
         Ok(())
     }
@@ -2731,10 +2755,13 @@ impl Core {
         }
         // The user's wish is recorded first: if starting fails for a reason
         // that can pass (no network yet at boot), `keep_tun_up` keeps trying.
-        if self.settings.lock().tun != enable { self.save_settings(|s| s.tun = enable)?; }
-        if !enable {
+        let saved = if enable {
+            if !self.settings.lock().tun { self.save_settings(|s| s.tun = true)?; }
+            Ok(())
+        } else {
             self.held_tun.store(false, Ordering::Relaxed);
-        }
+            self.disable_capture(|s| s.tun = false)
+        };
         // With nothing valid to route by, capturing all traffic would cut the
         // machine off. The tunnel is started when a configuration loads.
         if enable && self.tun.lock().await.is_none() {
@@ -2847,7 +2874,7 @@ impl Core {
             let core = self.clone();
             self.worker(async move { core.verify_tun().await });
         }
-        Ok(())
+        saved
     }
 
     /// Reads back from the system whether the running tunnel's routes and
@@ -3224,6 +3251,8 @@ async fn trim_memory(core: Arc<Core>) {
     loop {
         if core.wait_or_stop(Duration::from_secs(20)).await { return; }
         core.profiles.prune_staged();
+        #[cfg(feature = "full")]
+        core.dns.prune_expired();
         if crate::api::memory_in_use() > WORTH_TRIMMING {
             release_free_memory();
         }
@@ -4524,6 +4553,37 @@ mod audit_regressions {
         let turn = core.reload_lock.lock().await;
         assert!(matches!(core.select("Choice","DIRECT"), Err(CoreError::Conflict(_))));
         drop(turn);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_proxy_off_survives_disk_failure_and_warns() {
+        let dir = TempDir::new("audit-disable");
+        let core = start(&dir, json!({})).await;
+        core.set_sysproxy(true, false).await.unwrap();
+        let path = dir.0.join("settings.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(core.set_sysproxy(false, false).await.is_err());
+        assert!(!core.sysproxy_on() && !core.settings().sys_proxy);
+        core.change_sysproxy(true, false, true).await.unwrap();
+        assert!(!core.sysproxy_on());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audit_failed_proxy_save_undoes_new_takeover() {
+        let dir = TempDir::new("audit-rollback");
+        let core = start(&dir, json!({})).await;
+        let path = dir.0.join("settings.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        core.system_proxy_calls.lock().clear();
+        assert!(core.set_sysproxy(true, false).await.is_err());
+        assert!(!core.sysproxy_on() && !core.settings().sys_proxy);
+        assert!(matches!(&core.system_proxy_calls.lock()[..], [SysCall::TakeOver { .. }, SysCall::Restore]));
+        assert!(core.set_auto_update(true).is_err());
+        assert!(!core.auto_update());
         core.shutdown().await;
     }
 

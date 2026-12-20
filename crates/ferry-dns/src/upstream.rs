@@ -268,6 +268,10 @@ impl Upstream {
 
     /// Forgets what was learned on the previous network: the server's
     /// resolved address and its idle connections.
+    pub fn prune_idle(&self) {
+        self.idle.lock().unwrap().retain(|(at, _)| at.elapsed() < IDLE_MAX_AGE);
+    }
+
     pub fn reset(&self) {
         *self.resolved.lock().unwrap() = None;
         self.idle.lock().unwrap().clear();
