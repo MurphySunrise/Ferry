@@ -1055,6 +1055,9 @@ impl InboundHandler for Dispatcher {
                 Ok(()) => conn.add_upload(data.len()),
                 Err(e) => {
                     debug!("[UDP] 经 {name} 发往 {out_target} 失败，下个包重建通道：{e}");
+                    // Opening a UDP socket can succeed while every send
+                    // fails. Let the next datagram choose a healthy member.
+                    flow.repick = true;
                     alive.store(false, Ordering::Release);
                 }
             }
@@ -2048,7 +2051,8 @@ mod tests {
     #[async_trait]
     impl OutboundDatagram for RecordTunnel {
         async fn send_to(&self, data: &[u8], target: &Target) -> io::Result<()> {
-            if self.down.lock().contains(&self.name) {
+            let send_only = self.name == "node-a" && self.down.lock().contains(&"send-only");
+            if send_only || self.down.lock().contains(&self.name) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             self.log.lock().push((self.name.to_string(), target.to_string()));
@@ -2906,5 +2910,22 @@ mod tests {
             assert_eq!(rows, want, "{inbound:?}: each destination counts its own bytes");
             app.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_send_errors_leave_the_failed_member_even_if_open_succeeds() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,LB"]);
+        let mut app = App::open(&d, "127.0.0.1:41510".parse().unwrap(), Target::from_host_port("192.0.2.1", 3478));
+        let to = "192.0.2.1:3478";
+        app.ask(to, b"first").await.unwrap();
+        assert_eq!(exits_to(&world.sent(), to), ["node-a"]);
+        world.down.lock().push("send-only");
+        assert!(app.ask(to, b"lost").await.is_none());
+        for _ in 0..3 {
+            app.ask(to, b"new").await.unwrap();
+        }
+        assert_eq!(exits_to(&world.sent(), to), ["node-b"; 3]);
+        app.close().await;
     }
 }

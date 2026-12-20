@@ -1225,8 +1225,14 @@ pub(crate) fn clear_with(
             };
         }
     };
-    // Fails without root; then the record alone decides.
-    let has_rules = runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !normal_rules(&rules).is_empty());
+    let has_rules = match anchor_rules(runner) {
+        Ok(rules) => !rules.is_empty(),
+        Err(_) if record.is_some() => true, // the record is enough to attempt cleanup
+        Err(e) => return Cleanup::Failed {
+            left: Leftover { rules: true, ..Leftover::default() },
+            why: format!("could not verify whether {ANCHOR} is empty: {e}"),
+        },
+    };
     if record.is_none() && !has_rules {
         // At most a stale or unusable file is left; tidy it away.
         let _ = live_record(state_dir, boot, true);
@@ -1348,8 +1354,7 @@ pub(crate) fn clear_with(
 ///
 /// What could not be removed stays on record, and calling this again does
 /// the rest (see [`Cleanup`]). Needs root, like [`crate::start`]: without
-/// it, a record that exists ends in [`Cleanup::Failed`], and rules whose
-/// record was lost go unnoticed.
+/// it, inability to inspect the anchor is reported as [`Cleanup::Failed`].
 pub fn strict_clear(state_dir: &Path) -> Cleanup {
     clear_with(&SystemRunner, state_dir, &boot_session(), &[])
 }
@@ -1378,7 +1383,17 @@ pub(crate) fn loaded_with(runner: &dyn CommandRunner) -> io::Result<bool> {
     // Tells "pf cannot be asked" apart from "there is no such anchor", for
     // which listing its rules may fail as well.
     runner.run(PFCTL, &["-s", "info"])?;
-    Ok(runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).is_ok_and(|rules| !normal_rules(&rules).is_empty()))
+    anchor_rules(runner).map(|rules| !rules.is_empty())
+}
+
+fn anchor_rules(runner: &dyn CommandRunner) -> io::Result<Vec<String>> {
+    match runner.run(PFCTL, &["-a", ANCHOR, "-sr"]) {
+        Ok(rules) => Ok(normal_rules(&rules)),
+        // macOS pfctl reports a nonexistent (empty) anchor this way.
+        // Never interpret a timeout, permission error or missing executable as empty.
+        Err(e) if e.to_string().lines().any(|line| line.trim_end().ends_with("DIOCGETRULES: Invalid argument")) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1903,10 +1918,10 @@ impl Strict {
             Ok(info) => info,
             Err(e) => return vec![Fault::Unknown(e.to_string())],
         };
-        // An anchor that holds nothing does not exist as far as pf is
-        // concerned, and listing it may then fail: pf answered the question
-        // before this one, so that is what a failure here means.
-        let listed = self.runner.run(PFCTL, &["-a", ANCHOR, "-sr"]).map(|rules| normal_rules(&rules)).unwrap_or_default();
+        let listed = match anchor_rules(&*self.runner) {
+            Ok(listed) => listed,
+            Err(e) => return vec![Fault::Unknown(e.to_string())],
+        };
         inner.listed = listed.len();
         let Some(loaded) = &inner.loaded else {
             return match listed.first() {

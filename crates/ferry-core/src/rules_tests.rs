@@ -1023,3 +1023,29 @@ fn what_a_pending_rule_stands_for_is_asked_when_the_connection_is_decided() {
     assert_eq!(run(9, &["DIRECT"]), "DIRECT");
     assert!(asked.borrow().is_empty());
 }
+
+#[test]
+fn classical_sets_keep_unknown_programs_pending_and_use_domain_patterns_for_dns() {
+    let set = Arc::new(RuleSet::new("work", "classical"));
+    set.load_lines(
+        ["PROCESS-NAME,Demo", "DOMAIN-KEYWORD,private", "DOMAIN-REGEX,^docs[.]test$", "DOMAIN-WILDCARD,*.office.test"].into_iter(),
+        None,
+    );
+    let sets = HashMap::from([("work".to_string(), set.clone())]);
+    let (e, _) = RuleEngine::build(&["RULE-SET,work,PROXY".into(), "MATCH,DIRECT".into()], &sets, None, |_| true);
+    let mut i = input(None, Some("192.0.2.1"), 3478);
+    i.network = Network::Udp;
+    i.process_hidden = true;
+    assert_eq!(target(&e, &i), HOLD_TARGET);
+    i.process_hidden = false;
+    i.process = Some("Demo");
+    assert_eq!(target(&e, &i), "PROXY");
+    i.process = Some("Other");
+    assert_eq!(target(&e, &i), "DIRECT");
+    for name in ["a.private.test", "docs.test", "a.office.test"] {
+        assert_eq!(set.contains_domain(name), Some(true), "{name}");
+    }
+    assert_eq!(set.contains_domain("public.test"), Some(false));
+    set.load_lines(["NOT,((PROCESS-NAME,Demo))"].into_iter(), None);
+    assert_eq!(set.contains_domain("a.private.test"), Some(false));
+}

@@ -1294,9 +1294,9 @@ fn clearing_without_a_live_record() {
     pf.fail("pfctl");
     assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Failed { left, .. } if left.rules && left.token.is_some()));
     assert!(dir.join(STRICT_FILE).exists());
-    // Not root, nothing on record: nothing to do, and no error.
+    // Without a record, failure to inspect the anchor still needs a retry.
     std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
-    assert!(!clear_with(&*pf, &dir, BOOT, &[]).into_result().unwrap());
+    assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Failed { left, .. } if left.rules));
 
     // A token pf no longer knows (somebody ran `pfctl -d`) does not stand
     // in the way.
@@ -1788,4 +1788,20 @@ fn what_is_left_is_said_with_the_commands_that_remove_it() {
     assert!(text.contains("partly") && text.contains("releasing failed") && text.contains("sudo /sbin/pfctl -X "), "{text}");
     assert_eq!(Cleanup::Nothing.into_result().unwrap(), false);
     assert_eq!(Cleanup::Done { already_gone: vec![] }.into_result().unwrap(), true);
+}
+
+#[test]
+fn missing_record_and_failed_inspection_are_not_a_clean_firewall() {
+    let dir = temp_dir("missing-inspection");
+    let pf = FakePf::new();
+    let strict = strict_on(&pf, &dir);
+    strict.start(&call()).unwrap();
+    std::fs::remove_file(dir.join(STRICT_FILE)).unwrap();
+    pf.fail_as(LIST, Failure::TimedOut);
+    assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Failed { left, .. } if left.rules));
+    assert!(!pf.rules().is_empty());
+    pf.mend();
+    assert!(matches!(clear_with(&*pf, &dir, BOOT, &[]), Cleanup::Done { .. }));
+    assert!(pf.rules().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -585,27 +585,46 @@ impl RuleSet {
     /// Whether `domain` (lower case) is in the set by its domain entries;
     /// `None` while the set is not loaded. For the DNS layer.
     pub fn contains_domain(&self, domain: &str) -> Option<bool> {
-        self.ready().then(|| self.data.load().domains.contains(domain))
+        self.ready().then(|| {
+            let data = self.data.load();
+            data.domains.contains(domain) || data.others.iter().any(|condition| match condition {
+                Cond::Leaf { m: Matcher::DomainKeyword(k), .. } => domain.contains(k.as_str()),
+                Cond::Leaf { m: Matcher::DomainRegex(re), .. } => re.is_match(domain),
+                Cond::Leaf { m: Matcher::DomainWildcard(pattern), .. } => pattern.matches(domain),
+                _ => false,
+            })
+        })
     }
 
-    fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
+    fn evaluate(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> Tri {
         let data = self.data.load();
         if let Some(d) = input.domain {
             if !data.domains.is_empty() && data.domains.contains(d) {
-                return true;
+                return Tri::Yes;
             }
         }
         if let Some(ip) = ip {
             if !data.cidrs.is_empty() && data.cidrs.lookup(ip).is_some() {
-                return true;
+                return Tri::Yes;
             }
             if !data.ranges.is_empty() && data.ranges.contains(ip) {
-                return true;
+                return Tri::Yes;
             }
         }
         // Classical entries see the IP the set itself sees.
         let view = Visible { ip, hidden: false };
-        data.others.iter().any(|c| eval_cond(c, input, view) == Tri::Yes)
+        // A classical list is a disjunction. A definite match wins;
+        // an unidentifiable owner cannot turn into a definite miss.
+        let mut result = Tri::No;
+        for condition in &data.others {
+            match eval_cond(condition, input, view) {
+                Tri::Yes => return Tri::Yes,
+                Tri::Pending => result = Tri::Pending,
+                Tri::Undecided if result == Tri::No => result = Tri::Undecided,
+                _ => {}
+            }
+        }
+        result
     }
 }
 
@@ -697,8 +716,8 @@ impl Matcher {
         )
     }
 
-    fn matches(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> bool {
-        match self {
+    fn evaluate(&self, input: &MatchInput<'_>, ip: Option<IpAddr>) -> Tri {
+        let matched = match self {
             Matcher::Domain(d) => input.domain == Some(d.as_str()),
             Matcher::DomainSuffix(s) => input.domain.is_some_and(|d| {
                 d == s || (d.len() > s.len() && d.ends_with(s.as_str()) && d.as_bytes()[d.len() - s.len() - 1] == b'.')
@@ -724,9 +743,10 @@ impl Matcher {
             Matcher::ProcessPathRegex(r) => input.programs().any(|(_, p)| !p.is_empty() && r.is_match(p)),
             Matcher::ProcessNameWildcard(w) => input.programs().any(|(n, _)| w.matches(&n.to_lowercase())),
             Matcher::ProcessPathWildcard(w) => input.programs().any(|(_, p)| !p.is_empty() && w.matches(p)),
-            Matcher::RuleSet(set) => set.matches(input, ip),
+            Matcher::RuleSet(set) => return set.evaluate(input, ip),
             Matcher::Match => true,
-        }
+        };
+        if matched { Tri::Yes } else { Tri::No }
     }
 }
 
@@ -828,8 +848,9 @@ fn eval_leaf(m: &Matcher, no_resolve: bool, input: &MatchInput<'_>, view: Visibl
         _ => {}
     }
     let ip = if no_resolve && view.hidden { None } else { view.ip };
-    if m.matches(input, ip) {
-        return Tri::Yes;
+    let result = m.evaluate(input, ip);
+    if result != Tri::No {
+        return result;
     }
     // A program rule that did not match only says "no" when the program is
     // known; the router names a program only when it is certain. When a
