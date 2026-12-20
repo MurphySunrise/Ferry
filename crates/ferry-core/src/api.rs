@@ -1015,6 +1015,49 @@ mod tests {
         core.shutdown().await;
     }
 
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn p54_strict_settings_reject_combined_overflow_in_either_order() {
+        use crate::core::testing::{seed, start, TempDir};
+        use crate::strict::{TargetSetting, MAX_TARGETS};
+        let dir = TempDir::new("scope-limit");
+        let id = seed(&dir, "proxies:\n  - {name: voice, type: socks5, server: 127.0.0.1, port: 18002, udp: true}\nrules:\n  - MATCH,DIRECT\n");
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let all: Vec<_> = (1..=MAX_TARGETS).map(|n| TargetSetting {
+            proto: "udp".into(), ports: vec![n.to_string()], networks: vec![],
+        }).collect();
+        let revision = get_exits(State(core.clone())).await.0["revision"].as_str().unwrap().to_owned();
+        let pin = || core.set_exit(crate::exits::App::Skydive, "voice".into(),
+            Some("192.0.2.9:3478".parse().unwrap()), &revision, None);
+        core.set_strict_scope(vec![], all.clone()).unwrap();
+        assert!(pin().await.is_err());
+        core.set_strict_scope(vec![], vec![]).unwrap();
+        pin().await.unwrap();
+        let saved = std::fs::read(dir.0.join("settings.json")).unwrap();
+        assert!(core.set_strict_scope(vec![], all).is_err());
+        assert_eq!(core.tun_status().strict.target_count, 1);
+        assert_eq!(saved, std::fs::read(dir.0.join("settings.json")).unwrap());
+        core.shutdown().await;
+    }
+
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn p54_strict_settings_do_not_acknowledge_a_failed_write() {
+        use crate::core::testing::{start, TempDir};
+        let dir = TempDir::new("scope-write");
+        let core = start(&dir, json!({})).await;
+        let file = dir.0.join("settings.json");
+        std::fs::rename(&file, dir.0.join("old-settings")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let before = core.strict_scope();
+        let rejected = core.set_strict_scope(vec!["demo".into()], vec![]).is_err();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(dir.0.join("old-settings"), file).unwrap();
+        assert!(rejected);
+        assert_eq!(before, core.strict_scope());
+        core.shutdown().await;
+    }
+
     #[test]
     fn helpers() {
         assert!(constant_time_eq("abc", "abc"));

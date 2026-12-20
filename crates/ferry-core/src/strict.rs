@@ -251,6 +251,7 @@ pub struct Scope {
     pub targets: Vec<Target>,
     /// The selected program each socket belongs to, for the status.
     pub owners: BTreeMap<(Proto, SocketAddrV4), String>,
+    pub shared: usize,
 }
 
 impl Scope {
@@ -291,32 +292,44 @@ pub fn build_scope(
     own_pid: u32,
 ) -> Scope {
     let mut owners = BTreeMap::new();
+    let mut selected_owners = std::collections::BTreeSet::new();
+    let mut excluded = Vec::new();
     if !apps.is_empty() {
         for socket in sockets {
+            let Some(local) = steerable(socket.local, tunnel) else { continue };
+            let key = (Proto::of(socket.network), local);
+            // A duplicate row may lack the path. A matching observation
+            // for that exact sender and delegation still identifies it.
+            let sender = (key, socket.pid, socket.origin.as_ref());
+            // PF only sees the endpoint. If ANY socket with the same key
+            // belongs to us or to an unselected program, leave it alone.
             if socket.pid == own_pid {
+                excluded.push(sender);
                 continue;
             }
-            let Some(local) = steerable(socket.local, tunnel) else {
-                continue;
-            };
             let program = if app_matches(apps, &socket.name, &socket.path).is_some() {
                 socket.name.clone()
             } else if let Some((name, _)) = socket.origin.as_ref().filter(|(n, p)| app_matches(apps, n, p).is_some()) {
-                if socket.name.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{name}（经 {}）", socket.name)
-                }
+                if socket.name.is_empty() { name.clone() } else { format!("{name}（经 {}）", socket.name) }
             } else {
+                excluded.push(sender);
                 continue;
             };
-            owners.entry((Proto::of(socket.network), local)).or_insert(program);
+            selected_owners.insert(sender);
+            owners.entry(key).or_insert(program);
         }
     }
+    let selected = owners.len();
+    for sender in excluded {
+        if !selected_owners.contains(&sender) {
+            owners.remove(&sender.0);
+        }
+    }
+    let shared = selected - owners.len();
     let mut targets = targets.to_vec();
     targets.sort();
     targets.dedup();
-    Scope { sockets: owners.keys().copied().collect(), targets, owners }
+    Scope { sockets: owners.keys().copied().collect(), targets, owners, shared }
 }
 
 /// How old a reading of the socket tables, made for a connection's lookup,
@@ -582,6 +595,9 @@ mod tun {
                 .collect();
             self.targets = status.targets.iter().map(|t| t.to_string()).collect();
             self.skipped = status.skipped.clone();
+            if let Some(n) = scope.map(|s| s.shared).filter(|&n| n > 0) {
+                self.skipped.push(format!("{n} 个端口由多个程序共享，无法单独接管，已跳过应用规则"));
+            }
             self.error = status.error.clone();
         }
     }
@@ -668,6 +684,21 @@ mod tests {
         assert_eq!(app_matches(&list, "zoom.us", "/Applications/Zoom.app/Contents/MacOS/zoom.us"), Some(1));
         assert_eq!(app_matches(&list, "zoom.us", "/tmp/zoom.us"), None, "a path entry matches the path only");
         assert_eq!(app_matches(&list, "", ""), None);
+    }
+
+    #[test]
+    fn p54_never_steer_a_shared_endpoint_for_an_unselected_owner() {
+        let a = socket(Network::Udp, "192.0.2.10:5001", 7, "Skydive", "");
+        for (pid, name) in [(9, "other"), (42, "Skydive"), (10, "")] {
+            let b = socket(Network::Udp, "192.0.2.10:5001", pid, name, "");
+            for pair in [[a.clone(), b.clone()], [b, a.clone()]] {
+                let scope = build_scope(&apps(&["Skydive"]), &[], &pair, None, 42);
+                assert!(scope.sockets.is_empty(), "shared with {pid}");
+                assert_eq!(scope.shared, 1);
+            }
+        }
+        let unique = build_scope(&apps(&["Skydive"]), &[], &[a], None, 42);
+        assert_eq!(unique.sockets.len(), 1);
     }
 
     #[test]

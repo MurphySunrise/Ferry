@@ -655,9 +655,25 @@ impl Core {
     // Serialize snapshots and their writes together. Otherwise a slower
     // writer can overwrite a newer port or active profile on disk.
     fn save_settings(&self, change: impl FnOnce(&mut Settings)) -> CoreResult<()> {
+        self.save_checked(change, |_| Ok(()))
+    }
+
+    fn save_scope_settings(&self, change: impl FnOnce(&mut Settings)) -> CoreResult<()> {
+        // Validate the merged, prospective scope under the same lock as the
+        // write. Manual scopes and pins can be changed by different clients.
+        self.save_checked(change, |s| {
+            let (apps, targets) = s.effective_scope();
+            crate::strict::check_apps(&apps).map_err(CoreError::BadRequest)?;
+            crate::strict::check_targets(&targets).map_err(CoreError::BadRequest)?;
+            Ok(())
+        })
+    }
+
+    fn save_checked(&self, change: impl FnOnce(&mut Settings), check: impl FnOnce(&Settings) -> CoreResult<()>) -> CoreResult<()> {
         let mut current = self.settings.lock();
         let mut next = current.clone();
         change(&mut next);
+        check(&next)?;
         self.write_settings(&next)?;
         *current = next;
         Ok(())
@@ -731,11 +747,7 @@ impl Core {
                 exits.udp_target = target;
             }
         }
-        let mut apps = self.settings().strict_apps;
-        let mut targets = self.settings().strict_targets;
-        exits.extend_scope(&mut apps, &mut targets);
-        crate::strict::check_targets(&targets).map_err(CoreError::BadRequest)?;
-        self.save_settings(|s| s.app_exits = exits.clone())?;
+        self.save_scope_settings(|s| s.app_exits = exits.clone())?;
         let old = self.dispatcher.app_exits.swap(Arc::new(exits.clone()));
         if *old != exits {
             self.stats.close_where(|conn| {
@@ -2481,10 +2493,10 @@ impl Core {
     pub fn set_strict_scope(&self, apps: Vec<String>, targets: Vec<TargetSetting>) -> CoreResult<(Vec<String>, Vec<TargetSetting>)> {
         let apps = crate::strict::check_apps(&apps).map_err(CoreError::BadRequest)?;
         let (targets, _) = crate::strict::check_targets(&targets).map_err(CoreError::BadRequest)?;
-        self.update_settings(|s| {
+        self.save_scope_settings(|s| {
             s.strict_apps = apps.clone();
             s.strict_targets = targets.clone();
-        });
+        })?;
         self.strict_start_failed.store(false, Ordering::Relaxed);
         self.strict_wake.notify_one();
         info!("严格模式的范围已更新：{} 个程序，{} 个目标", apps.len(), targets.len());
@@ -2829,18 +2841,22 @@ impl Core {
         let Some((pushed, status)) = outcome else {
             return;
         };
+        // A failed removal must be retried even when the new scope is
+        // empty. A successful read of the old rules cannot confirm it.
+        if let Some(Err(e)) = pushed.as_ref() {
+            cadence.reset();
+            let mut tun = self.tun_status.lock();
+            tun.strict.in_effect = false;
+            tun.strict.error = Some(format!("严格模式的范围没能生效：{e}"));
+            return;
+        }
         if push {
             cadence.pushed(scope);
         }
         let mut tun = self.tun_status.lock();
         let view = &mut tun.strict;
-        match pushed {
-            Some(Ok(status)) => view.absorb(&status, cadence.last()),
-            Some(Err(e)) => {
-                view.in_effect = false;
-                view.error = Some(format!("严格模式的范围没能生效：{e}"));
-            }
-            None => {}
+        if let Some(Ok(status)) = pushed {
+            view.absorb(&status, cadence.last());
         }
         if let Some(status) = status {
             view.absorb(&status, cadence.last());
