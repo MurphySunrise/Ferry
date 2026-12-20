@@ -53,13 +53,33 @@ pub trait UpstreamDialer: Send + Sync {
 }
 
 /// Named sets of domains: `geosite:xxx` and `rule-set:name` keys.
+///
+/// Every question has three answers, and the third is not the second:
+/// - `Some(true)`: the set holds the name;
+/// - `Some(false)`: the set is there and does not hold the name;
+/// - `None`: it cannot be told. There is no such set, or its data is not
+///   there (a rule set that is still being downloaded or could not be read,
+///   GEOSITE data that is missing). The name may belong to the set, so the
+///   DNS layer does not treat this as "no": see
+///   [`OnPolicyUnavailable`](crate::OnPolicyUnavailable).
 pub trait DomainSets: Send + Sync {
     /// Whether `domain` (lower-case, no trailing dot) is in the geosite
-    /// category `code`. `None`: there is no such category.
+    /// category `code`. `None`: it cannot be told.
     fn geosite(&self, code: &str, domain: &str) -> Option<bool>;
-    /// Whether `domain` is in the rule set `name`. `None`: there is no such
-    /// rule set, or it holds no domain rules.
+    /// Whether `domain` is in the rule set `name`. `None`: it cannot be
+    /// told. A rule set that is loaded and holds no domains (address ranges
+    /// only) answers `Some(false)`.
     fn rule_set(&self, name: &str, domain: &str) -> Option<bool>;
+    /// A number that is different after any set changed what it answers (a
+    /// rule set finished loading, or was updated in place). It must change
+    /// only once the new content is what [`geosite`](Self::geosite) and
+    /// [`rule_set`](Self::rule_set) answer from. The DNS layer drops the
+    /// answers it has cached when it sees another number, because they may
+    /// have come from servers the name no longer belongs to. Sets that never
+    /// change leave this at 0.
+    fn revision(&self) -> u64 {
+        0
+    }
 }
 
 /// Country lookup for `fallback-filter.geoip`.

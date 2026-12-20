@@ -21,6 +21,19 @@
 //!   before it imports such a profile.
 //! - `info`: worth knowing, nothing to decide.
 //!
+//! An update of a stored profile (P5 item 02) is checked against the version
+//! it replaces. What the update brings that the stored version does not have
+//! and the user has not accepted for this profile before is `new`
+//! ([`Report::mark_new_given`], by [`Finding::identity`]). Of the new
+//! findings, these need the user's word before the update is applied,
+//! whoever asked for the update ([`Finding::risky`]):
+//! - every `warning` (and `blocking`, which is refused outright);
+//! - every finding of [`Category::Direct`], also an `info` one: it says that
+//!   connections may now leave directly (a catch-all to DIRECT, a group that
+//!   starts on DIRECT or falls back to it, a `type: direct` node).
+//!
+//! `info` findings of the other categories never hold an update back.
+//!
 //! The messages flag; they do not judge. A rule to DIRECT is the user's
 //! choice, so only rules that send (almost) everything direct are called
 //! out, and a profile's own `on-failure: direct` is reported as what it is.
@@ -178,10 +191,55 @@ impl Finding {
         self
     }
 
-    /// The same finding in two reports (for "new in this update").
+    /// The same finding within one report.
     fn same(&self, other: &Finding) -> bool {
         self.category == other.category && self.message == other.message && self.location == other.location
     }
+
+    /// What makes this finding the same problem in another version of the
+    /// profile: for "new in this update" and for what the user has accepted
+    /// (kept per profile, see `profiles`). It is the item of the task list,
+    /// where it is and what it says, without the two things that change
+    /// when the problem does not: the position of a rule in the list (rules
+    /// added above it move it) and how many nodes or rules a finding that
+    /// counts them stands for (`3 个节点用不了：…` and `4 个节点用不了：…`
+    /// are one problem). Names, reasons, ports and addresses are part of it.
+    pub fn identity(&self) -> String {
+        let location = self.location.as_deref().unwrap_or("");
+        let location = match location.rsplit_once(" #") {
+            Some((list, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => list,
+            _ => location,
+        };
+        format!("{}|{}|{}", self.item, location, without_counts(&self.message))
+    }
+
+    /// Whether an update that brings this finding needs the user's word
+    /// before it is applied (see the module documentation).
+    pub fn risky(&self) -> bool {
+        self.severity != Severity::Info || self.category == Category::Direct
+    }
+}
+
+/// `message` with every count (`12 个…`, `3 条…`) replaced by `N`.
+fn without_counts(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        // Digits that continue a name or a number (`HK1`, `1.2.3.4`, `:443`)
+        // are not a count: a count stands alone, after a space or CJK text.
+        let alone = rest[..start].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric() && !".:/-_".contains(c));
+        let len = rest[start..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - start);
+        let after = &rest[start + len..];
+        out.push_str(&rest[..start]);
+        if alone && (after.starts_with(" 个") || after.starts_with(" 条")) {
+            out.push('N');
+        } else {
+            out.push_str(&rest[start..start + len]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn warning(category: Category, message: impl Into<String>) -> Finding {
@@ -277,16 +335,45 @@ impl Report {
 
     /// Marks the findings `before` does not have: what an update brings.
     pub fn mark_new(&mut self, before: &Report) {
+        self.mark_new_given(before, &[]);
+    }
+
+    /// [`mark_new`], where a finding the user accepted for this profile
+    /// before (`accepted`: identities, see [`Finding::identity`]) is not new
+    /// either.
+    ///
+    /// [`mark_new`]: Report::mark_new
+    pub fn mark_new_given(&mut self, before: &Report, accepted: &[String]) {
+        let known: std::collections::HashSet<String> =
+            before.findings.iter().map(Finding::identity).chain(accepted.iter().cloned()).collect();
         for finding in &mut self.findings {
-            finding.new = !before.findings.iter().any(|b| b.same(finding));
+            finding.new = !known.contains(&finding.identity());
         }
     }
 
-    /// Whether some warning or blocking finding is new (see [`mark_new`]).
+    /// The findings an update must not bring without the user's word: new
+    /// ones (see [`mark_new`]) that are [`risky`].
     ///
     /// [`mark_new`]: Report::mark_new
+    /// [`risky`]: Finding::risky
+    pub fn new_risks(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(|f| f.new && f.risky())
+    }
+
+    /// Whether the update needs the user's word: the one check for an
+    /// update in the GUI, the automatic update and the plain update call.
     pub fn has_new_problems(&self) -> bool {
-        self.findings.iter().any(|f| f.new && f.severity != Severity::Info)
+        self.new_risks().next().is_some()
+    }
+
+    /// The new risks, for the API and for keeping with a held update: the
+    /// findings as in [`to_json`], most severe first.
+    ///
+    /// [`to_json`]: Report::to_json
+    pub fn new_risks_json(&self) -> Vec<Value> {
+        let mut risks: Vec<&Finding> = self.new_risks().collect();
+        risks.sort_by_key(|f| (f.severity, f.category));
+        risks.into_iter().map(finding_json).collect()
     }
 
     /// For the API; findings in the order of the task list, the most
@@ -307,9 +394,21 @@ impl Report {
             },
             "summary": self.summary,
             "categories": categories,
-            "findings": findings,
+            // For an update: how many findings need the user's word.
+            "newRisks": self.new_risks().count(),
+            "findings": findings.iter().map(finding_json).collect::<Vec<_>>(),
         })
     }
+}
+
+/// A finding for the API: its fields, and `risk` when an update that brings
+/// it waits for the user (see [`Finding::risky`]).
+fn finding_json(finding: &Finding) -> Value {
+    let mut value = serde_json::to_value(finding).unwrap_or_default();
+    if finding.new && finding.risky() {
+        value["risk"] = json!(true);
+    }
+    value
 }
 
 /// Why one node (the profile's or a provider's) could not be built.
@@ -530,8 +629,8 @@ fn protocols(input: &Input<'_>, report: &mut Report) {
 /// Top-level keys whose loss changes what the profile does, with why.
 const TOP_KEYS_THAT_MATTER: &[(&str, &str)] = &[
     ("hosts", "hosts 里的静态解析不生效，这些域名会按 DNS 正常解析"),
-    ("authentication", "authentication 不生效：Ferry 的混合端口不要求用户名和密码（只有打开“允许局域网连接”时其他设备才连得上）"),
-    ("skip-auth-prefixes", "skip-auth-prefixes 不生效（Ferry 的混合端口本来就不要求密码）"),
+    ("authentication", "authentication 对混合端口不生效：Ferry 的混合端口不要求用户名和密码（只有打开“允许局域网连接”时其他设备才连得上）；listeners 里没有写 users 的监听器会沿用它"),
+    ("skip-auth-prefixes", "skip-auth-prefixes 不生效：Ferry 的混合端口本来就不要求密码，而要求密码的监听器对所有来源都要求"),
     ("lan-allowed-ips", "lan-allowed-ips 不生效：打开“允许局域网连接”后，局域网里的设备都能连上混合端口"),
     ("lan-disallowed-ips", "lan-disallowed-ips 不生效：打开“允许局域网连接”后，这些地址也能连上混合端口"),
     ("tunnels", "tunnels（端口转发）不生效，这些本地端口不会打开"),

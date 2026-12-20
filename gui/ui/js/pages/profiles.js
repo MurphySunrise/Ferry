@@ -152,7 +152,19 @@ async function call(method, path, body) {
   }
 }
 
-const newProblems = (report) => report.findings.filter((f) => f.new && f.severity !== 'info').length;
+// What an update must not bring without the user's word: the core marks
+// these findings (`risk`) and counts them (`newRisks`). It is the same check
+// for an update here, the automatic update and the plain update call. A core
+// from before that marked nothing; then it is the new warnings.
+const isRisk = (f) => f.risk ?? (f.new && f.severity !== 'info');
+const newProblems = (report) => report.newRisks ?? report.findings.filter(isRisk).length;
+/** How the new risks read in one sentence. */
+function risksText(report) {
+  const direct = report.findings.filter((f) => isRisk(f) && f.category === 'direct').length;
+  return direct
+    ? `带来 ${newProblems(report)} 处新的风险（标“新”的），其中 ${direct} 处可能让连接改为直连`
+    : `带来 ${newProblems(report)} 处新的兼容性问题（标“新”的），用不了的部分会被拒绝，不会改成直连`;
+}
 
 /** The numbers at the top: nodes, providers, groups, rules. */
 function statsLine(summary) {
@@ -174,8 +186,12 @@ function verdictText(report, mode) {
     const keep = mode === 'update' ? '仍在使用原来的版本。' : mode === 'view' ? '' : '没有保存。';
     return { tone: 'bad', text: `有 ${c.blocking} 个严重问题，这份配置不能启用。${keep}` };
   }
+  if (mode === 'held') {
+    const why = newProblems(report) ? risksText(report) : '现在已经没有新的风险';
+    return { tone: 'warn', text: `这份更新是下载后暂存的，没有应用，现在用的还是原来的版本。它${why}。确认后才会生效。` };
+  }
   if (mode === 'update' && newProblems(report)) {
-    return { tone: 'warn', text: `这次更新带来 ${newProblems(report)} 处新的兼容性问题（标“新”的）。用不了的部分会被拒绝，不会改成直连。确认后再更新。` };
+    return { tone: 'warn', text: `这次更新${risksText(report)}。确认后再更新。` };
   }
   if (report.verdict === 'warning') {
     const ask = mode === 'import' ? '确认后再导入。' : '';
@@ -203,10 +219,11 @@ function findingRow(f) {
 }
 
 /**
- * The report as a panel. mode: 'import' | 'update' | 'view'. actions:
- * { apply(button) } for import / update; close() always.
+ * The report as a panel. mode: 'import' | 'update' | 'held' | 'view'.
+ * actions: { apply(button) } for import / update / held; { discard(button) }
+ * for a held update; close() always.
  */
-function reportPanel(report, { title, subtitle, mode, apply, close }) {
+function reportPanel(report, { title, subtitle, mode, apply, discard, close }) {
   const verdict = verdictText(report, mode);
   const counts = report.counts;
   const chips = [
@@ -233,21 +250,25 @@ function reportPanel(report, { title, subtitle, mode, apply, close }) {
           n('blocking') ? h('span', { class: 'badge bad', text: `严重 ${n('blocking')}` }) : null,
           n('warning') ? h('span', { class: 'badge warn', text: `警告 ${n('warning')}` }) : null,
           n('info') ? h('span', { class: 'badge', text: `提示 ${n('info')}` }) : null,
-          list.some((f) => f.new && f.severity !== 'info') ? h('span', { class: 'badge warn', text: '新' }) : null,
+          list.some(isRisk) ? h('span', { class: 'badge warn', text: '新' }) : null,
         ),
         h('div', { class: 'compat-findings' }, list.map(findingRow)),
       );
       // What needs a look is open; pure information stays folded.
-      const fresh = list.some((f) => f.new && f.severity !== 'info');
+      const fresh = list.some(isRisk);
       details.open = n('blocking') > 0 || fresh || (serious > 0 && fewProblems);
       return details;
     });
 
   const actions = [];
   if (apply && report.verdict !== 'blocking') {
-    const label = mode === 'update' ? '仍然更新' : '仍然导入';
+    const label = mode === 'held' ? '应用这次更新' : mode === 'update' ? '仍然更新' : '仍然导入';
     const go = h('button', { class: 'btn primary', type: 'button', text: label, onClick: () => apply(go) });
     actions.push(go);
+  }
+  if (discard) {
+    const drop = h('button', { class: 'btn', type: 'button', text: '放弃这次更新', onClick: () => discard(drop) });
+    actions.push(drop);
   }
   actions.push(h('button', { class: 'btn', type: 'button', text: apply && report.verdict !== 'blocking' ? '取消' : '关闭', onClick: close }));
 
@@ -380,6 +401,60 @@ export default {
       }));
     }
 
+    // An update that was downloaded without anyone watching (the automatic
+    // update) and brings new risks is not applied: the core keeps it with
+    // the profile (`held`) until the user applies or discards it here.
+    const heldPath = (profile) => `/ferry/profiles/${encodeURIComponent(profile.id)}/held`;
+    async function applyHeld(profile, button) {
+      const done = await busy(button, '更新中…', () => call('POST', heldPath(profile)));
+      if (!done) return;
+      closeReport();
+      toast(`${profile.name} 已更新`, 'ok');
+      await refreshStatus();
+      load();
+    }
+    async function discardHeld(profile, button) {
+      const done = await busy(button, '放弃中…', () => call('DELETE', heldPath(profile)));
+      if (!done) return;
+      closeReport();
+      toast(`已放弃 ${profile.name} 的这次更新，仍在使用原来的版本`);
+      await refreshStatus();
+      load();
+    }
+    /** The held update's whole report, with the two answers. */
+    async function showHeld(profile, button) {
+      closeReport();
+      const held = await busy(button, '检查中…', () => call('GET', heldPath(profile)));
+      if (!held) {
+        load();
+        return;
+      }
+      showReport(reportPanel(held.report, {
+        title: `「${profile.name}」等待确认的更新`,
+        subtitle: `${relTime(profile.held.at)}下载`,
+        mode: 'held',
+        apply: held.report.verdict === 'blocking' ? null : (btn) => applyHeld(profile, btn),
+        discard: (btn) => discardHeld(profile, btn),
+        close: closeReport,
+      }));
+    }
+    /** The line under a profile that has a held update: why, and what to do. */
+    function heldRow(profile) {
+      const held = profile.held;
+      if (!held) return null;
+      const reasons = held.reasons || [];
+      const direct = reasons.filter((r) => r.category === 'direct').length;
+      const view = h('button', { class: 'btn small', type: 'button', text: '查看并确认', onClick: () => showHeld(profile, view) });
+      const drop = h('button', { class: 'btn small quiet', type: 'button', text: '放弃', onClick: () => discardHeld(profile, drop) });
+      return h('div', { class: 'profile-held' },
+        h('div', { class: 'profile-held-head', title: fullTime(held.at) },
+          h('span', { text: `${relTime(held.at)}下载的更新没有应用，等待确认：它带来 ${reasons.length} 处新的风险${direct ? `，其中 ${direct} 处可能让连接改为直连` : ''}。仍在使用原来的版本。` })),
+        reasons.slice(0, 3).map((r) => h('div', { class: 'profile-note', text: r.location ? `${r.message}（${r.location}）` : r.message })),
+        reasons.length > 3 ? h('div', { class: 'profile-note', text: `另有 ${reasons.length - 3} 处，点“查看并确认”` }) : null,
+        h('div', { class: 'profile-held-actions' }, view, drop),
+      );
+    }
+
     /** The stored profile's report, to look at. */
     async function showStored(profile, button) {
       const checked = await busy(button, '检查中…', () => call('POST', '/ferry/profiles/check', { id: profile.id }));
@@ -456,6 +531,7 @@ export default {
           ),
           usageRow(profile),
           failure,
+          heldRow(profile),
           notes,
         ),
         // Absent buttons leave an invisible stand-in so the columns line up across rows.
@@ -506,7 +582,7 @@ export default {
     let configKey = '';
     const off = on('status', () => {
       const config = state.status?.config;
-      const key = JSON.stringify([config?.state, config?.error, config?.warnings, state.status?.profile]);
+      const key = JSON.stringify([config?.state, config?.error, config?.warnings, config?.heldUpdates, state.status?.profile]);
       if (key === configKey) return;
       configKey = key;
       load();

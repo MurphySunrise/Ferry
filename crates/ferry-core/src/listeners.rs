@@ -19,13 +19,36 @@
 //! the profile did not say), TLS settings. Unknown keys are reported and
 //! ignored.
 //!
+//! A setting that restricts a listener is read strictly, and a listener
+//! whose restriction cannot be read does not start (it is reported as
+//! `unsupported`, with the reason), because the port it would open instead
+//! is an ordinary one under the main rules, or one without a password:
+//!
+//! | setting | not there            | there, empty (`x:`, `~`, `""`) | wrong type            |
+//! |---------|----------------------|--------------------------------|-----------------------|
+//! | `proxy` | follows the rules    | does not start                 | does not start        |
+//! | `rule`  | follows the rules    | does not start                 | does not start (as with any value: sub-rules are not supported) |
+//! | `users` | the top-level `authentication`, as in mihomo; none if there is none | does not start | does not start; `users: []` is the way to say "no password" |
+//! | `udp`   | on                   | does not start                 | does not start; `true`/`false` also as text |
+//! | `listen`| loopback             | loopback                       | does not start        |
+//!
+//! A `proxy` that is a proper name but names nothing usable (it never
+//! existed, a provider update removed the node, its group has no member
+//! left) starts the listener and every connection through it is refused,
+//! TCP and UDP, in every mode: the router never falls back from a
+//! listener's proxy to the rules. The API shows why (`proxyProblem`).
+//!
 //! Each listener stands alone: one that cannot run (its port is the mixed
 //! port, another listener's, or held by another program; the system refuses
 //! it) is reported and the others are not affected. A reload restarts only
 //! the listeners whose address changed; the others keep their socket and
 //! their connections, and take a new proxy, users or protocol set for their
 //! next connection. The user can turn each one off and on; that choice is
-//! kept in `listeners.json` and wins over the profile.
+//! kept in `listeners.json` and wins over the profile. If that file is
+//! there and cannot be read (damaged, an entry that is not true or false),
+//! a listener the user turned off cannot be told from the others any more,
+//! so none is started on the strength of it: each waits, saying so, until
+//! the user uses its switch again (see [`plan_held`]).
 //!
 //! Addresses follow the main port's "allow LAN" switch: a listener asks for
 //! a LAN-reachable address (`0.0.0.0`, `::`, an interface address) and gets
@@ -113,13 +136,81 @@ pub fn parse(text: &str) -> Section {
         return Section::default();
     }
     match crate::config::yaml_to_json(text) {
-        Ok(doc) => parse_value(doc.get("listeners")),
+        Ok(doc) => parse_value(doc.get("listeners"), &Inherited::read(doc.get("authentication"))),
         // The profile as a whole is checked elsewhere; nothing to add here.
         Err(_) => Section::default(),
     }
 }
 
-fn parse_value(value: Option<&Value>) -> Section {
+/// How a setting was written. A setting that restricts the listener (its
+/// proxy, its users, its sub-rules, UDP off) is only ever taken from
+/// [`Written::Value`] of the right type: a key with nothing after it, or
+/// with a list where a name belongs, is a mistake to report, never the
+/// same as the key not being there.
+enum Written<'a> {
+    /// The key is not there.
+    Absent,
+    /// The key is there with no value (`proxy:`, `proxy: ~`, `proxy: ""`).
+    Empty,
+    Value(&'a Value),
+}
+
+fn written<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Written<'a> {
+    match map.get(key) {
+        None => Written::Absent,
+        Some(Value::Null) => Written::Empty,
+        Some(Value::String(s)) if s.trim().is_empty() => Written::Empty,
+        Some(value) => Written::Value(value),
+    }
+}
+
+/// What a value is, for a message.
+fn shape(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "空值",
+        Value::Bool(_) => "true/false",
+        Value::Number(_) => "数字",
+        Value::String(_) => "文字",
+        Value::Array(_) => "列表",
+        Value::Object(_) => "键值表",
+    }
+}
+
+/// One `users` entry: `{username, password}` or `"user:password"`.
+fn credential(value: &Value) -> Option<Credential> {
+    let (username, password) = match value {
+        Value::Object(u) => u.get("username").and_then(scalar).zip(u.get("password").and_then(scalar))?,
+        // The top-level `authentication:` form, "user:password".
+        Value::String(s) => s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string()))?,
+        _ => return None,
+    };
+    (!username.is_empty() && username.len() <= 255 && password.len() <= 255).then_some(Credential { username, password })
+}
+
+/// The profile's top-level `authentication:`. As in mihomo, a listener
+/// without `users` of its own asks for these; `users: []` asks for none.
+enum Inherited {
+    None,
+    Users(Vec<Credential>),
+    /// Written, but not as a list of "user:password".
+    Unreadable(String),
+}
+
+impl Inherited {
+    fn read(value: Option<&Value>) -> Inherited {
+        match value {
+            None | Some(Value::Null) => Inherited::None,
+            Some(Value::Array(items)) if items.is_empty() => Inherited::None,
+            Some(Value::Array(items)) => match items.iter().map(credential).collect::<Option<Vec<_>>>() {
+                Some(users) => Inherited::Users(users),
+                None => Inherited::Unreadable("里面有不是「用户名:密码」的条目".into()),
+            },
+            Some(other) => Inherited::Unreadable(format!("要写成列表，现在是{}", shape(other))),
+        }
+    }
+}
+
+fn parse_value(value: Option<&Value>, inherited: &Inherited) -> Section {
     let mut section = Section::default();
     let items = match value {
         None | Some(Value::Null) => return section,
@@ -146,13 +237,37 @@ fn parse_value(value: Option<&Value>) -> Section {
             kind: None,
             listen: None,
             port: 0,
-            proxy: map.get("proxy").and_then(scalar).filter(|p| !p.is_empty()),
+            proxy: None,
             users: Vec::new(),
-            udp: map.get("udp").and_then(Value::as_bool).unwrap_or(true),
+            udp: true,
             problem: None,
             notes: Vec::new(),
         };
         let mut problems: Vec<String> = Vec::new();
+        // The proxy: a name, or not there at all. Anything else is a
+        // listener that was meant to be tied to a proxy and cannot be: it
+        // does not start, rather than run under the rules.
+        match written(map, "proxy") {
+            Written::Absent => {}
+            Written::Empty => problems.push(
+                "proxy 写了但没有值，不知道这个端口要交给哪个代理；为了不让它的流量按规则走到别处，它没有启动（按规则分流就删掉 proxy 这一行）".into(),
+            ),
+            Written::Value(value @ (Value::String(_) | Value::Number(_))) => spec.proxy = scalar(value),
+            Written::Value(other) => problems.push(format!(
+                "proxy 要写成一个节点或策略组的名字，现在是{}；为了不让这个端口的流量按规则走到别处，它没有启动",
+                shape(other)
+            )),
+        }
+        // UDP: on unless it says off. A value that cannot be read might
+        // have been meant as "off".
+        match written(map, "udp") {
+            Written::Absent => {}
+            Written::Value(Value::Bool(on)) => spec.udp = *on,
+            Written::Value(Value::String(text)) if text.trim().eq_ignore_ascii_case("true") => spec.udp = true,
+            Written::Value(Value::String(text)) if text.trim().eq_ignore_ascii_case("false") => spec.udp = false,
+            Written::Empty => problems.push("udp 写了但没有值（要写 true 或 false）".into()),
+            Written::Value(other) => problems.push(format!("udp 要写成 true 或 false，现在是{}", shape(other))),
+        }
         if let Some(first) = seen.get(&name) {
             problems.push(format!("和第 {} 个监听器重名", first + 1));
         } else {
@@ -175,42 +290,53 @@ fn parse_value(value: Option<&Value>) -> Section {
             Some(port @ 1..=65_535) => spec.port = port as u16,
             _ => problems.push("端口（port）要在 1 到 65535 之间".into()),
         }
-        match map.get("listen").and_then(scalar) {
-            None => {}
-            Some(text) if text.is_empty() => {}
-            Some(text) => match text.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-                Ok(ip) => spec.listen = Some(ip),
-                Err(_) if text.eq_ignore_ascii_case("localhost") => spec.listen = Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                Err(_) => problems.push(format!("监听地址（listen）{text} 不是 IP 地址")),
-            },
+        // The address: without one (or with an empty one) it is loopback,
+        // the narrowest there is.
+        match written(map, "listen") {
+            Written::Absent | Written::Empty => {}
+            Written::Value(value @ (Value::String(_) | Value::Number(_))) => {
+                let text = scalar(value).unwrap_or_default();
+                match text.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+                    Ok(ip) => spec.listen = Some(ip),
+                    Err(_) if text.eq_ignore_ascii_case("localhost") => spec.listen = Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    Err(_) => problems.push(format!("监听地址（listen）{text} 不是 IP 地址")),
+                }
+            }
+            Written::Value(other) => problems.push(format!("监听地址（listen）要写成一个 IP 地址，现在是{}", shape(other))),
         }
-        match map.get("users") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(users)) => {
+        // The users. Running without the users the profile asked for would
+        // open the port to anyone, so only two things mean "no password":
+        // no `users` and no top-level `authentication`, or `users: []`.
+        match written(map, "users") {
+            Written::Absent => match inherited {
+                Inherited::None => {}
+                Inherited::Users(users) => {
+                    spec.users = users.clone();
+                    spec.notes.push(format!("没有写 users，沿用顶层 authentication 的 {} 个用户（不要密码就写 users: []）", users.len()));
+                }
+                Inherited::Unreadable(why) => problems.push(format!(
+                    "没有写 users，本该沿用顶层 authentication，但它{why}：不知道该要求哪些用户名和密码"
+                )),
+            },
+            Written::Empty => problems.push("users 写了但没有值，不知道要不要密码（不要密码就写 users: []）".into()),
+            Written::Value(Value::Array(users)) => {
                 for (j, user) in users.iter().enumerate() {
-                    let pair = match user {
-                        Value::Object(u) => u
-                            .get("username")
-                            .and_then(scalar)
-                            .zip(u.get("password").and_then(scalar)),
-                        // The top-level `authentication:` form, "user:password".
-                        Value::String(s) => s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())),
-                        _ => None,
-                    };
-                    match pair {
-                        Some((username, password)) if !username.is_empty() && username.len() <= 255 && password.len() <= 255 => {
-                            spec.users.push(Credential { username, password })
-                        }
-                        // Running without the users the profile asked for
-                        // would open the port to anyone.
-                        _ => problems.push(format!("第 {} 个用户写法不对（要有 username 和 password，各不超过 255 字节）", j + 1)),
+                    match credential(user) {
+                        Some(credential) => spec.users.push(credential),
+                        None => problems.push(format!("users 的第 {} 个用户写法不对（要有 username 和 password，各不超过 255 字节）", j + 1)),
                     }
                 }
             }
-            Some(_) => problems.push("users 要写成列表".into()),
+            Written::Value(other) => problems.push(format!("users 要写成列表，现在是{}", shape(other))),
         }
-        if let Some(rule) = map.get("rule").and_then(scalar).filter(|r| !r.is_empty()) {
-            problems.push(format!("子规则（rule: {rule}）暂不支持；为了不让这个端口的流量按主规则走到别处，它没有启动"));
+        // Sub-rules, in whatever shape: not something the main rules stand in for.
+        match written(map, "rule") {
+            Written::Absent => {}
+            Written::Empty => problems.push("rule 写了但没有值；为了不让这个端口的流量按主规则走到别处，它没有启动（按主规则分流就删掉 rule 这一行）".into()),
+            Written::Value(value) => {
+                let rule = scalar(value).unwrap_or_else(|| shape(value).to_string());
+                problems.push(format!("子规则（rule: {rule}）暂不支持；为了不让这个端口的流量按主规则走到别处，它没有启动"));
+            }
         }
         for (key, what) in REFUSED_KEYS {
             if map.contains_key(*key) {
@@ -264,6 +390,13 @@ fn lan_reachable(ip: IpAddr) -> bool {
 /// Decides each listener's address and whether it runs. Pure: see the
 /// module docs for the rules. Earlier listeners win a port.
 pub fn plan(specs: &[Spec], overrides: &BTreeMap<String, bool>, mixed_port: u16, allow_lan: bool) -> Vec<Plan> {
+    plan_held(specs, overrides, None, mixed_port, allow_lan)
+}
+
+/// [`plan`], while the record of the user's switches could not be read
+/// (`held`, with why): a listener the user has not decided on since then
+/// does not run, because it may be one that was turned off.
+pub fn plan_held(specs: &[Spec], overrides: &BTreeMap<String, bool>, held: Option<&str>, mixed_port: u16, allow_lan: bool) -> Vec<Plan> {
     let mut taken: HashMap<u16, String> = HashMap::new();
     specs
         .iter()
@@ -277,6 +410,14 @@ pub fn plan(specs: &[Spec], overrides: &BTreeMap<String, bool>, mixed_port: u16,
             }
             if !enabled {
                 plan.blocked = Some(("disabled", "已停用".into()));
+                return plan;
+            }
+            if let (None, Some(why)) = (by_user, held) {
+                plan.enabled = false;
+                plan.blocked = Some((
+                    "error",
+                    format!("监听器开关的记录（{OVERRIDES_FILE}）{why}，不知道它之前是不是被你停用了，所以没有启动；用这里的开关重新打开或关闭它即可"),
+                ));
                 return plan;
             }
             let ip = match spec.listen {
@@ -363,10 +504,53 @@ pub struct Status {
     pub instance: Option<u64>,
 }
 
+/// Reads the saved switches: the choices that can be read, and why the
+/// rest cannot be trusted, if so. A file that is not there is no choices; a
+/// file that is there and cannot be read once held choices nobody can see
+/// now, and "every listener on" is not a safe reading of that.
+fn read_overrides(path: &Path) -> (BTreeMap<String, bool>, Option<String>) {
+    let mut enabled = BTreeMap::new();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (enabled, None),
+        Err(e) => return (enabled, Some(format!("读不出来（{e}）"))),
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return (enabled, Some("已损坏（不是有效的 JSON）".into()));
+    };
+    let mut held = match doc.get("held") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(why)) => Some(why.clone()),
+        Some(_) => Some("已损坏".into()),
+    };
+    match (&doc, doc.get("enabled")) {
+        (_, Some(Value::Object(map))) => {
+            for (name, value) in map {
+                match value.as_bool() {
+                    Some(on) => {
+                        enabled.insert(name.clone(), on);
+                    }
+                    None => {
+                        held.get_or_insert_with(|| format!("已损坏（「{name}」的开关不是 true 或 false）"));
+                    }
+                }
+            }
+        }
+        (Value::Object(_), None) => {}
+        _ => {
+            held.get_or_insert_with(|| "已损坏（enabled 不是键值表）".into());
+        }
+    }
+    (enabled, held)
+}
+
 /// The listeners of the running profile.
 pub struct Listeners {
     path: PathBuf,
     overrides: Mutex<BTreeMap<String, bool>>,
+    /// Why the saved switches could not be trusted when they were read;
+    /// see [`plan_held`]. Kept in the file, so it outlives a restart.
+    held: Option<String>,
     section: Mutex<Section>,
     live: tokio::sync::Mutex<HashMap<String, Live>>,
     report: Mutex<Vec<Status>>,
@@ -376,14 +560,14 @@ pub struct Listeners {
 impl Listeners {
     pub fn new(dir: &Path) -> Listeners {
         let path = dir.join(OVERRIDES_FILE);
-        let overrides = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|v| serde_json::from_value::<BTreeMap<String, bool>>(v.get("enabled").cloned().unwrap_or(Value::Null)).ok())
-            .unwrap_or_default();
+        let (overrides, held) = read_overrides(&path);
+        if let Some(why) = &held {
+            error!("监听器开关的记录 {} {why}：没有明确开关的监听器先不启动", path.display());
+        }
         Listeners {
             path,
             overrides: Mutex::new(overrides),
+            held,
             section: Mutex::new(Section::default()),
             live: tokio::sync::Mutex::new(HashMap::new()),
             report: Mutex::new(Vec::new()),
@@ -424,7 +608,11 @@ impl Listeners {
             }
             overrides.clone()
         };
-        let bytes = serde_json::to_vec_pretty(&json!({ "enabled": snapshot })).unwrap_or_default();
+        let mut doc = json!({ "enabled": snapshot });
+        if let Some(why) = &self.held {
+            doc["held"] = json!(why);
+        }
+        let bytes = serde_json::to_vec_pretty(&doc).unwrap_or_default();
         crate::fsutil::write(&self.path, &bytes)
     }
 
@@ -435,7 +623,7 @@ impl Listeners {
     pub async fn apply(&self, handler: Arc<dyn InboundHandler>, stats: &Stats, mixed_port: u16, allow_lan: bool) {
         let mut live = self.live.lock().await;
         let (specs, overrides) = (self.section.lock().specs.clone(), self.overrides.lock().clone());
-        let plans = plan(&specs, &overrides, mixed_port, allow_lan);
+        let plans = plan_held(&specs, &overrides, self.held.as_deref(), mixed_port, allow_lan);
 
         // Stop what no longer runs, or runs elsewhere.
         let names: Vec<String> = live.keys().cloned().collect();
@@ -688,6 +876,93 @@ listeners:
         assert!(parse("listeners: 5\n").warnings[0].contains("不是列表"));
     }
 
+    /// P5 item 04: not written, written empty, written with the wrong type.
+    #[test]
+    fn tells_absent_empty_and_mistyped_settings_apart() {
+        let one = |fields: &str| {
+            let section = parse(&format!("listeners:\n  - {{name: l, type: mixed, port: 18101{fields}}}\n"));
+            section.specs[0].clone()
+        };
+        let plain = one("");
+        assert_eq!((plain.proxy.as_deref(), plain.udp, plain.users.len(), plain.listen, plain.problem.as_ref()), (None, true, 0, None, None));
+        // proxy: a name (text or a number, as YAML reads an unquoted one).
+        assert_eq!(one(", proxy: PROXY").proxy.as_deref(), Some("PROXY"));
+        assert_eq!((one(", proxy: 123").proxy.as_deref(), one(", proxy: 123").problem), (Some("123"), None));
+        for (fields, says) in [
+            (", proxy: [REJECT]", "列表"),
+            (", proxy: {name: REJECT}", "键值表"),
+            (", proxy: true", "true/false"),
+            (", proxy: \"\"", "没有值"),
+            (", proxy: ~", "没有值"),
+            (", proxy: \"  \"", "没有值"),
+        ] {
+            let spec = one(fields);
+            let problem = spec.problem.as_ref().unwrap_or_else(|| panic!("{fields} must not pass as no proxy"));
+            assert!(problem.contains("proxy") && problem.contains(says), "{fields}: {problem}");
+            assert_eq!(spec.proxy, None);
+        }
+        // udp: off must be readable as off, or the listener does not run.
+        assert_eq!((one(", udp: false").udp, one(", udp: \"False\"").udp, one(", udp: \"true\"").udp), (false, false, true));
+        for fields in [", udp: 0", ", udp: \"off\"", ", udp: [false]", ", udp: ~"] {
+            assert!(one(fields).problem.as_ref().unwrap_or_else(|| panic!("{fields}")).contains("udp"), "{fields}");
+        }
+        // users: only `[]` (or nothing at all) means no password.
+        assert_eq!((one(", users: []").users.len(), one(", users: []").problem), (0, None));
+        for fields in [", users: ~", ", users: \"\"", ", users: \"u:p\"", ", users: {username: u, password: p}", ", users: [5]"] {
+            assert!(one(fields).problem.as_ref().unwrap_or_else(|| panic!("{fields}")).contains("users"), "{fields}");
+        }
+        // rule: sub-rules in any shape are not the main rules.
+        for fields in [", rule: sub", ", rule: [sub]", ", rule: ~", ", rule: \"\""] {
+            assert!(one(fields).problem.as_ref().unwrap_or_else(|| panic!("{fields}")).contains("rule"), "{fields}");
+        }
+        // listen: empty is loopback (the narrowest); a list is a mistake.
+        assert_eq!((one(", listen: \"\"").listen, one(", listen: \"\"").problem), (None, None));
+        assert!(one(", listen: [0.0.0.0]").problem.unwrap().contains("listen"));
+
+        // The top-level authentication is what a listener without users asks for.
+        let with = |authentication: &str, fields: &str| {
+            parse(&format!("authentication: {authentication}\nlisteners:\n  - {{name: l, type: mixed, port: 18101{fields}}}\n")).specs[0].clone()
+        };
+        let inherited = with("[\"u:p\", \"v:q\"]", "");
+        assert_eq!(inherited.users.len(), 2);
+        assert!(inherited.notes.iter().any(|n| n.contains("authentication")), "{:?}", inherited.notes);
+        assert_eq!(with("[\"u:p\"]", ", users: []").users.len(), 0);
+        assert_eq!(with("[\"u:p\"]", ", users: [\"o:w\"]").users, [Credential { username: "o".into(), password: "w".into() }]);
+        assert_eq!((with("[]", "").users.len(), with("[]", "").problem), (0, None));
+        for authentication in ["\"u:p\"", "[\"nocolon\"]", "[{user: u}]", "5"] {
+            let spec = with(authentication, "");
+            assert!(spec.problem.as_ref().unwrap_or_else(|| panic!("{authentication}")).contains("authentication"), "{authentication}");
+            assert_eq!(with(authentication, ", users: []").problem, None, "its own users decide: {authentication}");
+        }
+    }
+
+    /// The review's profile, in the compatibility report: the listener is
+    /// named, with why it will not start.
+    #[test]
+    fn the_report_names_a_listener_whose_proxy_cannot_be_read() {
+        let yaml = "listeners:\n  - name: dedicated\n    type: http\n    port: 18080\n    proxy: [REJECT]\nrules:\n  - MATCH,DIRECT\n";
+        let profile = crate::config::Profile::parse(yaml).unwrap();
+        let (overrides, running) = (BTreeMap::new(), Vec::new());
+        let ctx = crate::compat::PortContext { mixed_port: 7890, allow_lan: false, overrides: &overrides, running: &running, pid: 1 };
+        let found = crate::compat::ports(&profile, &parse(yaml), &ctx, &|_| Vec::new());
+        let finding = found.iter().find(|f| f.location.as_deref() == Some("listeners › dedicated")).expect("a finding for the listener");
+        assert_eq!(finding.severity, crate::compat::Severity::Warning);
+        assert!(finding.message.contains("不会启动") && finding.message.contains("proxy"), "{}", finding.message);
+    }
+
+    /// While the switch record could not be read, only what the user has
+    /// decided since then runs.
+    #[test]
+    fn a_held_record_stops_the_undecided() {
+        let specs = [spec("decided-on", 18101), spec("decided-off", 18102), spec("undecided", 18103), spec("later", 18103)];
+        let overrides = BTreeMap::from([("decided-on".to_string(), true), ("decided-off".to_string(), false)]);
+        let plans = plan_held(&specs, &overrides, Some("已损坏"), 7890, false);
+        let states: Vec<_> = plans.iter().map(|p| (p.addr.is_some(), p.enabled, p.blocked.as_ref().map(|b| b.0))).collect();
+        assert_eq!(states, [(true, true, None), (false, false, Some("disabled")), (false, false, Some("error")), (false, false, Some("error"))]);
+        assert!(plans[2].blocked.as_ref().unwrap().1.contains(OVERRIDES_FILE));
+        assert_eq!(plan(&specs, &overrides, 7890, false)[2].addr, Some("127.0.0.1:18103".parse().unwrap()));
+    }
+
     #[test]
     fn plans_addresses_conflicts_and_switches() {
         let mut lan = spec("lan", 18102);
@@ -765,6 +1040,8 @@ listeners:
 mod live_tests {
     use super::*;
     use crate::core::testing::{start, Probe, Subscription, TempDir};
+    #[cfg(feature = "full")]
+    use crate::dispatcher::Mode;
     use serde_json::json;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1079,5 +1356,392 @@ mod live_tests {
         assert_eq!(core.listener_error(), None, "the mixed port got it");
         assert_eq!(status_of(&core, "l")["state"], json!("conflict"));
         core.shutdown().await;
+    }
+
+    // ------------------------------------------------------------------
+    // P5 item 04: a listener whose restriction cannot be read or carried
+    // out never turns into an ordinary port under the rules.
+
+    /// A UDP sink on loopback standing for a destination on the internet:
+    /// it counts the datagrams that reach it and answers each one.
+    async fn udp_sink() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.send_to(&buf[..n], from).await;
+            }
+        });
+        (port, hits)
+    }
+
+    /// SOCKS5 UDP ASSOCIATE through `port`, one datagram to the sink on
+    /// 127.0.0.1:`target`: `Ok(true)` when the answer came back, `Ok(false)`
+    /// when nothing did within a second, `Err` with the step that failed.
+    async fn udp_through(port: u16, target: u16, auth: Option<(&str, &str)>) -> Result<bool, &'static str> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.map_err(|_| "connect")?;
+        let method = if auth.is_some() { 2 } else { 0 };
+        s.write_all(&[5, 1, method]).await.map_err(|_| "greeting")?;
+        let mut reply = [0u8; 2];
+        s.read_exact(&mut reply).await.map_err(|_| "method reply")?;
+        if reply != [5, method] {
+            return Err("method refused");
+        }
+        if let Some((user, password)) = auth {
+            let mut msg = vec![1, user.len() as u8];
+            msg.extend_from_slice(user.as_bytes());
+            msg.push(password.len() as u8);
+            msg.extend_from_slice(password.as_bytes());
+            s.write_all(&msg).await.map_err(|_| "auth")?;
+            s.read_exact(&mut reply).await.map_err(|_| "auth reply")?;
+            if reply != [1, 0] {
+                return Err("auth refused");
+            }
+        }
+        s.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.map_err(|_| "request")?;
+        let mut r = [0u8; 10];
+        s.read_exact(&mut r).await.map_err(|_| "request reply")?;
+        if r[1] != 0 {
+            return Err("associate refused");
+        }
+        let relay = SocketAddr::new("127.0.0.1".parse().unwrap(), u16::from_be_bytes([r[8], r[9]]));
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p = target.to_be_bytes();
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1, p[0], p[1]];
+        packet.extend_from_slice(b"ping");
+        udp.send_to(&packet, relay).await.map_err(|_| "send")?;
+        let mut back = [0u8; 64];
+        Ok(matches!(tokio::time::timeout(Duration::from_secs(1), udp.recv_from(&mut back)).await, Ok(Ok(_))))
+    }
+
+    /// The TCP ways through a listener, each told apart: what the probe
+    /// said, or how the attempt ended.
+    async fn http_hit(port: u16, target: u16) -> String {
+        match connect_http(port, target, None).await {
+            (200, Some(s)) => drain(s).await,
+            (code, _) => format!("status {code}"),
+        }
+    }
+
+    async fn socks_hit(port: u16, target: u16) -> String {
+        match connect_socks(port, target, None).await {
+            Ok(s) => drain(s).await,
+            Err(step) => format!("failed at {step}"),
+        }
+    }
+
+    /// The review's case and its relatives: `proxy` (and the other settings
+    /// that restrict a listener) written in a way that cannot be read. The
+    /// rules end in `MATCH,DIRECT`, so anything that falls back to them
+    /// reaches the probe.
+    #[tokio::test]
+    async fn a_listener_whose_restriction_cannot_be_read_does_not_run_under_the_rules() {
+        let probe = Probe::new().await;
+        let (sink, sink_hits) = udp_sink().await;
+        let ports: [u16; 9] = std::array::from_fn(|_| free_port());
+        let [list, map, empty, null, rule_list, udp_text, udp_off, users_null, plain] = ports;
+        let dir = TempDir::new("listeners-p5-misconfig");
+        let core = start(&dir, json!({})).await;
+        let yaml = format!(
+            "listeners:\n\
+             \x20 - name: dedicated\n    type: http\n    port: {list}\n    proxy: [REJECT]\n\
+             \x20 - {{name: map, type: socks, port: {map}, proxy: {{name: REJECT}}}}\n\
+             \x20 - {{name: empty, type: mixed, port: {empty}, proxy: \"\"}}\n\
+             \x20 - name: \"null\"\n    type: mixed\n    port: {null}\n    proxy:\n\
+             \x20 - {{name: rule-list, type: mixed, port: {rule_list}, rule: [sub1]}}\n\
+             \x20 - {{name: udp-text, type: socks, port: {udp_text}, udp: \"off\"}}\n\
+             \x20 - {{name: udp-off, type: socks, port: {udp_off}, udp: \"false\"}}\n\
+             \x20 - name: users-null\n    type: mixed\n    port: {users_null}\n    users:\n\
+             \x20 - {{name: plain, type: mixed, port: {plain}}}\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        core.import_profile(None, None, Some(yaml)).await.unwrap();
+        settle(&core).await;
+
+        // Nothing sent through them reaches the probe.
+        let mut seen = Vec::new();
+        for (name, port) in [("dedicated", list), ("map", map), ("empty", empty), ("null", null), ("rule-list", rule_list), ("users-null", users_null)] {
+            let via_http = http_hit(port, probe.port).await;
+            let via_socks = socks_hit(port, probe.port).await;
+            let state = status_of(&core, name);
+            seen.push(format!("{name}: http={via_http:?} socks={via_socks:?} state={} error={}", state["state"], state["error"]));
+        }
+        let udp_text_result = udp_through(udp_text, sink, None).await;
+        let udp_off_result = udp_through(udp_off, sink, None).await;
+        seen.push(format!("udp-text: {udp_text_result:?} state={}", status_of(&core, "udp-text")["state"]));
+        seen.push(format!("udp-off: {udp_off_result:?} state={}", status_of(&core, "udp-off")["state"]));
+        println!("observed:\n{}", seen.join("\n"));
+        assert_eq!((probe.hits(), sink_hits.load(Ordering::SeqCst)), (0, 0), "something left directly:\n{}", seen.join("\n"));
+
+        // Each says why, and names the setting.
+        for (name, word) in [
+            ("dedicated", "proxy"),
+            ("map", "proxy"),
+            ("empty", "proxy"),
+            ("null", "proxy"),
+            ("rule-list", "rule"),
+            ("udp-text", "udp"),
+            ("users-null", "users"),
+        ] {
+            let s = status_of(&core, name);
+            assert_eq!(s["state"], json!("unsupported"), "{name}: {s}");
+            assert!(s["error"].as_str().unwrap().contains(word), "{name}: {s}");
+            assert!(s["address"].is_null(), "{name} must not hold a port: {s}");
+        }
+        // `udp: "false"` is readable: the listener runs, without UDP.
+        let s = status_of(&core, "udp-off");
+        assert_eq!((s["state"].as_str(), s["udp"].as_bool()), (Some("running"), Some(false)), "{s}");
+        assert_eq!(udp_off_result, Err("associate refused"));
+        // The overall state says so too, and the report.
+        let listeners = core.features().listeners;
+        assert_eq!(listeners.state, crate::features::Phase::Degraded, "{listeners:?}");
+        assert!(listeners.reason.as_deref().unwrap().contains("dedicated"), "{listeners:?}");
+
+        // A listener without any of this still follows the rules.
+        assert_eq!(http_hit(plain, probe.port).await, "HIT");
+        assert_eq!(probe.hits(), 1);
+        core.shutdown().await;
+    }
+
+    /// Imports `yaml` as a new profile and makes it the running one: a
+    /// configuration reload.
+    async fn switch_to(core: &Arc<Core>, yaml: String) {
+        let meta = core.import_profile(None, None, Some(yaml)).await.unwrap();
+        core.activate_profile(&meta.id).await.unwrap();
+        settle(core).await;
+    }
+
+    /// A proxy that is named correctly and then stops being there: a node a
+    /// provider update removed, a group left without members by a reload, a
+    /// name that never existed. Every entry (HTTP, SOCKS5, mixed, SOCKS5
+    /// UDP) refuses; none goes on under `MATCH,DIRECT`, in any mode.
+    // Needs a real SOCKS5 node and the UDP relay, which only the `full` build has.
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn a_listener_keeps_its_restriction_when_its_proxy_goes_away() {
+        // The inbound answers the client before the route is decided, so a
+        // refusal shows as a connection that closes without a byte; the
+        // probe's counter is what says nothing was dialled.
+        const REFUSED: &str = "";
+        let probe = Probe::new().await;
+        let (sink, sink_hits) = udp_sink().await;
+        let udp_hits = || sink_hits.load(Ordering::SeqCst);
+        let [http, socks, mixed, group, gone] = std::array::from_fn(|_| free_port());
+        let nodes = |names: &[&str]| {
+            let list: Vec<String> = names.iter().map(|n| format!("  - {{name: \"{n}\", type: direct}}")).collect();
+            format!("proxies:\n{}\n", list.join("\n"))
+        };
+        let provider = Subscription::new(&nodes(&["n1", "n2"])).await;
+        // `filter`: which of the provider's nodes the group VIA takes.
+        let profile = |filter: &str, mixed_proxy: &str| {
+            format!(
+                "proxy-providers:\n  p: {{type: http, url: \"{}\", interval: 0}}\n\
+                 proxy-groups:\n  - {{name: VIA, type: select, use: [p], filter: \"{filter}\"}}\n\
+                 listeners:\n\
+                 \x20 - {{name: http, type: http, port: {http}, proxy: n1}}\n\
+                 \x20 - {{name: socks, type: socks, port: {socks}, proxy: n1}}\n\
+                 \x20 - {{name: mixed, type: mixed, port: {mixed}, proxy: {mixed_proxy}}}\n\
+                 \x20 - {{name: group, type: socks, port: {group}, proxy: VIA}}\n\
+                 \x20 - {{name: gone, type: socks, port: {gone}, proxy: NOWHERE}}\n\
+                 rules:\n  - MATCH,DIRECT\n",
+                provider.url
+            )
+        };
+        let dir = TempDir::new("listeners-p5-runtime");
+        let core = start(&dir, json!({})).await;
+        switch_to(&core, profile("n", "n1")).await;
+
+        // While the node is there, each entry is carried by it.
+        assert_eq!(http_hit(http, probe.port).await, "HIT");
+        assert_eq!(socks_hit(socks, probe.port).await, "HIT");
+        assert_eq!(http_hit(mixed, probe.port).await, "HIT");
+        assert_eq!(socks_hit(mixed, probe.port).await, "HIT");
+        assert_eq!(socks_hit(group, probe.port).await, "HIT");
+        assert_eq!(udp_through(socks, sink, None).await, Ok(true));
+        assert_eq!(udp_through(mixed, sink, None).await, Ok(true));
+        assert_eq!(udp_through(group, sink, None).await, Ok(true));
+        // A name that was never there: refused from the start, with the reason.
+        assert_eq!(socks_hit(gone, probe.port).await, REFUSED);
+        assert_eq!(udp_through(gone, sink, None).await, Ok(false));
+        assert!(status_of(&core, "gone")["proxyProblem"].as_str().unwrap().contains("NOWHERE"));
+        let (tcp, udp) = (probe.hits(), udp_hits());
+        assert_eq!((tcp, udp), (5, 3));
+
+        // The provider drops n1. The listeners naming it refuse on every
+        // entry; the group still has n2.
+        provider.serve(200, &nodes(&["n2"]));
+        crate::providers::update_now(&core, "p").await.unwrap();
+        settle(&core).await;
+        for mode in [Mode::Rule, Mode::Direct, Mode::Global] {
+            core.set_mode(mode);
+            assert_eq!(http_hit(http, probe.port).await, REFUSED, "{mode:?}");
+            assert_eq!(socks_hit(socks, probe.port).await, REFUSED, "{mode:?}");
+            assert_eq!(http_hit(mixed, probe.port).await, REFUSED, "{mode:?}");
+            assert_eq!(socks_hit(mixed, probe.port).await, REFUSED, "{mode:?}");
+            assert_eq!(udp_through(socks, sink, None).await, Ok(false), "{mode:?}");
+            assert_eq!(udp_through(mixed, sink, None).await, Ok(false), "{mode:?}");
+        }
+        core.set_mode(Mode::Rule);
+        assert_eq!((probe.hits(), udp_hits()), (tcp, udp), "nothing left while the node was gone");
+        for name in ["http", "socks", "mixed"] {
+            let s = status_of(&core, name);
+            assert_eq!(s["state"], json!("running"), "{s}");
+            assert!(s["proxyProblem"].as_str().unwrap().contains("n1"), "{s}");
+        }
+        let feature = core.features().listeners;
+        assert_eq!(feature.state, crate::features::Phase::Degraded, "{feature:?}");
+        assert!(feature.reason.as_deref().unwrap().contains("连接会被拒绝"), "{feature:?}");
+        assert_eq!(socks_hit(group, probe.port).await, "HIT", "VIA still has n2");
+        assert_eq!(udp_through(group, sink, None).await, Ok(true));
+        let (tcp, udp) = (probe.hits(), udp_hits());
+
+        // A reload leaves the group without members: its listener refuses.
+        switch_to(&core, profile("no-such-node", "VIA")).await;
+        assert_eq!(socks_hit(group, probe.port).await, REFUSED);
+        assert_eq!(udp_through(group, sink, None).await, Ok(false));
+        assert_eq!(http_hit(mixed, probe.port).await, REFUSED, "now tied to the empty group");
+        assert_eq!(udp_through(mixed, sink, None).await, Ok(false));
+        assert!(!status_of(&core, "group")["proxyProblem"].is_null(), "{}", status_of(&core, "group"));
+        assert_eq!((probe.hits(), udp_hits()), (tcp, udp), "nothing left while the group was empty");
+
+        // A reload in which a running listener's proxy can no longer be
+        // read: it stops, with what was open through it.
+        switch_to(&core, profile("n", "VIA")).await;
+        let echo = echo_server().await;
+        let (code, held) = connect_http(mixed, echo, None).await;
+        assert_eq!(code, 200, "VIA has n2 again");
+        let mut held = held.unwrap();
+        switch_to(&core, profile("n", "[VIA]")).await;
+        let s = status_of(&core, "mixed");
+        assert_eq!(s["state"], json!("unsupported"), "{s}");
+        assert!(s["error"].as_str().unwrap().contains("proxy"), "{s}");
+        assert!(TcpStream::connect(("127.0.0.1", mixed)).await.is_err(), "the port is closed");
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(2), held.read_to_end(&mut rest)).await;
+        assert!(matches!(ended, Ok(Ok(0)) | Ok(Err(_))), "its connection was closed");
+
+        // Written properly again: it runs again.
+        let (tcp, udp) = (probe.hits(), udp_hits());
+        switch_to(&core, profile("n", "VIA")).await;
+        assert_eq!(http_hit(mixed, probe.port).await, "HIT");
+        assert_eq!(udp_through(mixed, sink, None).await, Ok(true));
+        assert_eq!((probe.hits(), udp_hits()), (tcp + 1, udp + 1));
+        core.shutdown().await;
+    }
+
+    /// The profile's top-level `authentication` is what a listener without
+    /// `users` asks for (as in mihomo); only `users: []` means no password.
+    // Needs a real SOCKS5 node and the UDP relay, which only the `full` build has.
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn a_listener_without_users_asks_for_the_profiles_authentication() {
+        let probe = Probe::new().await;
+        let (sink, sink_hits) = udp_sink().await;
+        let [inherit, own, open] = std::array::from_fn(|_| free_port());
+        let profile = |authentication: &str| {
+            format!(
+                "authentication: {authentication}\n\
+                 listeners:\n\
+                 \x20 - {{name: inherit, type: mixed, port: {inherit}}}\n\
+                 \x20 - {{name: own, type: mixed, port: {own}, users: [{{username: o, password: w}}]}}\n\
+                 \x20 - {{name: open, type: mixed, port: {open}, users: []}}\n\
+                 rules:\n  - MATCH,DIRECT\n"
+            )
+        };
+        let dir = TempDir::new("listeners-p5-auth");
+        let core = start(&dir, json!({})).await;
+        switch_to(&core, profile("[\"u:s3cret\"]")).await;
+
+        let s = status_of(&core, "inherit");
+        assert_eq!((s["state"].as_str(), s["users"].as_u64()), (Some("running"), Some(1)), "{s}");
+        assert!(s["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("authentication")), "{s}");
+        assert_eq!(connect_http(inherit, probe.port, None).await.0, 407);
+        assert_eq!(connect_socks(inherit, probe.port, None).await.err(), Some("method refused"));
+        assert_eq!(udp_through(inherit, sink, None).await, Err("method refused"));
+        assert_eq!(connect_http(inherit, probe.port, Some(("o", "w"))).await.0, 407, "another listener's user");
+        assert_eq!((probe.hits(), sink_hits.load(Ordering::SeqCst)), (0, 0), "nothing without the password");
+        assert_eq!(connect_http(inherit, probe.port, Some(("u", "s3cret"))).await.0, 200);
+        assert_eq!(udp_through(inherit, sink, Some(("u", "s3cret"))).await, Ok(true));
+        // A listener's own users are its users; an empty list is none.
+        assert_eq!(connect_http(own, probe.port, Some(("u", "s3cret"))).await.0, 407);
+        assert_eq!(connect_http(own, probe.port, Some(("o", "w"))).await.0, 200);
+        assert_eq!(status_of(&core, "open")["users"], json!(0));
+        assert_eq!(http_hit(open, probe.port).await, "HIT");
+
+        // An `authentication` that cannot be read: the listener that would
+        // take its users from it does not open without them.
+        let before = probe.hits();
+        switch_to(&core, profile("u:s3cret")).await;
+        let s = status_of(&core, "inherit");
+        assert_eq!(s["state"], json!("unsupported"), "{s}");
+        assert!(s["error"].as_str().unwrap().contains("authentication"), "{s}");
+        assert_eq!(connect_http(inherit, probe.port, None).await.0, 0, "closed");
+        assert_eq!(probe.hits(), before);
+        assert_eq!(status_of(&core, "own")["state"], json!("running"));
+        assert_eq!(status_of(&core, "open")["state"], json!("running"));
+        core.shutdown().await;
+    }
+
+    /// `listeners.json` that cannot be read may have held "off" for any
+    /// listener: none is turned back on by that, and each says why it waits.
+    #[tokio::test]
+    async fn an_unreadable_switch_record_does_not_turn_listeners_back_on() {
+        let probe = Probe::new().await;
+        let [a, b] = std::array::from_fn(|_| free_port());
+        let yaml = format!(
+            "listeners:\n  - {{name: a, type: mixed, port: {a}}}\n  - {{name: b, type: mixed, port: {b}}}\nrules:\n  - MATCH,DIRECT\n"
+        );
+        let dir = TempDir::new("listeners-p5-record");
+        let core = start(&dir, json!({})).await;
+        switch_to(&core, yaml).await;
+        core.set_listener_enabled("a", Some(false)).await.unwrap();
+        assert_eq!(http_hit(b, probe.port).await, "HIT");
+        core.shutdown().await;
+        drop(core);
+
+        // The record is damaged while Ferry is not running.
+        let record = dir.0.join(OVERRIDES_FILE);
+        std::fs::write(&record, b"{\"enabled\": {\"a\": fal").unwrap();
+        let core = Core::start(dir.0.clone(), crate::logbus::LogBus::new(), None).await.unwrap();
+        settle(&core).await;
+        let before = probe.hits();
+        for (name, port) in [("a", a), ("b", b)] {
+            let s = status_of(&core, name);
+            assert_eq!((s["state"].as_str(), s["enabled"].as_bool(), s["address"].is_null()), (Some("error"), Some(false), true), "{s}");
+            assert!(s["error"].as_str().unwrap().contains(OVERRIDES_FILE), "{s}");
+            assert_eq!(http_hit(port, probe.port).await, "status 0", "{name} is closed");
+        }
+        assert_eq!(probe.hits(), before);
+        let feature = core.features().listeners;
+        assert_eq!(feature.state, crate::features::Phase::Degraded, "{feature:?}");
+        // The user decides again, one listener at a time.
+        core.set_listener_enabled("b", Some(true)).await.unwrap();
+        assert_eq!(status_of(&core, "b")["state"], json!("running"));
+        assert_eq!(status_of(&core, "a")["state"], json!("error"), "not decided yet");
+        assert_eq!(http_hit(b, probe.port).await, "HIT");
+        core.shutdown().await;
+        drop(core);
+        // And that survives a restart: `a` is still waiting.
+        let core = Core::start(dir.0.clone(), crate::logbus::LogBus::new(), None).await.unwrap();
+        settle(&core).await;
+        assert_eq!(status_of(&core, "b")["state"], json!("running"));
+        assert_eq!(status_of(&core, "a")["state"], json!("error"));
+        core.set_listener_enabled("a", Some(false)).await.unwrap();
+        assert_eq!(status_of(&core, "a")["state"], json!("disabled"));
+        core.shutdown().await;
+        drop(core);
+
+        // One entry of the wrong type: the readable ones count, the rest wait.
+        std::fs::write(&record, b"{\"enabled\": {\"a\": false, \"b\": \"no\"}}").unwrap();
+        let (choices, held) = read_overrides(&record);
+        assert_eq!(choices, BTreeMap::from([("a".to_string(), false)]));
+        assert!(held.unwrap().contains("「b」"));
+        // No file at all is simply no choices.
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(read_overrides(&record), (BTreeMap::new(), None));
     }
 }

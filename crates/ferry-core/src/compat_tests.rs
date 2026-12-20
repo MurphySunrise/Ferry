@@ -517,6 +517,58 @@ fn every_warning_is_new_after_an_update_only_if_it_was_not_there() {
     assert!(!same.has_new_problems());
 }
 
+/// P5 item 02: what makes a finding the same problem in the next version of
+/// a profile, and which new findings hold an update back.
+#[test]
+fn an_update_is_held_by_new_risks_and_not_by_the_same_problem_moved_or_recounted() {
+    let finding = |severity, category, message: &str, at: &str| Finding::new(severity, category, message).at(at);
+    let same = |a: &Finding, b: &Finding| a.identity() == b.identity();
+    let (w, i) = (Severity::Warning, Severity::Info);
+
+    // The position of a rule and a count are not part of the problem ...
+    let rule = finding(i, Category::Direct, "兜底规则是 MATCH,DIRECT：没有匹配到其他规则的连接都直连", "rules #57");
+    assert!(same(&rule, &finding(i, Category::Direct, &rule.message, "rules #58")));
+    let nodes = finding(w, Category::Protocols, "不支持 hysteria2 协议：8 个节点用不了；它们不会被选用，也不会改成直连", "proxies");
+    assert!(same(&nodes, &finding(w, Category::Protocols, &nodes.message.replace("8 个", "12 个"), "proxies")));
+    let refused = Finding::new(w, Category::Rules, "规则指向的 HK1 用不了（没有可用成员）：2 条规则命中的连接会被拒绝");
+    assert!(same(&refused, &Finding::new(w, Category::Rules, refused.message.replace("2 条", "3 条"))));
+    // ... names, reasons, ports, addresses and the place are.
+    assert!(!same(&refused, &Finding::new(w, Category::Rules, refused.message.replace("HK1", "HK2"))));
+    assert!(!same(&nodes, &finding(w, Category::Protocols, &nodes.message.replace("hysteria2", "tuic"), "proxies")));
+    assert!(!same(&nodes, &finding(w, Category::Nodes, &nodes.message, "proxies")));
+    let broad = |ports: &str| {
+        let message = format!("这条直连规则范围很大（所有发往 {ports} 端口的连接）：这些连接都会直连，排在它后面的规则管不到它们");
+        finding(w, Category::Direct, &message, "rules #3")
+    };
+    assert!(!same(&broad("80"), &broad("443")) && !same(&broad("80"), &broad("443、80")));
+    let group = |name: &str| finding(i, Category::Direct, &format!("代理组 {name} 默认选中直连（配置把直连列在第一个）"), &format!("proxy-groups › {name}"));
+    assert!(!same(&group("组 1"), &group("组 2")));
+    let port = |n: u16| finding(w, Category::Ports, &format!("端口 {n} 已被其他程序占用，监听器「x」不会启动"), "listeners › x");
+    assert!(!same(&port(18101), &port(18102)));
+
+    // Risky: every warning, and everything about direct connections.
+    assert!(nodes.risky() && rule.risky() && group("G").risky());
+    assert!(!finding(i, Category::Fields, "Ferry 不认识这些顶层设置，已忽略", "顶层").risky());
+    assert!(!finding(i, Category::Rules, "MATCH 后面还有 3 条规则，它们永远不会用到", "rules #9").risky());
+
+    // New: not in the version before and not accepted before.
+    let before = Report { findings: vec![nodes.clone()], ..Default::default() };
+    let unknown = finding(i, Category::Fields, "Ferry 不认识这些顶层设置，已忽略", "顶层");
+    let mut after = Report { findings: vec![finding(w, Category::Protocols, &nodes.message.replace("8 个", "9 个"), "proxies"), unknown, rule.clone()], ..Default::default() };
+    after.mark_new(&before);
+    assert_eq!(after.findings.iter().map(|f| f.new).collect::<Vec<_>>(), [false, true, true]);
+    assert_eq!(after.new_risks().map(|f| f.message.as_str()).collect::<Vec<_>>(), [rule.message.as_str()], "the new info line is no risk");
+    assert!(after.has_new_problems());
+    let json = after.to_json();
+    assert_eq!(json["newRisks"], json!(1));
+    let marked: Vec<bool> = json["findings"].as_array().unwrap().iter().map(|f| f["risk"] == json!(true)).collect();
+    assert_eq!(marked.iter().filter(|m| **m).count(), 1);
+    assert_eq!(after.new_risks_json()[0]["message"], json!(rule.message));
+    after.mark_new_given(&before, &[finding(i, Category::Direct, &rule.message, "rules #2").identity()]);
+    assert!(!after.has_new_problems(), "accepted before, at another position");
+    assert_eq!(after.to_json()["newRisks"], json!(0));
+}
+
 /// Everything at once, the way a large subscription mixes it, plus the shape
 /// the API sends.
 #[test]

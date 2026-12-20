@@ -7,10 +7,12 @@
 //   MOCK_PRIVILEGED=1                     pretend to run as the root service
 //   MOCK_LOG=1                            print every request
 //   MOCK_CONFIG=blocked|error|none        start in that configuration state
+//   MOCK_IPV6=proxy|direct|suppress-aaaa|block   the profile's IPv6 policy (default suppress-aaaa)
 //
 // Fail-closed states to look at: the profile has unusable nodes, an empty
-// group, an all-dead url-test group, a selector stuck on a failing member and
-// one group whose failure policy is `direct`. Switch the whole configuration
+// group, an all-dead url-test group, a selector stuck on a failing member,
+// one group whose failure policy is `direct`, a selector standing in for a
+// saved choice that is gone, and one waiting for the user to choose. Switch the whole configuration
 // state while it runs with
 //   curl -X PUT -H 'Authorization: Bearer dev' -d '{"config":"blocked"}' http://127.0.0.1:9791/mock
 // where config is ok (a profile loaded), none (no profile: pass-through),
@@ -62,6 +64,8 @@ const runtime = {
   tun: { enabled: false, running: false },
   config: ['ok', 'none', 'error', 'blocked'].includes(process.env.MOCK_CONFIG) ? process.env.MOCK_CONFIG : 'ok',
   held: { sysProxy: false, tun: false },
+  // The profile's dns.ipv6-policy.
+  ipv6: ['proxy', 'direct', 'suppress-aaaa', 'block'].includes(process.env.MOCK_IPV6) ? process.env.MOCK_IPV6 : 'suppress-aaaa',
   refused: 0,
   // System proxy as the system has it.
   sysHeld: false, // another program holds Wi-Fi
@@ -152,9 +156,19 @@ group('德国自动', 'URLTest', byRegion('德国'));
 group('欧洲备用', 'Fallback', [...byRegion('德国'), '日本 Tuic 01'], undefined, 'direct');
 // Stuck on a member that fails: refuses until another member is chosen.
 group('游戏', 'Selector', ['Hysteria 专线', '节点选择', 'DIRECT'], 'Hysteria 专线');
+// The saved choice is gone (a provider update removed it): the group stands
+// in with its first member, a proxy, and says so ...
+group('学术', 'Selector', [...byRegion('日本'), 'DIRECT']);
+proxies['学术'].wanted = { name: '日本 IEPL 09', reason: '上次选中的节点已经不是这个组的成员，可能被节点集更新移除或改名，或被筛选条件排除了' };
+// ... and where the only thing left to stand in is DIRECT, the group stays
+// on the missing name and waits for the user.
+group('下载', 'Selector', ['DIRECT', ...byRegion('新加坡')], '新加坡 旧 03');
+proxies['下载'].wanted = { name: '新加坡 旧 03', reason: proxies['学术'].wanted.reason };
+proxies['下载'].held = true;
+proxies['下载'].unavailable.push({ ...proxies['下载'].wanted });
 group('广告拦截', 'Selector', ['REJECT', 'DIRECT']);
 group('漏网之鱼', 'Selector', ['节点选择', 'DIRECT']);
-const groupOrder = ['节点选择', '自动选择', '故障转移', '负载均衡', '流媒体', 'AI 服务', 'Hysteria 专线', '德国自动', '欧洲备用', '游戏', '广告拦截', '漏网之鱼'];
+const groupOrder = ['节点选择', '自动选择', '故障转移', '负载均衡', '流媒体', 'AI 服务', 'Hysteria 专线', '德国自动', '欧洲备用', '游戏', '学术', '下载', '广告拦截', '漏网之鱼'];
 group('GLOBAL', 'Selector', ['DIRECT', 'REJECT', ...groupOrder, ...nodeNames], '节点选择');
 
 /**
@@ -188,9 +202,19 @@ function emptyFailure(g) {
 function choose(g, depth) {
   if (g.type === 'Selector') {
     if (!g.all.length) return emptyFailure(g);
+    // Left on a name that is not a member: never looked up among the nodes.
+    if (g.held) {
+      return { failure: { kind: 'needs-choice', at: g.name, reason: `代理组 ${g.name} 停在 ${g.now} 上，但它用不了：${g.wanted?.reason ?? '不是这个代理组的可用成员'}。剩下能用的只有直连，直连需要你自己选` } };
+    }
     const inner = route(g.now, depth + 1);
-    if (!inner.failure) return inner;
-    return { failure: { kind: 'member-failed', at: g.name, reason: `代理组 ${g.name} 当前选中的 ${g.now} 走不通（${inner.failure.reason}）` } };
+    if (inner.failure) {
+      return { failure: { kind: 'member-failed', at: g.name, reason: `代理组 ${g.name} 当前选中的 ${g.now} 走不通（${inner.failure.reason}）` } };
+    }
+    // Standing in for the member that was asked for: not by a direct connection.
+    if (g.wanted && proxies[inner.node].type === 'Direct') {
+      return { failure: { kind: 'needs-choice', at: g.name, reason: `代理组 ${g.name} 原本该用 ${g.wanted.name}，但它用不了：${g.wanted.reason}。顶替它的 ${g.now} 现在通向直连，直连需要你自己选` } };
+    }
+    return inner;
   }
   let order = g.all;
   if (g.type === 'URLTest') order = [g.now, ...g.all.filter((m) => m !== g.now)];
@@ -211,12 +235,16 @@ function choose(g, depth) {
 }
 function groupStatus(g) {
   const r = route(g.name);
-  if (r.failure) return { state: r.failure.kind, reason: r.failure.reason, exit: 'REJECT', exitByPolicy: false, now: g.now };
+  // The member that was asked for and is not in use, as the core reports it.
+  const wanted = { wanted: g.wanted?.name ?? null, wantedReason: g.wanted?.reason ?? null };
+  if (r.failure) return { state: r.failure.kind, reason: r.failure.reason, exit: 'REJECT', exitByPolicy: false, now: g.now, ...wanted };
   if (r.fallback) {
     const state = r.fallback.at === g.name ? r.fallback.kind : 'member-failed';
-    return { state, reason: `${r.fallback.reason}；按代理组 ${r.fallback.at} 的失败策略改为直连`, exit: 'DIRECT', exitByPolicy: true, now: g.now };
+    return { state, reason: `${r.fallback.reason}；按代理组 ${r.fallback.at} 的失败策略改为直连`, exit: 'DIRECT', exitByPolicy: true, now: g.now, ...wanted };
   }
-  return { state: 'ok', reason: null, exit: r.node, exitByPolicy: false, now: r.chain.at(-2) ?? g.now };
+  const now = r.chain.at(-2) ?? g.now;
+  const reason = g.wanted ? `原本该用 ${g.wanted.name}，但它用不了：${g.wanted.reason}。现在由 ${now} 顶替，可以在这里重新选择` : null;
+  return { state: 'ok', reason, exit: r.node, exitByPolicy: false, now, ...wanted };
 }
 /** The target of a rule, when it can never be carried out. */
 function targetProblem(target) {
@@ -378,6 +406,17 @@ let profiles = [
   { id: 'p3', name: '自建节点', url: null, updatedAt: new Date(Date.now() - 40 * 86400e3).toISOString(), nodeCount: 2, active: false },
 ];
 
+// 备用线路 has an update the automatic update held back, as the core lists it.
+profiles[1].held = {
+  at: new Date(Date.now() - 5 * 3600e3).toISOString(),
+  nodeCount: 21,
+  fingerprint: 'mock',
+  reasons: [
+    { severity: 'warning', category: 'direct', item: '13.10', message: '代理组 自动选择 是自动测速组，成员里有直连（DIRECT）：它可能自己选中直连', location: 'proxy-groups › 自动选择', new: true, risk: true },
+    { severity: 'warning', category: 'cycles', item: '13.7', message: '代理组 欧洲备用 和 德国自动 互相引用（可能经过其他代理组），已把 德国自动 从 欧洲备用 的成员里去掉', location: 'proxy-groups › 欧洲备用', new: true, risk: true },
+  ],
+};
+
 const hosts = ['www.google.com', 'api.github.com', 'i.ytimg.com', 'chat.openai.com', 'www.bilibili.com', 'gateway.icloud.com', 'api.telegram.org', 'cdn.jsdelivr.net', 'www.netflix.com', 'update.code.visualstudio.com', 'mtalk.google.com', 'registry.npmjs.org', 'static.rust-lang.org', 'www.taobao.com'];
 const processes = ['Safari', 'Google Chrome', 'Google Chrome Helper', 'Code Helper', 'Telegram', 'zoom.us', 'cargo', 'git', 'Skydive', ''];
 let customRules = [];
@@ -399,6 +438,7 @@ const listenerSpecs = [
   { name: '仅 HTTP', type: 'http', listen: '', port: 7890, proxy: 'AI 服务', users: 0, udp: false, warnings: [] },
   { name: '旧节点', type: 'mixed', listen: '', port: 18104, proxy: '香港 03', users: 0, udp: true, warnings: [], problem: '没有名为 香港 03 的节点或代理组' },
   { name: '透明代理', type: 'tproxy', listen: '', port: 18105, proxy: null, users: 0, udp: true, warnings: [], unsupported: '暂不支持 tproxy 类型的监听器，只支持 http、socks、mixed' },
+  { name: '专用出口', type: 'http', listen: '', port: 18080, proxy: null, users: 0, udp: false, warnings: [], unsupported: 'proxy 要写成一个节点或策略组的名字，现在是列表；为了不让这个端口的流量按规则走到别处，它没有启动' },
 ];
 const listenerSwitch = {}; // name -> true | false (the user's choice)
 let listeners = [];
@@ -721,7 +761,7 @@ async function serveStatic(res, pathname) {
 }
 
 function proxyView(p) {
-  const { base, pool, dead, rr, book, ...view } = p;
+  const { base, pool, dead, rr, book, held, wanted, ...view } = p;
   if (p.all) {
     Object.assign(view, groupStatus(p));
     const r = route(p.name);
@@ -871,7 +911,7 @@ function setConfig(value) {
 
 const DNS_FINDINGS = [
   { code: 'enhanced-mode-ignored', message: 'DNS：enhanced-mode 只支持 fake-ip，这项设置不生效（enhanced-mode `redir-host` is not supported; Ferry\'s TUN mode always answers with fake addresses）', detail: 'enhanced-mode `redir-host` is not supported' },
-  { code: 'domain-set-pending', message: 'DNS：nameserver-policy 等处用到的规则集还没有载入，载入前其中的域名按“不在集合里”处理（rule-set:cn-domains is not loaded yet）', detail: 'rule-set:cn-domains is not loaded yet' },
+  { code: 'domain-set-pending', message: 'DNS：nameserver-policy 等处用到的规则集还没有载入；载入前可能属于它的域名按 on-policy-unavailable 处理（默认不解析，也不发给别的服务器），载入后自动恢复（rule-set:cn-domains is not loaded yet; until it is, names it may hold are not resolved and not sent to other servers (on-policy-unavailable: reject)）', detail: 'rule-set:cn-domains is not loaded yet; until it is, names it may hold are not resolved and not sent to other servers (on-policy-unavailable: reject)' },
 ];
 const dnsStats = { entries: 312, capacity: 4096, hits: 5821, staleHits: 0, misses: 940, insertions: 1180, negativeInsertions: 41, evictions: 0, expired: 220, coalesced: 63, upstreamQueries: 1003, networkChanges: 2 };
 function dnsView() {
@@ -896,7 +936,14 @@ function dnsView() {
     },
     fakeIpRange: '198.18.0.1/16',
     fakeIpRange6: null,
-    ipv6Policy: 'disabled',
+    // The old field keeps the old word for the AAAA-only policy; `ipv6` says what it does.
+    ipv6Policy: runtime.ipv6 === 'suppress-aaaa' ? 'disabled' : runtime.ipv6,
+    ipv6: {
+      mode: runtime.ipv6,
+      aaaaSuppressed: runtime.ipv6 === 'suppress-aaaa' || runtime.ipv6 === 'block',
+      tun: { proxy: 'capture', direct: 'capture', 'suppress-aaaa': 'untouched', block: 'block' }[runtime.ipv6],
+      destinations: { proxy: 'rules', direct: 'direct', 'suppress-aaaa': 'rules', block: 'refused' }[runtime.ipv6],
+    },
     findings: DNS_FINDINGS,
     error: null,
     stats: { main, proxyServer: { ...main, entries: 4, hits: 37, misses: 6, upstreamQueries: 6 }, fakeIpv4: 186, fakeIpv6: 0, networkChanges },
@@ -986,6 +1033,23 @@ function features() {
   out.dns = findings && !runtime.good
     ? fstate(true, 'degraded', `${findings} 项 DNS 设置没有按写的生效`)
     : fstate(true, 'effective', null, '按订阅的 dns 设置工作，已在应答查询');
+  // IPv6: only `block` is something to be in force; the rest say what they do.
+  const tunUp = runtime.tun.running;
+  const tunRead = tunUp && Date.now() - runtime.tunStartedAt >= 5000;
+  if (runtime.ipv6 === 'suppress-aaaa') {
+    out.ipv6 = fstate(false, 'off', null, 'suppress-aaaa（旧名 disabled）：只是不应答 AAAA 查询。IPv6 没有进入隧道，也没有被阻止：直接写 IPv6 地址、用之前缓存的地址或自带解析器（如 DoH）的程序，仍会绕过 Ferry 直接从网卡出去。要阻止请用 dns.ipv6-policy: block');
+  } else if (runtime.ipv6 !== 'block') {
+    const how = runtime.ipv6 === 'proxy' ? '按规则分流' : '直接发出';
+    out.ipv6 = fstate(false, 'off', null, tunRead ? `读回：IPv6 路由 ::/1、8000::/1 在 utun7 上，IPv6 进入隧道后${how}`
+      : `TUN 没有接管 IPv6：只有发到 Ferry 端口的 IPv6 连接经过 Ferry（${how}），其余 IPv6 流量不经过 Ferry`, tunRead ? 3 : null);
+  } else if (!tunUp) {
+    out.ipv6 = fstate(true, 'degraded', `${runtime.tun.enabled ? 'TUN 现在没有运行' : 'TUN 没有开启'}：不经过 Ferry 端口的 IPv6 流量照常从网卡出去，Ferry 拦不到。打开 TUN 才能阻止`,
+      '发到 Ferry 端口的 IPv6 目的地址会被拒绝，AAAA 查询不应答');
+  } else if (!tunRead) {
+    out.ipv6 = fstate(true, 'running', 'IPv6 路由还没有从系统读回确认', '发到 Ferry 端口的 IPv6 目的地址会被拒绝，AAAA 查询不应答');
+  } else {
+    out.ipv6 = fstate(true, 'effective', null, '读回：IPv6 路由 ::/1、8000::/1 在 utun7 上；进入隧道的 IPv6 连接立即被拒绝（TCP 复位、UDP 回 ICMPv6 不可达），发到 Ferry 端口的 IPv6 目的地址会被拒绝，AAAA 查询不应答。管不到的：TUN 启动前和停止后的流量、链路本地（fe80::/10）和组播地址、自己绑定网卡的程序（包括部分系统服务和以 root 运行的程序）、其他 VPN 更具体的 IPv6 路由、配置里直接写成 IPv6 地址的节点服务器和 DNS 服务器（Ferry 自己会去连）', 3);
+  }
   // Proxy providers.
   const plist = blocked() || runtime.config === 'none' ? [] : providers.filter((p) => !runtime.good || p.usable);
   if (!plist.length) out.providers = fstate(false, 'off');
@@ -1012,6 +1076,7 @@ function status() {
     reason: blocked() ? BLOCKED_REASON : null,
     error: runtime.config === 'error' || blocked() ? { ...LOAD_ERROR, message: blocked() ? BLOCKED_REASON : LOAD_ERROR.message } : null,
     held: runtime.held,
+    heldUpdates: profiles.filter((p) => p.held).map((p) => ({ profile: p.id, name: p.name, at: p.held.at, risks: p.held.reasons.length })),
     refused: runtime.refused,
     // What in the running configuration does not take effect as written.
     warnings: runtime.config === 'ok' || runtime.config === 'error' ? DNS_FINDINGS.map((f) => f.message) : [],
@@ -1091,6 +1156,10 @@ async function handle(req, res) {
       if (p.type !== 'Selector') return fail(res, 400, `${p.name} 不是手动选择的代理组`);
       if (!p.all.includes(name)) return fail(res, 400, `${p.name} 里没有 ${name}`);
       p.now = name;
+      // The user chose: nothing stands in for anything any more.
+      if (p.held) p.unavailable = p.unavailable.filter((u) => u.name !== p.wanted?.name);
+      delete p.held;
+      delete p.wanted;
       return send(res, 204);
     }
     if (method === 'GET' && seg[2] === 'delay') {
@@ -1370,6 +1439,22 @@ async function handle(req, res) {
         profile.updatedAt = new Date().toISOString();
         return send(res, 200, { ...profile, report: compatReport(kind) });
       }
+      // An update the automatic update downloaded and did not apply (it
+      // brings new risks): its report, apply it, or discard it.
+      if (seg[3] === 'held') {
+        if (!profile.held) return fail(res, 409, '这个订阅没有等待确认的更新');
+        await later(300);
+        if (method === 'GET') return send(res, 200, { held: profile.held, report: compatReport('update-new') });
+        if (method === 'POST') {
+          delete profile.held;
+          profile.updatedAt = new Date().toISOString();
+          return send(res, 200, { ...profile, report: compatReport('update-new') });
+        }
+        if (method === 'DELETE') {
+          delete profile.held;
+          return send(res, 200, profile);
+        }
+      }
       if (method === 'DELETE' && seg.length === 3) {
         profiles = profiles.filter((p) => p !== profile);
         return send(res, 204);
@@ -1475,7 +1560,10 @@ function compatReport(kind) {
   const counts = { blocking: 0, warning: 0, info: 0 };
   for (const x of findings) counts[x.severity]++;
   const verdict = counts.blocking ? 'blocking' : counts.warning ? 'warning' : 'ok';
-  return { verdict, counts, summary, categories: COMPAT_CATEGORIES, findings };
+  // New findings an update must not bring unasked: warnings, and anything
+  // about direct connections (compat.rs, `Finding::risky`).
+  for (const x of findings) if (x.new && (x.severity !== 'info' || x.category === 'direct')) x.risk = true;
+  return { verdict, counts, summary, categories: COMPAT_CATEGORIES, newRisks: findings.filter((x) => x.risk).length, findings };
 }
 
 // MOCK_LOG=1 prints one line per request, with the caller's Origin: a quick

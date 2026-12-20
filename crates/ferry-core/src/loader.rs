@@ -568,33 +568,49 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         }
         let before = ctx.previous.and_then(|r| r.group(&cfg.name)).filter(|g| g.kind == *kind).map(|g| g.now());
         if *kind == GroupKind::Selector {
-            // A selector starts on its first member. When that one cannot be
-            // used it starts on the next that can, but not if that is DIRECT:
-            // traffic the profile meant for a proxy does not slide onto a
-            // direct connection because the proxy turned out unusable. The
-            // group then stays on the unusable member and refuses until the
-            // user chooses. DIRECT listed first is the profile's own default.
-            let lands_on_direct =
-                |group: &Group| registry.node(&group.now()).is_some_and(|node| node.outbound.kind() == "Direct");
-            let slid_to_direct = group.members.first().is_some_and(|first| cfg.proxies.first() != Some(first))
-                && lands_on_direct(&group);
-            if slid_to_direct {
-                if let Some(first) = cfg.proxies.first() {
-                    group.hold_on_unusable(first);
+            // A selector starts on its first member. When the member that
+            // was asked for cannot be used (the one the profile lists first
+            // is unusable; the saved choice is no longer a member: removed
+            // or renamed by a provider update, or kept out by the group's
+            // filters), it stands in with the first member that can, and
+            // remembers that nobody chose that: the stand-in carries
+            // connections only while it does not end on a direct outbound,
+            // however many groups down (`Registry::route` checks, for every
+            // connection). When the stand-in is DIRECT itself the group is
+            // left on the name that was asked for, which is not a member
+            // and so refuses, until the user chooses. DIRECT listed first
+            // is the profile's own default.
+            let mut wanted: Option<(String, String)> = None;
+            if let (Some(listed), Some(first)) = (cfg.proxies.first(), group.members.first()) {
+                if listed != first {
+                    let why = group.unavailable.iter().find(|(name, _)| name == listed).map(|(_, why)| why.clone());
+                    wanted = Some((listed.clone(), why.unwrap_or_else(|| "配置里列在最前面的成员用不了".into())));
                 }
             }
             // What it was on before this reload, unless the user saved a choice.
             if let Some(before) = &before {
-                group.select(before);
+                group.restore_now(before);
             }
+            let mut saved_gone = false;
             if let Some(saved) = ctx.selected.get(&cfg.name) {
-                // A saved choice that is gone (a provider update removed the
-                // node) does not leave the group on DIRECT by default: it
-                // stays on the missing node and refuses until the user picks.
-                if !group.select(saved) && lands_on_direct(&group) {
-                    group.hold_on_unusable(saved);
-                    group.unavailable.push((saved.clone(), "上次选中的节点已经不在配置里（可能被节点集更新移除了）".into()));
+                if group.select(saved) {
+                    wanted = None;
+                } else if !group.members.is_empty() {
+                    saved_gone = true;
+                    wanted = Some((
+                        saved.clone(),
+                        "上次选中的节点已经不是这个组的成员，可能被节点集更新移除或改名，或被筛选条件排除了".into(),
+                    ));
                 }
+            }
+            if let Some((name, why)) = wanted {
+                if registry.node(&group.now()).is_some_and(|node| node.outbound.kind() == "Direct") {
+                    group.hold_on_unusable(&name);
+                    if saved_gone {
+                        group.unavailable.push((name.clone(), why.clone()));
+                    }
+                }
+                group.fall_back_from(&name, &why);
             }
         } else if let Some(before) = &before {
             group.restore_now(before);
@@ -625,10 +641,14 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
         global.select(first_node.map(String::as_str).unwrap_or("REJECT"));
     }
     if let Some(before) = ctx.previous.and_then(|r| r.group(GLOBAL)).map(|g| g.now()) {
-        global.select(&before);
+        global.restore_now(&before);
     }
     if let Some(saved) = ctx.selected.get(GLOBAL) {
-        global.select(saved);
+        // A saved choice that is gone: the group stands in with what it
+        // starts on, as long as that does not end on a direct outbound.
+        if !global.select(saved) {
+            global.fall_back_from(saved, "上次选中的节点或代理组已经不在配置里");
+        }
     }
     apply_user_policy(&global, ctx);
     registry.add_group(global);
@@ -744,7 +764,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     // line that cannot be understood is left out, and then the rules after
     // it decide (with nothing falling to direct at the end: see the router).
     let lines = ctx.extra_rules.iter().chain(profile.rules.iter());
-    let (mut rules, report) = RuleEngine::build_with(lines, &inputs, |t| registry.contains(t));
+    let (rules, report) = RuleEngine::build_with(lines, &inputs, |t| registry.contains(t));
     // Problems are reported in order, the user's own first. Counting those
     // needs a second pass over just those few lines.
     let (_, own) = RuleEngine::build_with(ctx.extra_rules, &inputs, |t| registry.contains(t));
@@ -780,15 +800,16 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     if state == RuntimeState::Profile && !facts.has_match {
         warnings.push("配置里没有兜底的 MATCH 规则：没有任何规则匹配的连接会被拒绝".to_string());
     }
-    // For rules whose data is not loaded yet (see `rules`).
-    rules.set_direct_like(|t| registry.may_go_direct(t));
+    // For rules whose data is not loaded yet and lines that cannot be read
+    // (see `rules`). Whether one of them stands in a connection's way is
+    // decided per connection, from where the policies lead at that moment.
     registry.add_refusal(
         HOLD_TARGET,
-        "前面有规则集或 GEOSITE 数据还没有载入，这个连接本来可能该走代理；按后面的规则它会直连，所以先拒绝，数据载入后自动恢复",
+        "前面有规则集或 GEOSITE 数据还没有载入，那条规则指向的策略现在不是直连，这个连接本来可能该走那里；按后面的规则它会直连，所以先拒绝，数据载入后自动恢复",
     );
     registry.add_refusal(
         UNREADABLE_TARGET,
-        "前面有一条读不懂的规则（规则类型不支持、写法有误，或引用的规则集、sub-rules 不存在），它指向的不是直连，这个连接本来可能该走那里；按后面的规则它会直连，所以拒绝。改好或删掉那条规则后恢复",
+        "前面有一条读不懂的规则（规则类型不支持、写法有误，或引用的规则集、sub-rules 不存在），它指向的策略现在不是直连，这个连接本来可能该走那里；按后面的规则它会直连，所以拒绝。改好或删掉那条规则后恢复",
     );
     let geosite_missing = matches!(geosite, crate::geosite::Data::Missing);
     // The DNS section's categories need the file as much as the rules do.
@@ -1383,16 +1404,20 @@ rules:
         assert!(reg.route("odd-2").is_err());
         // DIRECT the profile wrote as a member stays a member. But a selector
         // whose first member is unusable does not slide onto it: it stays on
-        // the unusable one and refuses, until the user selects DIRECT.
+        // the unusable one and refuses, until the user selects DIRECT. (The
+        // state used to read `member-failed`; since P5 item 03 a selector
+        // that waits for the user says so, and says which member it wanted.)
         let keeps = reg.group("KEEPS-DIRECT").unwrap();
         assert_eq!(keeps.members, ["DIRECT"]);
         assert_eq!(keeps.now(), "odd-1");
         let status = reg.group_status("KEEPS-DIRECT").unwrap();
-        assert_eq!((status.state, status.exit.as_str()), ("member-failed", "REJECT"));
+        assert_eq!((status.state, status.exit.as_str()), ("needs-choice", "REJECT"));
+        assert_eq!(status.wanted.as_ref().map(|(name, _)| name.as_str()), Some("odd-1"));
         assert!(status.reason.unwrap().contains("made-up-protocol"));
         assert!(keeps.select("DIRECT"));
         let status = reg.group_status("KEEPS-DIRECT").unwrap();
         assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("ok", "DIRECT", false));
+        assert_eq!(status.wanted, None, "the user chose: nothing is standing in for anything");
         // DIRECT listed first is the profile's own default, and a fallback
         // group that lists DIRECT after its proxies means exactly that.
         assert_eq!(reg.group_status("DIRECT-FIRST").unwrap().exit, "DIRECT");
@@ -1514,5 +1539,165 @@ rules:
         assert!(reg.group("LOOP2").unwrap().members.is_empty());
         assert_eq!(reg.group_status("LOOP").unwrap().state, "member-failed");
         assert!(loaded.warnings.iter().any(|w| w.contains("互相引用")));
+    }
+
+    /// P5 item 03: a selector that cannot be on the member that was asked
+    /// for (the saved choice, or the one the profile lists first). Proxy
+    /// nodes are needed, so this is for the full build.
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_selector_that_cannot_have_what_was_asked_for_stands_in_or_waits() {
+        const YAML: &str = r#"
+proxies:
+  - {name: HK 1, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: HK 2, type: socks5, server: 127.0.0.1, port: 2}
+  - {name: US 1, type: socks5, server: 127.0.0.1, port: 3}
+  - {name: odd, type: made-up-protocol, server: s, port: 4}
+proxy-groups:
+  - {name: FILTERED, type: select, include-all: true, filter: HK}
+  - {name: EXCLUDED, type: select, include-all: true, exclude-filter: "US|odd"}
+  - {name: DIRECT-FIRST, type: select, proxies: [DIRECT], include-all: true, filter: HK}
+  - {name: NEST, type: select, proxies: [DIRECT, HK 1]}
+  - {name: DEEP, type: select, proxies: [NEST]}
+  - {name: FIRST-GONE, type: select, proxies: [odd, DEEP, HK 2]}
+  - {name: FIRST-GONE-OK, type: select, proxies: [odd, HK 2, DIRECT]}
+  - {name: KEPT, type: select, proxies: [HK 1, US 1]}
+rules:
+  - MATCH,FILTERED
+"#;
+        let profile = Profile::parse(YAML).unwrap();
+        let dir = std::env::temp_dir();
+        let none = HashMap::new();
+        let run = |selected: &HashMap<String, String>, previous: Option<&Registry>| {
+            let ctx = LoadContext { dir: &dir, dialer: Dialer::system(), direct_dialer: None, dns_geosite: &[], geoip: None, selected, extra_rules: &[], on_failure: &none, fetched: None, previous };
+            load(&profile, &ctx)
+        };
+        // (state, now, exit, wanted)
+        let view = |reg: &Registry, name: &str| {
+            let s = reg.group_status(name).unwrap_or_else(|| panic!("no group {name}"));
+            (s.state, s.now, s.exit, s.wanted.map(|(name, _)| name))
+        };
+        let row = |state: &'static str, now: &str, exit: &str, wanted: Option<&str>| (state, now.to_string(), exit.to_string(), wanted.map(str::to_string));
+
+        // US 1 is a node of the profile, saved for groups whose filters keep it out.
+        let saved = pairs(&[("FILTERED", "US 1"), ("EXCLUDED", "US 1"), ("DIRECT-FIRST", "US 1"), ("KEPT", "US 1"), (GLOBAL, "nowhere")]);
+        let loaded = run(&saved, None);
+        let reg = &loaded.runtime.registry;
+        assert_eq!(reg.group("FILTERED").unwrap().members, ["HK 1", "HK 2"]);
+        assert_eq!(reg.group("EXCLUDED").unwrap().members, ["HK 1", "HK 2"]);
+        assert_eq!(reg.group("DIRECT-FIRST").unwrap().members, ["DIRECT", "HK 1", "HK 2"]);
+        // Never through US 1: the first member stands in, and says so.
+        assert_eq!(view(reg, "FILTERED"), row("ok", "HK 1", "HK 1", Some("US 1")));
+        assert_eq!(view(reg, "EXCLUDED"), row("ok", "HK 1", "HK 1", Some("US 1")));
+        // Where the stand-in would be DIRECT the group waits, shown on the
+        // name that is gone, which is listed with the reason.
+        assert_eq!(view(reg, "DIRECT-FIRST"), row("needs-choice", "US 1", "REJECT", Some("US 1")));
+        let waiting = reg.group("DIRECT-FIRST").unwrap();
+        assert!(waiting.unavailable.iter().any(|(name, why)| name == "US 1" && why.contains("筛选")), "{:?}", waiting.unavailable);
+        // A saved choice that is still a member is simply in force.
+        assert_eq!(view(reg, "KEPT"), row("ok", "US 1", "US 1", None));
+
+        // The member the profile lists first is unusable; the next one is a
+        // group that ends on DIRECT two levels down. Nobody chose that.
+        assert_eq!(reg.group("FIRST-GONE").unwrap().members, ["DEEP", "HK 2"]);
+        assert_eq!(view(reg, "FIRST-GONE"), row("needs-choice", "DEEP", "REJECT", Some("odd")));
+        assert_eq!(view(reg, "DEEP"), row("ok", "NEST", "DIRECT", None), "DEEP itself is on what the profile wrote");
+        let reason = reg.group_status("FIRST-GONE").unwrap().reason.unwrap();
+        assert!(reason.contains("odd") && reason.contains("made-up-protocol") && reason.contains("DEEP"), "{reason}");
+        // The next one is a proxy node: it stands in.
+        assert_eq!(view(reg, "FIRST-GONE-OK"), row("ok", "HK 2", "HK 2", Some("odd")));
+        // GLOBAL with a saved choice that is gone: on its first group, which
+        // stands in as long as it does not end on DIRECT.
+        assert_eq!(view(reg, GLOBAL), row("ok", "FILTERED", "HK 1", Some("nowhere")));
+
+        // NEST moves to a proxy: FIRST-GONE's stand-in is usable now.
+        assert!(reg.group("NEST").unwrap().select("HK 1"));
+        assert_eq!(view(reg, "FIRST-GONE"), row("ok", "DEEP", "HK 1", Some("odd")));
+
+        // A reload (a provider update, a rule set arriving) keeps all of
+        // it: where the groups were is put back, and that is not a choice.
+        let saved_nest = pairs(&[("FILTERED", "US 1"), ("DIRECT-FIRST", "US 1"), ("NEST", "HK 1")]);
+        let again = run(&saved_nest, Some(reg));
+        let reg2 = &again.runtime.registry;
+        assert_eq!(view(reg2, "FILTERED"), row("ok", "HK 1", "HK 1", Some("US 1")));
+        assert_eq!(view(reg2, "DIRECT-FIRST"), row("needs-choice", "US 1", "REJECT", Some("US 1")));
+        assert_eq!(view(reg2, "FIRST-GONE"), row("ok", "DEEP", "HK 1", Some("odd")));
+        assert!(reg2.group("NEST").unwrap().select("DIRECT"));
+        assert_eq!(view(reg2, "FIRST-GONE"), row("needs-choice", "DEEP", "REJECT", Some("odd")));
+        // Without the saved choice for NEST the profile's own first member
+        // (DIRECT) is what NEST is on; with a choice saved for the groups
+        // themselves, everything is ordinary.
+        let chosen = pairs(&[("FILTERED", "HK 2"), ("DIRECT-FIRST", "DIRECT"), ("FIRST-GONE", "DEEP")]);
+        let third = run(&chosen, Some(reg2));
+        let reg3 = &third.runtime.registry;
+        assert_eq!(view(reg3, "FILTERED"), row("ok", "HK 2", "HK 2", None));
+        assert_eq!(view(reg3, "DIRECT-FIRST"), row("ok", "DIRECT", "DIRECT", None));
+        assert_eq!(view(reg3, "FIRST-GONE"), row("ok", "DEEP", "DIRECT", None), "the user chose DEEP, knowing where it leads");
+    }
+
+    /// P5 item 03: a `filter` or `exclude-filter` that is not a regular
+    /// expression used to be dropped with a warning, which let every node
+    /// in. Now it never lets in more than what was written.
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_filter_that_cannot_be_read_never_widens_what_a_group_or_provider_takes() {
+        let none = HashMap::new();
+        let loaded = load_text(
+            r#"
+proxies:
+  - {name: HK 1, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: US 1, type: socks5, server: 127.0.0.1, port: 2}
+proxy-providers:
+  bad-exclude:
+    type: inline
+    exclude-filter: "HK["
+    payload:
+      - {name: P-HK, type: socks5, server: 127.0.0.1, port: 3}
+      - {name: P-US, type: socks5, server: 127.0.0.1, port: 4}
+  bad-filter:
+    type: inline
+    filter: "US("
+    payload:
+      - {name: Q-US, type: socks5, server: 127.0.0.1, port: 5}
+  good:
+    type: inline
+    filter: "US"
+    payload:
+      - {name: R-HK, type: socks5, server: 127.0.0.1, port: 6}
+      - {name: R-US, type: socks5, server: 127.0.0.1, port: 7}
+proxy-groups:
+  - {name: BAD-FILTER, type: select, include-all-proxies: true, filter: "US("}
+  - {name: BAD-EXCLUDE, type: select, include-all-proxies: true, exclude-filter: "HK["}
+  - {name: HALF, type: select, include-all-proxies: true, filter: "US(`^US"}
+  - {name: HALF-EXCLUDE, type: select, include-all-proxies: true, exclude-filter: "HK`HK["}
+  - {name: LISTED, type: select, proxies: [HK 1], include-all-proxies: true, exclude-filter: "["}
+  - {name: FINE, type: select, include-all-proxies: true, filter: "HK|US", exclude-filter: "US"}
+  - {name: PROVIDERS, type: select, include-all-providers: true}
+rules:
+  - MATCH,FINE
+"#,
+            &none,
+            &none,
+        );
+        let reg = &loaded.runtime.registry;
+        let members = |name: &str| reg.group(name).unwrap().members.clone();
+        assert!(members("BAD-FILTER").is_empty(), "{:?}", members("BAD-FILTER"));
+        assert!(members("BAD-EXCLUDE").is_empty(), "{:?}", members("BAD-EXCLUDE"));
+        assert_eq!(members("HALF"), ["US 1"], "the pattern that can be read still selects");
+        assert!(members("HALF-EXCLUDE").is_empty(), "one unreadable exclusion is enough not to know");
+        assert_eq!(members("LISTED"), ["HK 1"], "members listed by name are not subject to the filters");
+        assert_eq!(members("FINE"), ["HK 1"]);
+        assert_eq!(members("PROVIDERS"), ["R-US"], "the providers with unreadable filters give nothing");
+        for name in ["BAD-FILTER", "BAD-EXCLUDE", "HALF-EXCLUDE"] {
+            let status = reg.group_status(name).unwrap();
+            assert_eq!((status.state, status.exit.as_str()), ("empty", "REJECT"), "{name}");
+        }
+        // Said in so many words, for the group and for the provider.
+        let said = |parts: &[&str]| loaded.warnings.iter().any(|w| parts.iter().all(|p| w.contains(p)));
+        assert!(said(&["代理组 BAD-FILTER", "筛选", "US(", "不匹配任何节点"]), "{:?}", loaded.warnings);
+        assert!(said(&["代理组 BAD-EXCLUDE", "排除", "HK[", "一个节点都不收"]), "{:?}", loaded.warnings);
+        assert!(said(&["节点集 bad-exclude", "排除", "HK["]), "{:?}", loaded.warnings);
+        assert!(said(&["节点集 bad-filter", "筛选", "US("]), "{:?}", loaded.warnings);
+        assert!(!loaded.warnings.iter().any(|w| w.contains("已忽略")), "nothing is ignored any more");
     }
 }

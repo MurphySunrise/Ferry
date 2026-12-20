@@ -67,11 +67,14 @@ pub const DEFAULT_FAKE_RANGE6: &str = ferry_tun::DEFAULT_ADDRESS6;
 /// servers the profile does not name, so the profile is refused instead.
 ///
 /// IPv6 policy, first that applies:
-/// 1. `dns.ipv6-policy` (`proxy`, `direct`, `disabled`; Ferry's key);
-/// 2. top-level `ipv6: false`: `disabled` (mihomo: IPv6 off altogether);
+/// 1. `dns.ipv6-policy` (`proxy`, `direct`, `suppress-aaaa`, `block`;
+///    Ferry's key; `disabled` is the old name of `suppress-aaaa`);
+/// 2. top-level `ipv6: false`: `suppress-aaaa`;
 /// 3. `dns.ipv6: true`: `proxy`;
-/// 4. otherwise `disabled`. That is mihomo's default for `dns.ipv6`
-///    (false), and what Ferry did before IPv6 support: no AAAA answers, no
+/// 4. otherwise `suppress-aaaa` (`Ipv6Policy::Disabled`: AAAA answers are
+///    empty and nothing else is done about IPv6; only `block` stops it).
+///    That is mihomo's default for `dns.ipv6` (false), and what Ferry did
+///    before IPv6 support: no AAAA answers, no
 ///    IPv6 in the tunnel. A profile that says nothing about IPv6 behaves as
 ///    it always did.
 ///
@@ -132,16 +135,19 @@ pub fn plan(profile: Option<&Profile>) -> Result<Plan, String> {
 }
 
 /// What the configuration being built has of the sets the DNS section
-/// names, said before the DNS layer says "does not exist" about data that
-/// exists but is not loaded yet.
+/// names, said before the DNS layer says "cannot be evaluated" about data
+/// that exists but is not loaded yet. What that means for names is the
+/// section's `on-policy-unavailable` (by default they are not resolved, and
+/// not sent to other servers; see `ferry_dns::OnPolicyUnavailable`).
 pub fn pending_notes(plan: &Plan, rule_sets: &HashMap<String, Arc<RuleSet>>, geosite_missing: bool) -> Vec<DnsProblem> {
+    let effect = plan.cfg.on_policy_unavailable.effect();
     let mut out = Vec::new();
     for name in &plan.rule_sets {
         if let Some(set) = rule_sets.get(name) {
             if !set.ready() {
                 out.push(DnsProblem {
                     code: "domain-set-pending",
-                    message: format!("rule-set:{name} is not loaded yet; until it is, names in it are treated as not in it"),
+                    message: format!("rule-set:{name} is not loaded yet; until it is, {effect}"),
                 });
             } else if set.behavior == "ipcidr" {
                 out.push(DnsProblem {
@@ -155,7 +161,7 @@ pub fn pending_notes(plan: &Plan, rule_sets: &HashMap<String, Arc<RuleSet>>, geo
         out.push(DnsProblem {
             code: "geosite-pending",
             message: format!(
-                "the GEOSITE data is not downloaded yet ({}); until it is, names are treated as not in those categories",
+                "the GEOSITE data is not downloaded yet ({}); until it is, for each of them: {effect}",
                 plan.geosite.iter().map(|c| format!("geosite:{c}")).collect::<Vec<_>>().join(", ")
             ),
         });
@@ -163,7 +169,7 @@ pub fn pending_notes(plan: &Plan, rule_sets: &HashMap<String, Arc<RuleSet>>, geo
     out
 }
 
-/// Drops the DNS layer's "does not exist" findings about sets that
+/// Drops the DNS layer's "cannot be evaluated" findings about sets that
 /// [`pending_notes`] already explains.
 pub fn without_explained(findings: Vec<DnsProblem>, pending: &[DnsProblem]) -> Vec<DnsProblem> {
     findings
@@ -171,23 +177,57 @@ pub fn without_explained(findings: Vec<DnsProblem>, pending: &[DnsProblem]) -> V
         .filter(|p| {
             p.code != "domain-set-missing"
                 || !pending.iter().any(|n| match n.code {
-                    "domain-set-pending" | "domain-set-not-domains" => {
-                        n.message.split_whitespace().next().is_some_and(|key| p.message.contains(&format!("{key} does not exist")))
-                    }
-                    "geosite-pending" => p.message.contains("geosite:"),
+                    "domain-set-pending" | "domain-set-not-domains" => n
+                        .message
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|key| p.message.contains(&format!(": {key} cannot be evaluated"))),
+                    "geosite-pending" => p.message.contains(": geosite:"),
                     _ => false,
                 })
         })
         .collect()
 }
 
+/// Whether a finding made when the configuration was loaded is still true.
+/// `unavailable` is `Dns::unavailable_sets()` now: a rule set that was "not
+/// loaded yet" and has loaded since (it is filled in place, without a
+/// reload) is no longer a finding.
+pub fn still_true(problem: &DnsProblem, unavailable: &[String]) -> bool {
+    match problem.code {
+        "domain-set-pending" => {
+            problem.message.split_whitespace().next().is_some_and(|key| unavailable.iter().any(|set| set == key))
+        }
+        _ => true,
+    }
+}
+
 // ---------------------------------------------------------------- hooks
 
 /// `geosite:` and `rule-set:` keys, backed by the configuration's own data.
+///
+/// Three answers (see `ferry_dns::DomainSets`): in the set, not in the set,
+/// and `None` for "cannot tell": a rule provider the profile does not have,
+/// one whose content has not loaded (download pending or failed, file
+/// unreadable, content that does not parse), a GEOSITE category that is not
+/// in the data, or GEOSITE data that is missing altogether. The DNS layer
+/// does not take `None` for "not in the set".
 pub struct Sets {
-    pub rule_sets: HashMap<String, Arc<RuleSet>>,
+    rule_sets: HashMap<String, Arc<RuleSet>>,
     /// By category request, lower case (`google`, `google@cn`).
-    pub geosite: HashMap<String, Arc<GeoSiteSet>>,
+    geosite: HashMap<String, Arc<GeoSiteSet>>,
+    /// The rule sets the DNS section names: the ones whose reloads matter.
+    watched: Vec<Arc<RuleSet>>,
+}
+
+impl Sets {
+    pub fn new(plan: &Plan, rule_sets: &HashMap<String, Arc<RuleSet>>, geosite: &HashMap<String, Arc<GeoSiteSet>>) -> Sets {
+        Sets {
+            watched: plan.rule_sets.iter().filter_map(|name| rule_sets.get(name).cloned()).collect(),
+            rule_sets: rule_sets.clone(),
+            geosite: geosite.clone(),
+        }
+    }
 }
 
 impl DomainSets for Sets {
@@ -198,9 +238,19 @@ impl DomainSets for Sets {
     fn rule_set(&self, name: &str, domain: &str) -> Option<bool> {
         let set = self.rule_sets.get(name)?;
         if set.behavior == "ipcidr" {
-            return None; // holds no domains
+            // Address ranges only: once loaded it holds no name, for certain.
+            return set.ready().then_some(false);
         }
         set.contains_domain(domain)
+    }
+
+    /// Rule sets are filled in place when a download finishes (first load,
+    /// retry, periodic refresh), without a reload of the configuration:
+    /// each such load moves this number, and the DNS layer then drops the
+    /// answers it cached under the old content. (GEOSITE data arrives with
+    /// a reload, which starts from empty caches anyway.)
+    fn revision(&self) -> u64 {
+        self.watched.iter().map(|set| set.revision()).sum()
     }
 }
 
@@ -330,11 +380,12 @@ pub fn describe(problem: &DnsProblem) -> String {
         "nameserver-needs-dialer" => "要求走代理或规则的 DNS 服务器无法按要求发出，已跳过（不会改为直连）",
         "default-nameserver-not-ip" => "default-nameserver 必须写 IP 地址，按域名写的已跳过",
         "policy-key-empty" => "nameserver-policy 有一条的键是空的，已忽略",
-        "domain-set-unsupported" => "nameserver-policy 等处用到的 geosite / rule-set 无法查询",
-        "domain-set-missing" => "nameserver-policy 等处用到的 geosite 分类或规则集不存在",
-        "domain-set-pending" => "nameserver-policy 等处用到的规则集还没有载入，载入前其中的域名按“不在集合里”处理",
+        "domain-set-unsupported" => "nameserver-policy 等处用到的 geosite / rule-set 无法查询，可能属于它的域名按 on-policy-unavailable 处理（默认不解析，也不发给别的服务器）",
+        "domain-set-missing" => "nameserver-policy 等处用到的 geosite 分类或规则集不存在或没有数据，无法判断域名是否属于它；可能属于它的域名按 on-policy-unavailable 处理（默认不解析，也不发给别的服务器）",
+        "domain-set-pending" => "nameserver-policy 等处用到的规则集还没有载入；载入前可能属于它的域名按 on-policy-unavailable 处理（默认不解析，也不发给别的服务器），载入后自动恢复",
         "domain-set-not-domains" => "nameserver-policy 等处用到的规则集是 IP 网段类型，匹配不到任何域名",
-        "geosite-pending" => "GEOSITE 数据还没有下载，下载前这些分类里的域名按“不在分类里”处理",
+        "geosite-pending" => "GEOSITE 数据还没有下载；下载前可能属于这些分类的域名按 on-policy-unavailable 处理（默认不解析，也不发给别的服务器），下载后自动恢复",
+        "on-policy-unavailable-unknown" => "on-policy-unavailable 只能写 reject、policy 或 skip，按 reject 处理",
         "policy-no-usable-server" => "nameserver-policy 有一条没有可用的服务器，匹配它的域名会解析失败（不会改问别的服务器）",
         "server-names-itself" => "nameserver-policy 让某个 DNS 服务器解析它自己的域名，这一点不生效（服务器域名只用 default-nameserver 解析）",
         "fake-ip-range-reserved" => "fake-ip-range 和保留地址重叠，无法使用",

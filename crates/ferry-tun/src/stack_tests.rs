@@ -212,6 +212,23 @@ fn harness_v6(
     ipv6: bool,
     dns: DnsConfig,
 ) -> Harness {
+    harness_mode(dns_hijack, udp_idle, linger, observer, ipv6, false, dns)
+}
+
+/// A stack that takes IPv6 in and refuses it (`Ipv6Mode::Block`).
+fn harness_block6(dns: DnsConfig) -> Harness {
+    harness_mode(true, Duration::from_secs(60), Duration::from_secs(30), None, true, true, dns)
+}
+
+fn harness_mode(
+    dns_hijack: bool,
+    udp_idle: Duration,
+    linger: Duration,
+    observer: Option<Arc<dyn FlowObserver>>,
+    ipv6: bool,
+    block6: bool,
+    dns: DnsConfig,
+) -> Harness {
     let (out_tx, out) = mpsc::unbounded_channel();
     let dev = Arc::new(MemDevice { inbound: Mutex::new(VecDeque::new()), ready: Notify::new(), outbound: out_tx });
     let (tcp, tcp_sessions) = mpsc::unbounded_channel();
@@ -225,6 +242,7 @@ fn harness_v6(
         address: Ipv4Addr::new(198, 18, 0, 1),
         prefix: 16,
         address6: ipv6.then_some((OWN6, 64)),
+        block6,
         mtu: 1500,
         dns_hijack,
         udp_idle,
@@ -1893,4 +1911,122 @@ async fn bench_memory_1000() {
         idle_cpu,
         mib(closed)
     );
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 blocked (P5 item 06): taken in, refused at once, never handed on
+// ---------------------------------------------------------------------------
+
+/// The ICMPv6 error in a packet from the stack, its checksum checked: who
+/// sent it to whom, its type and code, and the packet it quotes.
+fn icmp6_error_of(packet: &[u8]) -> (Ipv6Addr, Ipv6Addr, u8, u8, Vec<u8>) {
+    let ip = Ipv6Packet::new_checked(packet).unwrap();
+    assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+    let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+    assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()), "bad ICMPv6 checksum");
+    let body = ip.payload();
+    (ip.src_addr(), ip.dst_addr(), body[0], body[1], body[8..].to_vec())
+}
+
+#[tokio::test]
+async fn blocked_ipv6_tcp_is_reset_at_once_and_never_reaches_the_handler() {
+    let mut h = harness_block6(DnsConfig::default());
+    let started = Instant::now();
+    // An address literal, from an application's own address and (what the
+    // split routes deliver) from the device's address; a fake address in
+    // the device's own network; port 53.
+    let fake = SocketAddrV6::new(Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0x55), 443, 0, 0);
+    let own = SocketAddrV6::new(OWN6, 41000, 0, 0);
+    for (src, dst) in [(app6(40000), remote6(443)), (own, remote6(443)), (app6(40001), fake), (app6(40002), remote6(53))] {
+        h.dev.inject(tcp_packet6(src, dst, TcpControl::Syn, 1000, None));
+        let reply = h.next_out().await;
+        let (from, to, tcp) = tcp6_of(&reply);
+        assert_eq!((from, to), (*dst.ip(), *src.ip()));
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (dst.port(), src.port()));
+        assert!(tcp.rst() && !tcp.syn(), "refused, not accepted: {dst}");
+        assert_eq!(tcp.ack_number(), TcpSeqNumber(1001));
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "refusals are immediate, not timeouts");
+    // A segment of a connection made before the block gets a reset as well.
+    h.dev.inject(tcp_packet6(app6(40003), remote6(443), TcpControl::None, 5, Some(77)));
+    assert!(tcp6_of(&h.next_out().await).2.rst());
+    h.expect_silence().await;
+    assert!(h.tcp_sessions.try_recv().is_err(), "nothing IPv6 was handed on, so nothing was dialled");
+
+    // IPv4 is not affected.
+    h.dev.inject(tcp_packet(SocketAddrV4::new(APP, 50000), remote(PORT_ECHO), TcpControl::Syn, 1000, None));
+    let reply = h.next_out().await;
+    let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(tcp.syn() && tcp.ack() && !tcp.rst());
+}
+
+#[tokio::test]
+async fn blocked_ipv6_udp_gets_an_error_at_once_and_never_reaches_the_handler() {
+    let dns = DnsConfig {
+        fake_ip_range6: Some("fdfe:dcba:9876::/64".into()),
+        ipv6_policy: Some(ferry_dns::Ipv6Policy::Block),
+        ..DnsConfig::default()
+    };
+    let mut h = harness_block6(dns);
+    let started = Instant::now();
+    // QUIC to an address literal, and DNS to an IPv6 server (which the
+    // hijack would otherwise answer).
+    let query = dns_query("example.com");
+    for (src, dst, payload) in [(app6(5000), remote6(443), &b"quic"[..]), (app6(5001), remote6(53), &query[..])] {
+        let sent = packet::tests::udp_packet6(src, dst, payload);
+        h.dev.inject(sent.clone());
+        let (from, to, kind, code, quoted) = icmp6_error_of(&h.next_out().await);
+        assert_eq!((from, to), (OWN6, *src.ip()));
+        assert_eq!((kind, code), (1, 1), "destination unreachable, administratively prohibited");
+        assert_eq!(quoted, sent, "it quotes the packet, so the kernel can tell the socket");
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // Multicast is not answered (and not handed on either).
+    let mdns = SocketAddrV6::new("ff02::fb".parse().unwrap(), 5353, 0, 0);
+    h.dev.inject(packet::tests::udp_packet6(app6(5353), mdns, b"mdns"));
+    h.expect_silence().await;
+    assert!(h.udp_sessions.try_recv().is_err(), "nothing IPv6 was handed on, so nothing was dialled");
+
+    // A large packet is quoted only up to the 1280 bytes an error may have.
+    let big = packet::tests::udp_packet6(app6(5002), remote6(443), &pattern(1400));
+    h.dev.inject(big.clone());
+    let reply = h.next_out().await;
+    assert_eq!(reply.len(), 1280);
+    assert_eq!(icmp6_error_of(&reply).4, big[..1280 - 48]);
+
+    // IPv4 is not affected: UDP round trip, and DNS still answered.
+    h.dev.inject(udp_packet(SocketAddrV4::new(APP, 5000), remote(9999), b"ping"));
+    assert_eq!(check_udp(&h.next_out().await), (remote(9999), SocketAddrV4::new(APP, 5000), b"ping".to_vec()));
+    assert_eq!(h.udp_sessions.recv().await.unwrap().source, SocketAddr::V4(SocketAddrV4::new(APP, 5000)));
+}
+
+/// A ping that came back would look like IPv6 working.
+#[tokio::test]
+async fn blocked_ipv6_answers_no_ping_but_its_own() {
+    let mut h = harness_block6(DnsConfig::default());
+    let echo = Icmpv6Repr::EchoRequest { ident: 1, seq_no: 1, data: b"abcdefgh" };
+    h.dev.inject(icmp6_packet(APP6, REMOTE6, 64, &echo));
+    h.expect_silence().await;
+    h.dev.inject(icmp6_packet(APP6, OWN6, 64, &echo));
+    let reply = h.next_out().await;
+    let ip = Ipv6Packet::new_checked(&reply[..]).unwrap();
+    assert_eq!((ip.src_addr(), ip.dst_addr(), ip.next_header()), (OWN6, APP6, IpProtocol::Icmpv6));
+    assert_eq!(ip.payload()[0], 129, "echo reply");
+}
+
+/// A flood of blocked packets is answered up to a limit, not one for one.
+#[tokio::test]
+async fn blocked_ipv6_errors_are_rate_limited() {
+    let mut h = harness_block6(DnsConfig::default());
+    const SENT: usize = 4000;
+    for i in 0..SENT {
+        h.dev.inject(packet::tests::udp_packet6(app6(6000 + (i % 1000) as u16), remote6(443), b"x"));
+    }
+    let mut answered = 0;
+    while tokio::time::timeout(Duration::from_millis(300), h.out.recv()).await.is_ok_and(|p| p.is_some()) {
+        answered += 1;
+    }
+    assert!((256..SENT).contains(&answered), "{answered} errors for {SENT} packets");
+    assert!(h.udp_sessions.try_recv().is_err());
 }

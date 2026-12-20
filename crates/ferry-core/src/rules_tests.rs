@@ -539,11 +539,16 @@ fn a_pending_rule_set_does_not_let_traffic_fall_to_direct() {
     assert_eq!(target(&e, &input(Some("a.test"), None, 443)), "PROXY");
     let e = build(&["RULE-SET,cn-list,DIRECT", "MATCH,DIRECT"], &sets, &[]);
     assert_eq!(target(&e, &input(Some("a.test"), None, 443)), "DIRECT");
-    // A group that may end on DIRECT counts as DIRECT, once the loader says so.
-    let mut e = build(&["RULE-SET,proxy-list,PROXY", "RULE-SET,cn-list,PROXY", "MATCH,MAYBE-DIRECT"], &sets, &[]);
-    assert_eq!(target(&e, &input(Some("a.test"), None, 443)), "MAYBE-DIRECT");
-    e.set_direct_like(|t| t == "MAYBE-DIRECT");
-    assert_eq!(target(&e, &input(Some("a.test"), None, 443)), HOLD_TARGET);
+    // The rule that decides names a group. What counts is where that group
+    // sends the connection when it is routed, which the router tells
+    // (P5 item 01: this used to be worked out once, when the profile was
+    // loaded, from whether the group could ever end on DIRECT).
+    let e = build(&["RULE-SET,proxy-list,PROXY", "RULE-SET,cn-list,PROXY", "MATCH,GROUP"], &sets, &[]);
+    let i = input(Some("a.test"), None, 443);
+    let settled = |direct: &[&str]| e.rule(e.lookup(&i).settled(&|policy| direct.contains(&policy)).unwrap()).target.to_string();
+    assert_eq!(settled(&["DIRECT"]), "GROUP", "the group is on a proxy");
+    assert_eq!(settled(&["DIRECT", "GROUP"]), HOLD_TARGET, "the group is on DIRECT, PROXY is not");
+    assert_eq!(settled(&["DIRECT", "GROUP", "PROXY"]), "GROUP", "both are on DIRECT: nothing to lose");
     // Inside logical rules and sub-rule lists, by the same three-valued logic.
     let e = build(
         &[
@@ -722,6 +727,51 @@ fn bench_lookup_with_logical_rules() {
     );
 }
 
+/// Not a correctness test: the cost of the refusal in front of a DIRECT
+/// decision (P5 item 01), which is now worked out per connection. 30000
+/// indexed rules, 20 rule sets that are not loaded (naming 5 policies),
+/// then `MATCH,DIRECT`. Run with the other benchmarks (see above).
+#[test]
+#[ignore]
+fn bench_lookup_past_pending_rule_sets() {
+    let mut lines = Vec::new();
+    let names: Vec<String> = (0..20).map(|n| format!("set{n}")).collect();
+    for i in 0..30_000u32 {
+        lines.push(match i % 10 {
+            0..=5 => format!("DOMAIN-SUFFIX,site{i}.example,T"),
+            6 | 7 => format!("DOMAIN,www.host{i}.example,T"),
+            8 => format!("IP-CIDR,{}.{}.{}.0/24,T,no-resolve", 11 + i % 200, i % 250, i % 199),
+            _ => format!("DOMAIN-KEYWORD,kw{i}zz,T"),
+        });
+        if i % 1500 == 0 {
+            lines.push(format!("RULE-SET,set{},G{}", i / 1500, (i / 1500) % 5));
+        }
+    }
+    lines.push("MATCH,DIRECT".into());
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let sets = sets_with(&refs, &[]);
+    let (e, report) = RuleEngine::build(&lines, &sets, None, |_| true);
+    assert!(report.skipped.is_empty());
+    let queries: Vec<String> = (0..2000u32).map(|n| format!("cdn{n}.unlisted{}.example", n % 37)).collect();
+    let time = |f: &dyn Fn(&MatchInput<'_>) -> usize| {
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..20 {
+            for q in &queries {
+                hits += f(&input(Some(q), None, 443));
+            }
+        }
+        (start.elapsed().as_nanos() as f64 / (20 * queries.len()) as f64, hits)
+    };
+    let (decide, _) = time(&|i| e.lookup(i).rule().unwrap());
+    let (held, a) = time(&|i| e.lookup(i).settled(&|p| p == "DIRECT").unwrap());
+    let (asked, b) = time(&|i| e.lookup(i).settled(&|p| p == "DIRECT" || p.starts_with('G')).unwrap());
+    assert_ne!(a, b);
+    println!(
+        "30021 rules, 20 rule sets pending, MATCH,DIRECT: decision only {decide:.0} ns; with the refusal worked out {held:.0} ns (first pending policy is not direct), {asked:.0} ns (all 5 policies asked, all direct)"
+    );
+}
+
 #[test]
 fn unknown_programs_never_match_a_program_condition_either_way() {
     let e = build(
@@ -832,14 +882,18 @@ fn an_unreadable_line_does_not_let_traffic_fall_to_direct() {
         assert_eq!(e.find(&at(port)), linear(&e, &at(port)), "{port}");
     }
 
-    // A line that names DIRECT (or a policy that may end on DIRECT) could
-    // only have sent it direct: nothing changes.
+    // A line that names DIRECT could only have sent it direct: nothing
+    // changes. A line that names a group counts by where the group sends
+    // a connection now, as the router tells: only while the group is on
+    // DIRECT does the line stand for DIRECT (P5 item 01: a group that
+    // merely could end on DIRECT used to count as DIRECT for good).
     let e = build_lossy(&["MADE-UP,x,DIRECT", "MATCH,DIRECT"], &[]);
     assert_eq!(target(&e, &at(9)), "DIRECT");
-    let mut e = build_lossy(&["MADE-UP,x,MAYBE", "MATCH,DIRECT"], &[]);
+    let e = build_lossy(&["MADE-UP,x,GROUP", "MATCH,DIRECT"], &[]);
     assert_eq!(target(&e, &at(9)), UNREADABLE_TARGET);
-    e.set_direct_like(|t| t == "MAYBE");
-    assert_eq!(target(&e, &at(9)), "DIRECT");
+    let settled = |direct: &[&str]| e.rule(e.lookup(&at(9)).settled(&|policy| direct.contains(&policy)).unwrap()).target.to_string();
+    assert_eq!(settled(&["DIRECT"]), UNREADABLE_TARGET, "the group is on a proxy or on REJECT");
+    assert_eq!(settled(&["DIRECT", "GROUP"]), "DIRECT", "the group is on DIRECT");
     // A line without a policy says nothing: left out as before.
     let e = build_lossy(&["DST-PORT,9", "MATCH,DIRECT"], &[]);
     assert_eq!(target(&e, &at(9)), "DIRECT");
@@ -864,4 +918,73 @@ fn an_unreadable_line_does_not_let_traffic_fall_to_direct() {
     for port in [8, 9] {
         assert_eq!(e.find(&at(port)), linear(&e, &at(port)), "{port}");
     }
+}
+
+/// P5 item 01: the refusal in front of a DIRECT decision is worked out per
+/// connection from what the policies do at that moment, which the caller
+/// tells. Nothing is remembered between two lookups, the caller is asked
+/// once per policy, and not at all when nothing was in doubt.
+#[test]
+fn what_a_pending_rule_stands_for_is_asked_when_the_connection_is_decided() {
+    use std::cell::RefCell;
+    let sets = sets_with(&["s1", "s2"], &[]);
+    let e = build(
+        &[
+            "DST-PORT,1,DIRECT",
+            "RULE-SET,s1,A",
+            "RULE-SET,s2,B",
+            "AND,((RULE-SET,s1),(DST-PORT,2)),A",
+            "SUB-RULE,(RULE-SET,s2),list",
+            "DST-PORT,3,C",
+            "MATCH,DIRECT",
+        ],
+        &sets,
+        &[("list", &["DST-PORT,2,B", "DST-PORT,4,D"])],
+    );
+    let asked = RefCell::new(Vec::<String>::new());
+    let run = |port: u16, direct: &[&str]| {
+        asked.borrow_mut().clear();
+        let i = input(Some("a.test"), None, port);
+        let probe = |policy: &str| {
+            asked.borrow_mut().push(policy.to_string());
+            direct.contains(&policy)
+        };
+        let (fast, slow) = (e.lookup(&i), e.lookup_linear(&i));
+        assert_eq!((fast.rule(), &fast.pending), (slow.rule(), &slow.pending), "port {port}");
+        let rule = fast.rule().unwrap();
+        // The router's part: only a connection that leaves by DIRECT asks.
+        let leaves_direct = direct.contains(&&*e.rule(rule).target);
+        let held = if leaves_direct { fast.hold(&probe) } else { None };
+        e.rule(held.unwrap_or(rule)).target.to_string()
+    };
+    // Decided before anything pending: nobody is asked.
+    assert_eq!(run(1, &["DIRECT"]), "DIRECT");
+    assert!(asked.borrow().is_empty());
+    // Decided by a rule that does not leave by DIRECT: nobody is asked.
+    assert_eq!(run(3, &["DIRECT"]), "C");
+    assert!(asked.borrow().is_empty());
+    // Falls to MATCH,DIRECT past s1 → A, which is not on DIRECT: held, and
+    // the first answer is enough.
+    assert_eq!(run(9, &["DIRECT"]), HOLD_TARGET);
+    assert_eq!(*asked.borrow(), ["A"]);
+    // A is on DIRECT now, B is not: held by the second rule.
+    assert_eq!(run(9, &["DIRECT", "A"]), HOLD_TARGET);
+    assert_eq!(*asked.borrow(), ["A", "B"]);
+    // A and B on DIRECT: the pending SUB-RULE could still have sent it to D.
+    assert_eq!(run(9, &["DIRECT", "A", "B"]), HOLD_TARGET);
+    assert_eq!(*asked.borrow(), ["A", "B", "D"], "each policy once, although A and B are named twice");
+    // Everything a pending rule names is on DIRECT: nothing to lose.
+    assert_eq!(run(9, &["DIRECT", "A", "B", "D"]), "DIRECT");
+    assert_eq!(*asked.borrow(), ["A", "B", "D"]);
+    // The same connection again after B moved off DIRECT: held again.
+    assert_eq!(run(9, &["DIRECT", "A", "D"]), HOLD_TARGET);
+    // A deciding rule that names a group which is on DIRECT is treated
+    // like DIRECT; while it is on a proxy, nobody is asked.
+    assert_eq!(run(3, &["DIRECT", "C"]), HOLD_TARGET);
+    assert_eq!(run(3, &["DIRECT", "C", "A", "B", "D"]), "C");
+    // Loaded sets are no longer in doubt.
+    sets["s1"].load_lines(["+.other.test"].into_iter(), None);
+    sets["s2"].load_lines(["+.other.test"].into_iter(), None);
+    assert_eq!(run(9, &["DIRECT"]), "DIRECT");
+    assert!(asked.borrow().is_empty());
 }

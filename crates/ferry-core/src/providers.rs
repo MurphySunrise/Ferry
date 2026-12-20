@@ -209,34 +209,53 @@ pub fn parse_content(bytes: &[u8]) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Regexes separated by backquotes, as mihomo writes several filters.
-fn regexes(pattern: &Option<String>, what: &str, warnings: &mut Vec<String>) -> Vec<Regex> {
-    let Some(pattern) = pattern.as_ref().filter(|p| !p.is_empty()) else { return Vec::new() };
-    pattern
+/// Regexes separated by backquotes, as mihomo writes several filters, and
+/// whether one of them could not be compiled.
+fn regexes(pattern: &Option<String>, what: &str, effect: &str, warnings: &mut Vec<String>) -> (Vec<Regex>, bool) {
+    let Some(pattern) = pattern.as_ref().filter(|p| !p.is_empty()) else { return (Vec::new(), false) };
+    let mut broken = false;
+    let compiled = pattern
         .split('`')
         .filter(|p| !p.is_empty())
         .filter_map(|p| match Regex::new(p) {
             Ok(re) => Some(re),
             Err(_) => {
-                warnings.push(format!("{what}的正则无法编译，已忽略：{p}"));
+                broken = true;
+                warnings.push(format!("{what}的正则无法编译：{p}（{effect}）"));
                 None
             }
         })
-        .collect()
+        .collect();
+    (compiled, broken)
 }
 
 /// Names and types kept by `filter`, `exclude-filter` and `exclude-type`.
+///
+/// A pattern that is not a regular expression never lets in more nodes
+/// than the user wrote: in `filter` it matches nothing (so a filter made
+/// only of such patterns keeps nothing, instead of counting as "no
+/// filter"); in `exclude-filter` nobody can tell which nodes it was meant
+/// to keep out, so nothing is kept at all. mihomo refuses such a profile.
 pub struct NodeFilter {
+    /// A `filter` was written, whatever became of its patterns.
+    filtered: bool,
     include: Vec<Regex>,
     exclude: Vec<Regex>,
+    /// An `exclude-filter` pattern could not be read.
+    exclude_unreadable: bool,
     types: Vec<String>,
 }
 
 impl NodeFilter {
     pub fn new(filter: &Option<String>, exclude: &Option<String>, types: &Option<String>, what: &str, warnings: &mut Vec<String>) -> Self {
+        let (include, include_unreadable) = regexes(filter, &format!("{what}的筛选"), "这一条不匹配任何节点，不会因此把所有节点都收进来", warnings);
+        let (exclude, exclude_unreadable) =
+            regexes(exclude, &format!("{what}的排除"), "不知道它要排除哪些节点，所以一个节点都不收，改好后恢复", warnings);
         NodeFilter {
-            include: regexes(filter, &format!("{what}的筛选"), warnings),
-            exclude: regexes(exclude, &format!("{what}的排除"), warnings),
+            filtered: !include.is_empty() || include_unreadable,
+            include,
+            exclude,
+            exclude_unreadable,
             types: types
                 .iter()
                 .flat_map(|t| t.split('|'))
@@ -247,7 +266,8 @@ impl NodeFilter {
     }
 
     pub fn keeps(&self, name: &str, kind: &str) -> bool {
-        (self.include.is_empty() || self.include.iter().any(|re| re.is_match(name)))
+        (!self.filtered || self.include.iter().any(|re| re.is_match(name)))
+            && !self.exclude_unreadable
             && !self.exclude.iter().any(|re| re.is_match(name))
             && !self.types.iter().any(|t| t.eq_ignore_ascii_case(kind))
     }

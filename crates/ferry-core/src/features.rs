@@ -43,6 +43,18 @@
 //!   (no part of it reported as not taking effect, no reconfiguration
 //!   error) and has answered at least one query since it was loaded.
 //!   Whether applications ask it depends on TUN, which says so there.
+//! * **IPv6** — this is the leak prevention (`dns.ipv6-policy: block`), not
+//!   "IPv6 handling" in general: `configured` is that the profile asks for
+//!   `block`. Effective means all of: the DNS layer runs `block` (read from
+//!   the resolver in use, so AAAA answers are empty), the router refuses
+//!   IPv6 destinations (read from the router), the tunnel was started in
+//!   block mode, and the last TUN read-back, at most [`STALE_TUN`] old,
+//!   found both IPv6 split routes (`::/1`, `8000::/1`) in the routing table
+//!   on the device (`netstat -rn -f inet6`). Without TUN it is at best
+//!   `degraded`: only what is sent to Ferry's ports is stopped. With any
+//!   other policy the state is `off` and `detail` says what that policy
+//!   does and does not do; `suppress-aaaa` (old name `disabled`) is never
+//!   reported as IPv6 being off.
 //! * **Proxy providers** — every provider of the running configuration has
 //!   usable nodes and its last update did not fail.
 //! * **Privileged service** — this core runs as root (`geteuid() == 0`),
@@ -117,6 +129,9 @@ pub struct Features {
     pub listeners: FeatureState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<FeatureState>,
+    /// IPv6 leak prevention; `None` in builds without DNS and TUN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<FeatureState>,
     pub providers: FeatureState,
     pub service: FeatureState,
 }
@@ -305,6 +320,108 @@ pub fn tun(i: &TunInputs) -> FeatureState {
     if problems.is_empty() { out } else { out.reason(problems.join("；")) }
 }
 
+// ---------------------------------------------------------------- IPv6
+
+/// The IPv6 policy in force, under its configuration name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ipv6Choice {
+    Proxy,
+    Direct,
+    /// `suppress-aaaa`, formerly `disabled`: AAAA answers are empty and
+    /// nothing else is done about IPv6.
+    SuppressAaaa,
+    Block,
+}
+
+/// What a running tunnel does with IPv6 (`ferry_tun::Ipv6Mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunIpv6 {
+    Untouched,
+    Capture,
+    Block,
+}
+
+/// The two routes that take all of IPv6 into the tunnel.
+pub const IPV6_ROUTES: [&str; 2] = ["::/1", "8000::/1"];
+
+pub struct Ipv6Inputs<'a> {
+    /// The policy the resolver in use runs with.
+    pub policy: Ipv6Choice,
+    /// Whether the router refuses IPv6 destinations, as read from it.
+    pub router_blocks: bool,
+    pub tun_wanted: bool,
+    pub tun_running: bool,
+    /// What the running tunnel was started to do with IPv6.
+    pub tun_mode: Option<TunIpv6>,
+    pub device: Option<&'a str>,
+    pub seen: Option<TunSeen<'a>>,
+}
+
+/// What stays outside whatever the policy: said wherever `block` is shown.
+pub const IPV6_LIMITS: &str = "管不到的：TUN 启动前和停止后的流量、链路本地（fe80::/10）和组播地址、自己绑定网卡的程序（包括部分系统服务和以 root 运行的程序）、其他 VPN 更具体的 IPv6 路由、配置里直接写成 IPv6 地址的节点服务器和 DNS 服务器（Ferry 自己会去连）";
+
+pub fn ipv6(i: &Ipv6Inputs) -> FeatureState {
+    let device = i.device.unwrap_or("虚拟网卡");
+    // The routes as last read back: `Ok(missing)` when the read is usable.
+    let routes = || -> Result<Vec<&str>, String> {
+        let Some(seen) = &i.seen else { return Err("IPv6 路由还没有从系统读回确认".into()) };
+        if seen.age > STALE_TUN {
+            return Err(format!("上次从系统读回路由是 {} 秒前，已不能说明现在的状态", seen.age));
+        }
+        let check = seen.check.map_err(|error| format!("读不回路由表，无法确认：{error}"))?;
+        if !check.installed {
+            return Err("没有由 Ferry 添加的路由（自动路由关闭），无法确认 IPv6 是否进入虚拟网卡".into());
+        }
+        Ok(IPV6_ROUTES.into_iter().filter(|route| !check.routes_present.iter().any(|r| r == route)).collect())
+    };
+    let captured = i.tun_running && matches!(i.tun_mode, Some(TunIpv6::Capture | TunIpv6::Block));
+    match i.policy {
+        Ipv6Choice::SuppressAaaa => FeatureState::new(false, Phase::Off).detail(
+            "suppress-aaaa（旧名 disabled）：只是不应答 AAAA 查询。IPv6 没有进入隧道，也没有被阻止：直接写 IPv6 地址、用之前缓存的地址或自带解析器（如 DoH）的程序，仍会绕过 Ferry 直接从网卡出去。要阻止请用 dns.ipv6-policy: block",
+        ),
+        Ipv6Choice::Proxy | Ipv6Choice::Direct => {
+            let how = if i.policy == Ipv6Choice::Proxy { "按规则分流" } else { "直接发出" };
+            let detail = if !captured {
+                format!("TUN 没有接管 IPv6：只有发到 Ferry 端口的 IPv6 连接经过 Ferry（{how}），其余 IPv6 流量不经过 Ferry")
+            } else {
+                match routes() {
+                    Ok(missing) if missing.is_empty() => format!("读回：IPv6 路由 ::/1、8000::/1 在 {device} 上，IPv6 进入隧道后{how}"),
+                    Ok(missing) => format!("IPv6 路由 {} 不在 {device} 上了：这部分 IPv6 不经过 Ferry", missing.join("、")),
+                    Err(why) => format!("IPv6 应进入隧道后{how}；{why}"),
+                }
+            };
+            FeatureState::new(false, Phase::Off).detail(detail).ago(i.seen.as_ref().map(|s| s.age))
+        }
+        Ipv6Choice::Block => {
+            if !i.router_blocks {
+                return FeatureState::new(true, Phase::Failed).reason("配置要求阻止 IPv6，但路由层没有在拒绝 IPv6 目的地址");
+            }
+            let inside = "发到 Ferry 端口的 IPv6 目的地址会被拒绝，AAAA 查询不应答";
+            if !i.tun_running {
+                let why = if i.tun_wanted { "TUN 现在没有运行" } else { "TUN 没有开启" };
+                return FeatureState::new(true, Phase::Degraded)
+                    .detail(inside)
+                    .reason(format!("{why}：不经过 Ferry 端口的 IPv6 流量照常从网卡出去，Ferry 拦不到。打开 TUN 才能阻止"));
+            }
+            if i.tun_mode != Some(TunIpv6::Block) {
+                return FeatureState::new(true, Phase::Recovering)
+                    .detail(inside)
+                    .reason(format!("{device} 还在按之前的 IPv6 策略运行，正在按 block 重新启动"));
+            }
+            let base = FeatureState::new(true, Phase::Running).ago(i.seen.as_ref().map(|s| s.age));
+            match routes() {
+                Err(why) => base.detail(inside).reason(why),
+                Ok(missing) if !missing.is_empty() => FeatureState { state: Phase::Degraded, ..base }
+                    .detail(inside)
+                    .reason(format!("IPv6 路由 {} 不在 {device} 上了：这部分 IPv6 会绕过 Ferry 直接出去", missing.join("、"))),
+                Ok(_) => FeatureState { state: Phase::Effective, ..base }.detail(format!(
+                    "读回：IPv6 路由 ::/1、8000::/1 在 {device} 上；进入隧道的 IPv6 连接立即被拒绝（TCP 复位、UDP 回 ICMPv6 不可达），{inside}。{IPV6_LIMITS}"
+                )),
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- strict mode
 
 pub struct StrictInputs<'a> {
@@ -435,7 +552,9 @@ pub fn listeners(i: &ListenerInputs) -> FeatureState {
     if let Some(error) = i.mixed_error {
         return FeatureState::new(true, Phase::Failed).reason(format!("混合端口没有起来：{error}"));
     }
-    let enabled: Vec<_> = i.listeners.iter().filter(|l| l.enabled || l.state == "unsupported").collect();
+    // "error" while not enabled: held back because the record of the
+    // user's switches could not be read; that is a problem to show too.
+    let enabled: Vec<_> = i.listeners.iter().filter(|l| l.enabled || matches!(l.state, "unsupported" | "error")).collect();
     let mut problems = Vec::new();
     let mut bound = 0;
     for l in &enabled {
@@ -467,6 +586,14 @@ pub struct DnsInputs<'a> {
     pub error: Option<&'a str>,
     /// Answers received or served since start (cache insertions + hits).
     pub answered: u64,
+    /// The `geosite:` / `rule-set:` keys of the section that cannot be
+    /// evaluated right now (no such set, or its data is not loaded).
+    pub unavailable: Vec<String>,
+    /// `on-policy-unavailable` in force: what happens to names that may
+    /// belong to such a set.
+    pub on_unavailable: &'a str,
+    /// Queries not sent to any server because of such a set.
+    pub withheld: u64,
 }
 
 pub fn dns(i: &DnsInputs) -> FeatureState {
@@ -476,6 +603,17 @@ pub fn dns(i: &DnsInputs) -> FeatureState {
     }
     if !i.findings.is_empty() {
         problems.push(format!("{} 项 DNS 设置没有按写的生效", i.findings.len()));
+    }
+    if !i.unavailable.is_empty() {
+        let sets = i.unavailable.join("、");
+        problems.push(match i.on_unavailable {
+            "policy" => format!("{sets} 现在无法判断（不存在或还没有载入），可能属于它的域名按“属于”处理，发给该条目的服务器（on-policy-unavailable: policy）"),
+            "skip" => format!("{sets} 现在无法判断（不存在或还没有载入），其中的域名会发给其他 DNS 服务器（on-policy-unavailable: skip）"),
+            _ => format!(
+                "{sets} 现在无法判断（不存在或还没有载入），可能属于它的域名暂不解析，也不发给其他 DNS 服务器；已有 {} 次查询因此没有发出",
+                i.withheld
+            ),
+        });
     }
     if !problems.is_empty() {
         return FeatureState::new(true, Phase::Degraded).reason(problems.join("；"));
@@ -632,6 +770,113 @@ mod tests {
         tun(&i)
     }
 
+    fn ipv6_with<'a>(f: impl FnOnce(&mut Ipv6Inputs<'a>)) -> FeatureState {
+        let mut i = Ipv6Inputs {
+            policy: Ipv6Choice::Block,
+            router_blocks: true,
+            tun_wanted: true,
+            tun_running: true,
+            tun_mode: Some(TunIpv6::Block),
+            device: Some("utun7"),
+            seen: None,
+        };
+        f(&mut i);
+        ipv6(&i)
+    }
+
+    /// P5 item 06: "IPv6 blocked" is claimed only on a read-back of both
+    /// IPv6 routes; a policy that only suppresses AAAA is never "off IPv6".
+    #[test]
+    fn ipv6_block_is_effective_only_with_its_routes_read_back() {
+        let with_routes = |routes: &[&str]| TunFacts {
+            installed: true,
+            routes_present: routes.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        };
+        let all = with_routes(&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+        let effective = ipv6_with(|i| i.seen = Some(TunSeen { age: 3, check: Ok(&all) }));
+        assert_eq!((effective.configured, effective.state, effective.checked_ago), (true, Phase::Effective, Some(3)));
+        let detail = effective.detail.unwrap();
+        assert!(detail.contains("::/1、8000::/1 在 utun7 上") && detail.contains("管不到的"), "{detail}");
+
+        // One of the two routes gone: half of IPv6 goes round the tunnel.
+        let half = with_routes(&["0.0.0.0/1", "128.0.0.0/1", "::/1"]);
+        let degraded = ipv6_with(|i| i.seen = Some(TunSeen { age: 3, check: Ok(&half) }));
+        assert_eq!(degraded.state, Phase::Degraded);
+        assert!(degraded.reason.unwrap().contains("8000::/1"));
+        // A tunnel without IPv6 routes at all (started under another policy
+        // and the read-back says so) is not a block either.
+        let v4_only = with_routes(&["0.0.0.0/1", "128.0.0.0/1"]);
+        assert_eq!(ipv6_with(|i| i.seen = Some(TunSeen { age: 3, check: Ok(&v4_only) })).state, Phase::Degraded);
+
+        // Nothing read back, read too long ago, a read that failed, routes
+        // Ferry did not add: running, never effective.
+        assert_eq!(ipv6_with(|_| {}).state, Phase::Running);
+        assert_eq!(ipv6_with(|i| i.seen = Some(TunSeen { age: STALE_TUN + 1, check: Ok(&all) })).state, Phase::Running);
+        assert_eq!(ipv6_with(|i| i.seen = Some(TunSeen { age: 1, check: Err("netstat failed") })).state, Phase::Running);
+        let not_installed = TunFacts { installed: false, ..all.clone() };
+        assert_eq!(ipv6_with(|i| i.seen = Some(TunSeen { age: 1, check: Ok(&not_installed) })).state, Phase::Running);
+
+        // The tunnel still runs the previous policy: waiting for its restart.
+        let stale_mode = ipv6_with(|i| {
+            i.tun_mode = Some(TunIpv6::Untouched);
+            i.seen = Some(TunSeen { age: 1, check: Ok(&all) });
+        });
+        assert_eq!(stale_mode.state, Phase::Recovering);
+        // No tunnel: only Ferry's own ports are covered, and it says so.
+        for wanted in [true, false] {
+            let no_tun = ipv6_with(|i| {
+                i.tun_wanted = wanted;
+                i.tun_running = false;
+                i.tun_mode = None;
+            });
+            assert_eq!((no_tun.configured, no_tun.state), (true, Phase::Degraded));
+            assert!(no_tun.reason.unwrap().contains("照常从网卡出去"));
+        }
+        // The router not refusing is a failure whatever the routes say.
+        let open = ipv6_with(|i| {
+            i.router_blocks = false;
+            i.seen = Some(TunSeen { age: 1, check: Ok(&all) });
+        });
+        assert_eq!(open.state, Phase::Failed);
+    }
+
+    #[test]
+    fn the_other_ipv6_policies_say_what_they_do_and_do_not_do() {
+        let all = TunFacts { installed: true, routes_present: vec!["::/1".into(), "8000::/1".into()], ..Default::default() };
+        // AAAA suppression: not configured as a block, and described as
+        // what it is, with or without a tunnel.
+        for running in [true, false] {
+            let suppress = ipv6_with(|i| {
+                i.policy = Ipv6Choice::SuppressAaaa;
+                i.router_blocks = false;
+                i.tun_running = running;
+                i.tun_mode = running.then_some(TunIpv6::Untouched);
+                i.seen = Some(TunSeen { age: 1, check: Ok(&all) });
+            });
+            assert_eq!((suppress.configured, suppress.state), (false, Phase::Off));
+            let detail = suppress.detail.unwrap();
+            assert!(detail.contains("只是不应答 AAAA") && detail.contains("没有被阻止") && detail.contains("block"), "{detail}");
+        }
+        for (policy, how) in [(Ipv6Choice::Proxy, "按规则分流"), (Ipv6Choice::Direct, "直接发出")] {
+            let captured = ipv6_with(|i| {
+                i.policy = policy;
+                i.router_blocks = false;
+                i.tun_mode = Some(TunIpv6::Capture);
+                i.seen = Some(TunSeen { age: 1, check: Ok(&all) });
+            });
+            assert_eq!((captured.configured, captured.state), (false, Phase::Off));
+            assert!(captured.detail.as_deref().unwrap().contains(how) && captured.detail.as_deref().unwrap().contains("读回"), "{captured:?}");
+            let no_tun = ipv6_with(|i| {
+                i.policy = policy;
+                i.router_blocks = false;
+                i.tun_running = false;
+                i.tun_mode = None;
+            });
+            assert!(no_tun.detail.unwrap().contains("不经过 Ferry"));
+        }
+    }
+
     #[test]
     fn tun_states_come_from_the_device_and_the_routing_table() {
         let off = tun_with(|i| {
@@ -747,9 +992,25 @@ mod tests {
         let mixed = ListenerInputs { mixed_error: Some("端口 7890 无法监听"), ..dead };
         assert_eq!(listeners(&mixed).state, Phase::Failed);
 
-        assert_eq!(dns(&DnsInputs { findings: vec![], error: None, answered: 0 }).state, Phase::Running);
-        assert_eq!(dns(&DnsInputs { findings: vec![], error: None, answered: 4 }).state, Phase::Effective);
-        assert_eq!(dns(&DnsInputs { findings: vec!["x".into()], error: None, answered: 4 }).state, Phase::Degraded);
+        let inputs = |findings: Vec<String>, answered: u64| DnsInputs {
+            findings,
+            error: None,
+            answered,
+            unavailable: vec![],
+            on_unavailable: "reject",
+            withheld: 0,
+        };
+        assert_eq!(dns(&inputs(vec![], 0)).state, Phase::Running);
+        assert_eq!(dns(&inputs(vec![], 4)).state, Phase::Effective);
+        assert_eq!(dns(&inputs(vec!["x".into()], 4)).state, Phase::Degraded);
+        // A policy that cannot be evaluated right now: degraded, with the
+        // set and what happens to its names (P5 item 05).
+        let withheld = dns(&DnsInputs { unavailable: vec!["rule-set:corp".into()], withheld: 3, ..inputs(vec![], 4) });
+        assert_eq!(withheld.state, Phase::Degraded);
+        let reason = withheld.reason.clone().unwrap_or_default();
+        assert!(reason.contains("rule-set:corp") && reason.contains("3 次") && reason.contains("不发给其他 DNS 服务器"), "{reason}");
+        let skipped = dns(&DnsInputs { unavailable: vec!["geosite:cn".into()], on_unavailable: "skip", ..inputs(vec![], 4) });
+        assert!(skipped.reason.unwrap_or_default().contains("on-policy-unavailable: skip"));
 
         let p = |name, usable, last_error, will_retry| ProviderFact { name, kind: "http", usable, nodes: 3, will_retry, last_error, load_error: None };
         assert_eq!(providers(&[]).state, Phase::Off);

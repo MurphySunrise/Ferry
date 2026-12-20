@@ -16,7 +16,10 @@ pub(crate) enum SetKey {
 }
 
 impl SetKey {
-    /// Whether `domain` is in the set. `None`: no hook, or the set is unknown.
+    /// Whether `domain` is in the set. `None`: it cannot be told (no hook,
+    /// no such set, or its data is not loaded). That is not "no": callers
+    /// decide what an unanswered question means, see
+    /// [`OnPolicyUnavailable`](crate::OnPolicyUnavailable).
     pub fn contains(&self, sets: Option<&dyn DomainSets>, domain: &str) -> Option<bool> {
         let sets = sets?;
         match self {
@@ -184,13 +187,39 @@ impl DomainTable {
 ///    specific pattern wins wherever it stands (see [`DomainTable`]).
 /// 3. Each `geosite:` / `rule-set:` element is a step of its own, matched by
 ///    asking the domain-set hook. Without the hook, or for a set the hook
-///    does not know, it matches nothing.
+///    cannot answer for (no such set, data not loaded), the step neither
+///    matches nor fails to match: the table then says [`Verdict::Unknown`]
+///    and the caller decides (`on-policy-unavailable`).
 ///
 /// So a set key written before a domain key takes the names the two have in
 /// common: put specific domain keys first.
 #[derive(Default)]
 pub(crate) struct PolicyTable {
     steps: Vec<Step>,
+}
+
+/// What a [`PolicyTable`] says about a name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict<'a> {
+    /// This entry claims the name.
+    Entry(usize),
+    /// No entry claims it.
+    NoEntry,
+    /// It cannot be told which entry, if any, the name belongs to.
+    Unknown(Unknown<'a>),
+}
+
+/// A name that met sets that could not be asked before anything claimed it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unknown<'a> {
+    /// The first such set, in configuration order.
+    pub first: &'a SetKey,
+    /// The entries of all such sets, in configuration order. Never empty;
+    /// the name belongs to the first of them whose set holds it.
+    pub entries: Vec<usize>,
+    /// Where the name belongs when none of those sets holds it: the entry
+    /// that claims it after them, or `None` for no entry.
+    pub otherwise: Option<usize>,
 }
 
 enum Step {
@@ -215,12 +244,63 @@ impl PolicyTable {
         }
     }
 
-    pub fn lookup(&self, domain: &str, sets: Option<&dyn DomainSets>) -> Option<usize> {
-        self.steps.iter().find_map(|step| match step {
-            Step::Domains(table) => table.lookup(domain),
-            Step::Set(key, entry) => (key.contains(sets, domain) == Some(true)).then_some(*entry),
+    /// Which entry `domain` belongs to. A set that cannot be asked makes the
+    /// answer [`Verdict::Unknown`], unless the name ends up in that very
+    /// entry anyway (`rule-set:a,b` with `a` unavailable and the name in
+    /// `b`).
+    pub fn lookup<'a>(&'a self, domain: &str, sets: Option<&dyn DomainSets>) -> Verdict<'a> {
+        let mut unknown: Option<Unknown<'a>> = None;
+        let mut claimed = None;
+        for step in &self.steps {
+            let hit = match step {
+                Step::Domains(table) => table.lookup(domain),
+                Step::Set(key, entry) => match key.contains(sets, domain) {
+                    Some(true) => Some(*entry),
+                    Some(false) => None,
+                    None => {
+                        unknown.get_or_insert_with(|| Unknown { first: key, entries: Vec::new(), otherwise: None }).entries.push(*entry);
+                        None
+                    }
+                },
+            };
+            if hit.is_some() {
+                claimed = hit;
+                break;
+            }
+        }
+        match (unknown, claimed) {
+            (None, Some(entry)) => Verdict::Entry(entry),
+            (None, None) => Verdict::NoEntry,
+            (Some(unknown), Some(entry)) if unknown.entries.iter().all(|e| *e == entry) => Verdict::Entry(entry),
+            (Some(mut unknown), claimed) => {
+                unknown.otherwise = claimed;
+                Verdict::Unknown(unknown)
+            }
+        }
+    }
+
+    /// Every `geosite:` / `rule-set:` key of the table, in configuration
+    /// order.
+    pub fn set_keys(&self) -> impl Iterator<Item = &SetKey> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Set(key, _) => Some(key),
+            Step::Domains(_) => None,
         })
     }
+}
+
+/// Whether any of `keys` holds `domain`: yes when one says so, no when all
+/// say no, and `None` when none says yes and at least one cannot be asked.
+pub(crate) fn any_holds(keys: &[SetKey], sets: Option<&dyn DomainSets>, domain: &str) -> Option<bool> {
+    let mut all_answered = true;
+    for key in keys {
+        match key.contains(sets, domain) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all_answered = false,
+        }
+    }
+    all_answered.then_some(false)
 }
 
 /// An address range such as `240.0.0.0/4` or `fc00::/7`.
@@ -288,7 +368,10 @@ fn is_private(ip: IpAddr) -> bool {
 /// mihomo's logic, which this follows: for an A or AAAA question that no
 /// `nameserver-policy` entry claims
 /// - a name matching `domain` or `geosite` is asked of the fallback servers
-///   only;
+///   only; so is a name that may be in a `geosite` category that cannot be
+///   asked (data not loaded), unless `on-policy-unavailable` is `skip`: the
+///   fallback servers see the name either way, the main servers only if it
+///   is not in the category;
 /// - otherwise the main and the fallback servers are asked at the same time,
 ///   and the main answer stands when it holds addresses and none of them is
 ///   suspicious;
@@ -329,10 +412,19 @@ impl FallbackFilter {
         }
     }
 
-    /// Whether `domain` is asked of the fallback servers only.
-    pub fn only_fallback(&self, domain: &str, sets: Option<&dyn DomainSets>) -> bool {
-        (self.has_domains && self.domains.matches(domain))
-            || self.geosites.iter().any(|key| key.contains(sets, domain) == Some(true))
+    /// Whether `domain` is asked of the fallback servers only. `None`: it
+    /// cannot be told, because a `geosite` category that might hold the name
+    /// cannot be asked.
+    pub fn only_fallback(&self, domain: &str, sets: Option<&dyn DomainSets>) -> Option<bool> {
+        if self.has_domains && self.domains.matches(domain) {
+            return Some(true);
+        }
+        any_holds(&self.geosites, sets, domain)
+    }
+
+    /// The `geosite` categories of the filter.
+    pub fn set_keys(&self) -> impl Iterator<Item = &SetKey> {
+        self.geosites.iter()
     }
 
     /// Whether an answer holding `ip` must be replaced by the fallback
@@ -448,19 +540,67 @@ mod tests {
             }
         }
         let sets: Option<&dyn DomainSets> = Some(&Sets);
-        assert_eq!(t.lookup("ads.special.cn", sets), Some(0), "a domain key written first beats any later set");
-        assert_eq!(t.lookup("x.special.cn", sets), Some(1), "the most specific pattern inside one group");
-        assert_eq!(t.lookup("b.com", sets), Some(1));
-        assert_eq!(t.lookup("ads.site.cn", sets), Some(2), "the first set in configuration order");
-        assert_eq!(t.lookup("both.example", sets), Some(2));
-        assert_eq!(t.lookup("www.site.cn", sets), Some(3));
-        assert_eq!(t.lookup("www.late.cn", sets), Some(3), "a set written first takes the names it shares with a later domain key");
-        assert_eq!(t.lookup("a.mine.example", sets), Some(5));
-        assert_eq!(t.lookup("www.example.org", sets), None);
-        // Without the hook only the patterns can match.
-        assert_eq!(t.lookup("www.site.cn", None), None);
-        assert_eq!(t.lookup("www.late.cn", None), Some(4));
-        assert_eq!(t.lookup("ads.special.cn", None), Some(0));
+        let entry = Verdict::Entry;
+        assert_eq!(t.lookup("ads.special.cn", sets), entry(0), "a domain key written first beats any later set");
+        assert_eq!(t.lookup("x.special.cn", sets), entry(1), "the most specific pattern inside one group");
+        assert_eq!(t.lookup("b.com", sets), entry(1));
+        assert_eq!(t.lookup("ads.site.cn", sets), entry(2), "the first set in configuration order");
+        assert_eq!(t.lookup("both.example", sets), entry(2));
+        assert_eq!(t.lookup("www.site.cn", sets), entry(3));
+        assert_eq!(t.lookup("www.late.cn", sets), entry(3), "a set written first takes the names it shares with a later domain key");
+
+        // geosite:missing (entry 3) cannot be asked. A name no step before it
+        // claims may belong to it: neither "entry 5" nor "no entry" is known.
+        let missing = SetKey::Geosite("missing".into());
+        assert_eq!(
+            t.lookup("a.mine.example", sets),
+            Verdict::Unknown(Unknown { first: &missing, entries: vec![3], otherwise: Some(5) })
+        );
+        assert_eq!(
+            t.lookup("www.example.org", sets),
+            Verdict::Unknown(Unknown { first: &missing, entries: vec![3], otherwise: None })
+        );
+
+        // Without the hook no set can be asked. The patterns written before
+        // the first set still decide; after it nothing is certain. (Before
+        // P5 item 05 this said "no entry" and "entry 4": a set that could not
+        // be asked counted as one that does not hold the name.)
+        let ads = SetKey::Geosite("ads".into());
+        assert_eq!(t.lookup("ads.special.cn", None), entry(0));
+        assert_eq!(
+            t.lookup("www.site.cn", None),
+            Verdict::Unknown(Unknown { first: &ads, entries: vec![2, 3, 3, 5], otherwise: None })
+        );
+        assert_eq!(
+            t.lookup("www.late.cn", None),
+            Verdict::Unknown(Unknown { first: &ads, entries: vec![2, 3, 3], otherwise: Some(4) })
+        );
+    }
+
+    #[test]
+    fn a_table_without_unavailable_sets_is_never_unknown() {
+        let mut t = PolicyTable::default();
+        for (entry, key) in ["geosite:cn", "+.a.example", "rule-set:Mine", "geosite:ads"].iter().enumerate() {
+            for part in split_key(key) {
+                t.insert(&part, entry);
+            }
+        }
+        let sets: Option<&dyn DomainSets> = Some(&Sets);
+        assert_eq!(t.lookup("x.cn", sets), Verdict::Entry(0));
+        assert_eq!(t.lookup("x.a.example", sets), Verdict::Entry(1));
+        assert_eq!(t.lookup("x.mine.example", sets), Verdict::Entry(2));
+        assert_eq!(t.lookup("ads.example.org", sets), Verdict::Entry(3));
+        assert_eq!(t.lookup("www.example.org", sets), Verdict::NoEntry);
+        assert_eq!(t.set_keys().map(SetKey::describe).collect::<Vec<_>>(), ["geosite:cn", "rule-set:Mine", "geosite:ads"]);
+
+        // A set that cannot be asked, and a later element of the same entry
+        // that holds the name: the entry is certain whatever the set says.
+        let mut same = PolicyTable::default();
+        for part in split_key("geosite:missing,cn") {
+            same.insert(&part, 0);
+        }
+        assert_eq!(same.lookup("x.cn", sets), Verdict::Entry(0));
+        assert!(matches!(same.lookup("x.example.org", sets), Verdict::Unknown(_)));
     }
 
     #[test]
@@ -515,16 +655,21 @@ mod tests {
         assert!(!f.suspicious(ip("10.0.0.1"), None));
 
         let sets: Option<&dyn DomainSets> = Some(&Sets);
-        assert!(f.only_fallback("www.blocked.example", sets));
-        assert!(f.only_fallback("ads.site.example", sets));
-        assert!(!f.only_fallback("ads.site.example", None));
-        assert!(!f.only_fallback("www.example.org", sets));
+        assert_eq!(f.only_fallback("www.blocked.example", sets), Some(true));
+        assert_eq!(f.only_fallback("ads.site.example", sets), Some(true));
+        assert_eq!(f.only_fallback("www.example.org", sets), Some(false));
+        // Without the hook the category cannot be asked: not "no" (which is
+        // what this said before P5 item 05), but "cannot tell". A listed
+        // domain is still certain.
+        assert_eq!(f.only_fallback("ads.site.example", None), None);
+        assert_eq!(f.only_fallback("www.blocked.example", None), Some(true));
 
         // With geoip off only the listed ranges count.
         let off = FallbackFilter::new(&crate::config::FallbackFilterConfig { geoip: false, ..cfg });
         assert!(!off.suspicious(ip("8.8.8.8"), geo) && off.suspicious(ip("250.1.1.1"), geo));
         // An empty domain list matches nothing.
         let none = FallbackFilter::new(&crate::config::FallbackFilterConfig::default());
-        assert!(!none.only_fallback("anything.example", sets));
+        assert_eq!(none.only_fallback("anything.example", sets), Some(false));
+        assert_eq!(none.only_fallback("anything.example", None), Some(false), "no category to ask: certain");
     }
 }

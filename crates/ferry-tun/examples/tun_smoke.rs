@@ -112,7 +112,7 @@ impl InboundHandler for Direct {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let ipv6 = std::env::args().any(|a| a == "--ipv6");
-    let opts = TunOptions { ipv6: if ipv6 { Ipv6Mode::Capture } else { Ipv6Mode::Disabled }, ..TunOptions::default() };
+    let opts = TunOptions { ipv6: if ipv6 { Ipv6Mode::Capture } else { Ipv6Mode::Untouched }, ..TunOptions::default() };
     if std::env::args().any(|a| a == "--recover") {
         match ferry_tun::recover(&opts.state_dir) {
             Ok(()) => println!("Nothing left to undo: routes and DNS are as they were."),

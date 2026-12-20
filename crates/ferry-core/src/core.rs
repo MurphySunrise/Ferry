@@ -149,6 +149,40 @@ pub struct Checked {
     pub stage: Option<String>,
 }
 
+/// Who stands behind an update of a stored profile (`Core::replace_content`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Consent {
+    /// The user saw the report and wants the update.
+    Accepted,
+    /// The user is there and has not seen the report: new risks are
+    /// answered with 409, the GUI shows the report and asks.
+    Ask,
+    /// Nobody is there: new risks hold the update. `background`: the
+    /// automatic update, which leaves alone what the user discarded.
+    Nobody { background: bool },
+}
+
+/// What became of an update nobody confirmed (`Core::update_unconfirmed`).
+#[derive(Debug)]
+pub(crate) enum Updated {
+    /// Stored and, for the profile in use, running.
+    Applied(ProfileMeta, crate::compat::Report),
+    /// It brings new risks: kept as the profile's held update, nothing
+    /// stored or running changed.
+    Held(ProfileMeta, crate::compat::Report),
+    /// It is the content the user discarded: left alone.
+    Skipped(ProfileMeta, crate::compat::Report),
+}
+
+impl Updated {
+    /// For the paths that never hold (the user is there).
+    fn into_applied(self) -> (ProfileMeta, crate::compat::Report) {
+        match self {
+            Updated::Applied(meta, report) | Updated::Held(meta, report) | Updated::Skipped(meta, report) => (meta, report),
+        }
+    }
+}
+
 fn stage_gone() -> CoreError {
     CoreError::BadRequest("检查结果已过期（保留 15 分钟），请重新检查".into())
 }
@@ -458,7 +492,7 @@ impl Core {
             }
         }
         #[cfg(feature = "full")]
-        dialer.set_ipv6(dns.ipv6_policy() != ferry_dns::Ipv6Policy::Disabled);
+        dialer.set_ipv6(dns.ipv6_policy().answers_aaaa());
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
         #[cfg(feature = "full")]
@@ -944,10 +978,7 @@ impl Core {
     ) -> Result<PreparedDns, (String, Vec<ferry_dns::DnsProblem>)> {
         let hooks = ferry_dns::DnsHooks {
             dialer: Some(self.dns_dialer.clone()),
-            domain_sets: Some(Arc::new(crate::dns::Sets {
-                rule_sets: loaded.rule_sets.clone(),
-                geosite: loaded.geosite.clone(),
-            })),
+            domain_sets: Some(Arc::new(crate::dns::Sets::new(&plan, &loaded.rule_sets, &loaded.geosite))),
             geoip: geoip.map(|db| Arc::new(crate::dns::Countries(db)) as Arc<dyn ferry_dns::GeoIp>),
         };
         let report = plan.cfg.validate(&hooks);
@@ -983,8 +1014,10 @@ impl Core {
                     warn!("{}", crate::dns::describe(problem));
                 }
                 self.dispatcher.set_ipv6_direct(policy == ferry_dns::Ipv6Policy::Direct);
-                // Proxy servers' IPv6 addresses only while IPv6 is not off.
-                self.dialer.set_ipv6(policy != ferry_dns::Ipv6Policy::Disabled);
+                // `block`: no IPv6 destination is carried, from any entry.
+                self.dispatcher.set_ipv6_block(policy == ferry_dns::Ipv6Policy::Block);
+                // Proxy servers' IPv6 addresses only while AAAA is answered.
+                self.dialer.set_ipv6(policy.answers_aaaa());
                 *self.dns_state.lock() = DnsState { cfg: Some(cfg), findings, error: None };
             }
             Err(e) => {
@@ -1002,8 +1035,10 @@ impl Core {
     #[cfg(feature = "full")]
     fn tun_ipv6_mode(&self) -> ferry_tun::Ipv6Mode {
         match self.dns.ipv6_policy() {
-            ferry_dns::Ipv6Policy::Disabled => ferry_tun::Ipv6Mode::Disabled,
+            // Only AAAA answers are suppressed: IPv6 packets are left alone.
+            ferry_dns::Ipv6Policy::Disabled => ferry_tun::Ipv6Mode::Untouched,
             ferry_dns::Ipv6Policy::Proxy | ferry_dns::Ipv6Policy::Direct => ferry_tun::Ipv6Mode::Capture,
+            ferry_dns::Ipv6Policy::Block => ferry_tun::Ipv6Mode::Block,
         }
     }
 
@@ -1011,15 +1046,20 @@ impl Core {
     /// IPv6 policy (a reload changed it).
     #[cfg(feature = "full")]
     async fn follow_ipv6_policy(self: &Arc<Self>) {
-        let capture = self.tun_ipv6_mode() == ferry_tun::Ipv6Mode::Capture;
+        let wanted = self.tun_ipv6_mode();
         let mismatch = {
             let slot = self.tun.lock().await;
-            slot.as_ref().is_some_and(|handle| handle.is_running() && handle.ipv6_address().is_some() != capture)
+            slot.as_ref().is_some_and(|handle| handle.is_running() && handle.ipv6_mode() != wanted)
         };
         if !mismatch {
             return;
         }
-        info!("IPv6 策略变了，重新启动 TUN（IPv6 {}）", if capture { "进入隧道" } else { "不进入隧道" });
+        let what = match wanted {
+            ferry_tun::Ipv6Mode::Untouched => "不进入隧道，也不阻止",
+            ferry_tun::Ipv6Mode::Capture => "进入隧道",
+            ferry_tun::Ipv6Mode::Block => "进入隧道后拒绝",
+        };
+        info!("IPv6 策略变了，重新启动 TUN（IPv6 {what}）");
         if let Some(handle) = self.tun.lock().await.take() {
             if let Err(e) = handle.shutdown().await {
                 warn!("重启 TUN 时恢复网络设置出错：{e}");
@@ -1047,7 +1087,10 @@ impl Core {
     #[cfg(feature = "full")]
     pub fn dns_view(&self) -> serde_json::Value {
         let state = self.dns_state.lock();
-        crate::api::dns_json(&self.dns, state.cfg.as_ref(), &state.findings, state.error.as_deref(), &self.fake_ip_range)
+        // A rule set that has loaded since is no longer "not loaded yet".
+        let unavailable = self.dns.unavailable_sets();
+        let findings: Vec<_> = state.findings.iter().filter(|p| crate::dns::still_true(p, &unavailable)).cloned().collect();
+        crate::api::dns_json(&self.dns, state.cfg.as_ref(), &findings, state.error.as_deref(), &self.fake_ip_range)
     }
 
     /// The DNS findings of the configuration in force, in the user's
@@ -1056,7 +1099,9 @@ impl Core {
         #[cfg(feature = "full")]
         {
             let state = self.dns_state.lock();
-            let mut out: Vec<String> = state.findings.iter().map(crate::dns::describe).collect();
+            let unavailable = self.dns.unavailable_sets();
+            let mut out: Vec<String> =
+                state.findings.iter().filter(|p| crate::dns::still_true(p, &unavailable)).map(crate::dns::describe).collect();
             out.extend(state.error.clone());
             out
         }
@@ -1370,7 +1415,7 @@ impl Core {
             let source = Source::Text { id: target.as_deref(), text: &content };
             let (mut report, _) = self.examine(source, None, Some(&fetched), true)?;
             if let Some(id) = &target {
-                report.mark_new(&self.stored_report(id));
+                report.mark_new_given(&self.stored_report(id), &self.accepted(id));
             }
             report
         };
@@ -1424,17 +1469,45 @@ impl Core {
         Ok((text, downloaded.info))
     }
 
+    /// The findings the user accepted for profile `id` (see `profiles`).
+    fn accepted(&self, id: &str) -> Vec<String> {
+        self.profiles.get(id).map(|meta| meta.accepted).unwrap_or_default()
+    }
+
     pub async fn update_profile(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
         self.update_profile_checked(id).await.map(|(meta, _)| meta)
     }
 
     /// [`update_profile`], answering with the compatibility report as well.
+    /// Nobody has seen the report of what this downloads, so it is an
+    /// update without consent ([`update_unconfirmed`]): one that brings new
+    /// risks is held, not applied, and the answer is 409.
     ///
     /// [`update_profile`]: Core::update_profile
+    /// [`update_unconfirmed`]: Core::update_unconfirmed
     pub async fn update_profile_checked(
         self: &Arc<Self>,
         id: &str,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        match self.update_unconfirmed(id, false).await? {
+            Updated::Applied(meta, report) => Ok((meta, report)),
+            Updated::Held(_, report) | Updated::Skipped(_, report) => Err(CoreError::Conflict(format!(
+                "这次更新带来 {} 处新的风险，没有应用，仍在使用原来的版本；更新已暂存，在订阅页确认后才会生效",
+                report.new_risks().count()
+            ))),
+        }
+    }
+
+    /// Downloads the subscription of profile `id` and applies it without
+    /// anyone having seen it: the automatic update (`background`) and the
+    /// plain update call. It goes through the same check as an update in
+    /// the GUI ([`replace_content`]); where the GUI would ask, the update is
+    /// kept as the profile's held update and what is stored and running
+    /// stays as it is. `background`: content the user already discarded is
+    /// not held again.
+    ///
+    /// [`replace_content`]: Core::replace_content
+    pub(crate) async fn update_unconfirmed(self: &Arc<Self>, id: &str, background: bool) -> CoreResult<Updated> {
         let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
         let url = meta.url.ok_or_else(|| CoreError::BadRequest("这个订阅是从本地文件导入的，没有地址可更新".into()))?;
         // In this order, so that a failure at any step leaves both the stored
@@ -1443,7 +1516,7 @@ impl Core {
         // rename), swap the configuration in (cannot fail).
         let (content, info) = self.download_profile(&url).await?;
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
-        self.replace_content(id, &content, &info, &fetched, false).await
+        self.replace_content(id, &content, &info, &fetched, Consent::Nobody { background }).await
     }
 
     /// Updates profile `id` with content [`check_profile`] kept. `accept`:
@@ -1461,24 +1534,79 @@ impl Core {
         if staged.target.as_deref() != Some(id) {
             return Err(CoreError::BadRequest("这份检查结果不是这个订阅的更新".into()));
         }
-        let result = self.replace_content(id, &staged.content, &staged.info, &staged.fetched, !accept).await;
+        let consent = if accept { Consent::Accepted } else { Consent::Ask };
+        let result = self.replace_content(id, &staged.content, &staged.info, &staged.fetched, consent).await;
         if matches!(result, Err(CoreError::Conflict(_))) {
             self.profiles.restage(token, staged);
         }
-        result
+        result.map(Updated::into_applied)
+    }
+
+    /// The update held for profile `id` (see [`update_unconfirmed`]): its
+    /// compatibility report as of now, the new findings marked.
+    ///
+    /// [`update_unconfirmed`]: Core::update_unconfirmed
+    pub async fn held_report(self: &Arc<Self>, id: &str) -> CoreResult<crate::compat::Report> {
+        let content = self.held_content(id)?;
+        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
+        let _guard = self.reload_lock.lock().await;
+        let (mut report, _) = self.examine(Source::Text { id: Some(id), text: &content }, None, Some(&fetched), true)?;
+        report.mark_new_given(&self.stored_report(id), &self.accepted(id));
+        Ok(report)
+    }
+
+    fn held_content(&self, id: &str) -> CoreResult<String> {
+        if self.profiles.get(id).is_none() {
+            return Err(CoreError::NotFound("没有这个订阅".into()));
+        }
+        self.profiles.held_content(id).map_err(|e| CoreError::Conflict(format!("{e:#}")))
+    }
+
+    /// Applies the update held for profile `id`: the user saw why it was
+    /// held and wants it. What it brings is remembered as accepted.
+    pub async fn apply_held(self: &Arc<Self>, id: &str) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        let content = self.held_content(id)?;
+        let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
+        // The quota and the rhythm the server sent were noted when it was held.
+        let info = SubscriptionInfo::default();
+        self.replace_content(id, &content, &info, &fetched, Consent::Accepted).await.map(Updated::into_applied)
+    }
+
+    /// Drops the update held for profile `id`: the user does not want it.
+    /// The automatic update leaves the same content alone from then on; a
+    /// different version is checked like any other.
+    pub async fn discard_held(self: &Arc<Self>, id: &str) -> CoreResult<ProfileMeta> {
+        let _guard = self.reload_lock.lock().await;
+        let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
+        if meta.held.is_none() {
+            return Err(CoreError::Conflict("这个订阅没有等待确认的更新".into()));
+        }
+        self.profiles.discard_held(id, true).map_err(|e| CoreError::Internal(format!("没能保存：{e:#}")))
+    }
+
+    /// The profiles with an update that waits for the user, for the status.
+    pub fn held_updates(&self) -> Vec<serde_json::Value> {
+        let held = |meta: ProfileMeta| {
+            let update = meta.held?;
+            Some(serde_json::json!({ "profile": meta.id, "name": meta.name, "at": update.at, "risks": update.reasons.len() }))
+        };
+        self.profiles.list().into_iter().filter_map(held).collect()
     }
 
     /// Checks new content for profile `id`, replaces the stored file and,
-    /// when it is the one in use, swaps the configuration in. `confirm`:
-    /// refuse (409) content with problems the stored version does not have.
+    /// when it is the one in use, swaps the configuration in. This is the
+    /// one place an update goes through, whoever asked for it; `consent`
+    /// says what happens when the content brings risks the stored version
+    /// does not have and the user has not accepted before (`compat`):
+    /// applied and remembered as accepted, refused (409), or held.
     async fn replace_content(
         self: &Arc<Self>,
         id: &str,
         content: &str,
         info: &SubscriptionInfo,
         fetched: &crate::providers::Fetched,
-        confirm: bool,
-    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        consent: Consent,
+    ) -> CoreResult<Updated> {
         let _guard = self.reload_lock.lock().await;
         let (mut report, prepared) = self.examine(Source::Text { id: Some(id), text: content }, None, Some(fetched), true)?;
         let prepared = match prepared {
@@ -1490,22 +1618,43 @@ impl Core {
                 return Err(e);
             }
         };
-        // Only when asked: it builds the stored version once more.
-        if confirm {
-            report.mark_new(&self.stored_report(id));
+        let meta = self.profiles.get(id).ok_or_else(|| CoreError::NotFound("没有这个订阅".into()))?;
+        // The same text as the stored one brings nothing: whatever its
+        // report says now is what restarting with the stored file would do.
+        let unchanged = self.profiles.read(id).is_ok_and(|stored| stored == content);
+        if !unchanged {
+            report.mark_new_given(&self.stored_report(id), &meta.accepted);
         }
-        if confirm && report.has_new_problems() {
-            let new = report.findings.iter().filter(|f| f.new && f.severity != crate::compat::Severity::Info).count();
-            return Err(CoreError::Conflict(format!("这次更新带来 {new} 处新的兼容性问题，确认后才能更新")));
+        let mut accepted = Vec::new();
+        if report.has_new_problems() {
+            let risks = report.new_risks().count();
+            match consent {
+                Consent::Accepted => accepted = report.new_risks().map(crate::compat::Finding::identity).collect(),
+                Consent::Ask => {
+                    return Err(CoreError::Conflict(format!("这次更新带来 {risks} 处新的兼容性问题，确认后才能更新")));
+                }
+                Consent::Nobody { background } => {
+                    let print = crate::profiles::fingerprint(content);
+                    if background && meta.dismissed.as_deref() == Some(print.as_str()) {
+                        let meta = self.profiles.note_checked(id, info).unwrap_or(meta);
+                        return Ok(Updated::Skipped(meta, report));
+                    }
+                    let meta = self
+                        .profiles
+                        .hold(id, content, info, prepared.node_count, report.new_risks_json())
+                        .map_err(|e| CoreError::Internal(format!("更新没有应用，也没能暂存：{e:#}")))?;
+                    return Ok(Updated::Held(meta, report));
+                }
+            }
         }
         let meta = self
             .profiles
-            .replace_checked(id, content, info, prepared.node_count)
+            .replace_accepting(id, content, info, prepared.node_count, &accepted)
             .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
         if self.active_profile().as_deref() == Some(id) {
             self.commit(Some(id.to_string()), prepared, false);
         }
-        Ok((meta, report))
+        Ok(Updated::Applied(meta, report))
     }
 
     pub async fn activate_profile(self: &Arc<Self>, id: &str) -> CoreResult<()> {
@@ -1984,14 +2133,54 @@ impl Core {
         let dns = {
             let state = self.dns_state.lock();
             let stats = self.dns.stats();
+            let unavailable = self.dns.unavailable_sets();
             Some(f::dns(&f::DnsInputs {
-                findings: state.findings.iter().map(crate::dns::describe).collect(),
+                findings: state
+                    .findings
+                    .iter()
+                    .filter(|p| crate::dns::still_true(p, &unavailable))
+                    .map(crate::dns::describe)
+                    .collect(),
                 error: state.error.as_deref(),
                 answered: stats.main.insertions + stats.main.hits,
+                withheld: stats.withheld,
+                on_unavailable: self.dns.on_policy_unavailable().as_str(),
+                unavailable,
             }))
         };
         #[cfg(not(feature = "full"))]
         let dns = None;
+
+        // IPv6: the policy from the resolver in use, the refusal from the
+        // router, the mode from the tunnel that runs, the routes from the
+        // last read-back.
+        #[cfg(feature = "full")]
+        let ipv6 = {
+            let tun_mode = match self.tun.try_lock() {
+                Ok(slot) => slot.as_ref().filter(|h| h.is_running()).map(|h| match h.ipv6_mode() {
+                    ferry_tun::Ipv6Mode::Untouched => f::TunIpv6::Untouched,
+                    ferry_tun::Ipv6Mode::Capture => f::TunIpv6::Capture,
+                    ferry_tun::Ipv6Mode::Block => f::TunIpv6::Block,
+                }),
+                Err(_) => None,
+            };
+            Some(f::ipv6(&f::Ipv6Inputs {
+                policy: match self.dns.ipv6_policy() {
+                    ferry_dns::Ipv6Policy::Proxy => f::Ipv6Choice::Proxy,
+                    ferry_dns::Ipv6Policy::Direct => f::Ipv6Choice::Direct,
+                    ferry_dns::Ipv6Policy::Disabled => f::Ipv6Choice::SuppressAaaa,
+                    ferry_dns::Ipv6Policy::Block => f::Ipv6Choice::Block,
+                },
+                router_blocks: self.dispatcher.ipv6_block(),
+                tun_wanted: settings.tun,
+                tun_running: running,
+                tun_mode,
+                device: tun_status.device.as_deref(),
+                seen: check.as_ref().map(|(at, result)| f::TunSeen { age: age(*at), check: result.as_ref().map_err(|e| e.as_str()) }),
+            }))
+        };
+        #[cfg(not(feature = "full"))]
+        let ipv6 = None;
 
         let provider_status: Vec<_> = rt.registry.providers.iter().map(|p| p.status.lock().clone()).collect();
         let providers = f::providers(
@@ -2018,6 +2207,7 @@ impl Core {
             strict,
             listeners,
             dns,
+            ipv6,
             providers,
             service: f::service(crate::service::installed(), self.privileged),
         }
@@ -2591,26 +2781,40 @@ fn update_due(updated: Option<time::OffsetDateTime>, interval_hours: Option<u64>
 /// Re-downloads subscriptions that have a URL when they come due. A failed
 /// attempt is retried half an hour later, not on every pass.
 async fn auto_update(core: Arc<Core>) {
-    const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
     let mut last_attempt: HashMap<String, Instant> = HashMap::new();
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
         if core.auto_update() {
-            for meta in core.profiles.list() {
-                if meta.url.is_none() || !update_due(meta.updated(), meta.update_interval_hours, time::OffsetDateTime::now_utc()) {
-                    continue;
-                }
-                if last_attempt.get(&meta.id).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
-                    continue;
-                }
-                last_attempt.insert(meta.id.clone(), Instant::now());
-                match core.update_profile(&meta.id).await {
-                    Ok(updated) => info!("订阅「{}」已自动更新，{} 个节点", updated.name, updated.node_count),
-                    Err(e) => warn!("订阅「{}」自动更新失败，半小时后再试：{}", meta.name, e.message()),
-                }
-            }
+            auto_update_pass(&core, &mut last_attempt, time::OffsetDateTime::now_utc()).await;
         }
         tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+/// One pass of the automatic update: every subscription that is due at
+/// `now`. Nobody is watching, so an update that brings new risks is held
+/// for the user (`Core::update_unconfirmed`) and the next download waits
+/// for the subscription's usual rhythm.
+pub(crate) async fn auto_update_pass(core: &Arc<Core>, last_attempt: &mut HashMap<String, Instant>, now: time::OffsetDateTime) {
+    const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+    for meta in core.profiles.list() {
+        if meta.url.is_none() || !update_due(meta.checked(), meta.update_interval_hours, now) {
+            continue;
+        }
+        if last_attempt.get(&meta.id).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+            continue;
+        }
+        last_attempt.insert(meta.id.clone(), Instant::now());
+        match core.update_unconfirmed(&meta.id, true).await {
+            Ok(Updated::Applied(updated, _)) => info!("订阅「{}」已自动更新，{} 个节点", updated.name, updated.node_count),
+            Ok(Updated::Held(_, report)) => warn!(
+                "订阅「{}」的自动更新带来 {} 处新的风险，没有应用，仍在使用原来的版本；在订阅页确认后才会生效",
+                meta.name,
+                report.new_risks().count()
+            ),
+            Ok(Updated::Skipped(..)) => info!("订阅「{}」的内容还是之前放弃的那次更新，没有应用", meta.name),
+            Err(e) => warn!("订阅「{}」自动更新失败，半小时后再试：{}", meta.name, e.message()),
+        }
     }
 }
 
@@ -3737,3 +3941,20 @@ mod dns_tests;
 #[cfg(all(test, feature = "full"))]
 #[path = "scenario_tests.rs"]
 mod scenario_tests;
+
+/// P5 item 02: updates nobody confirmed (the automatic update) and the
+/// compatibility check.
+#[cfg(all(test, feature = "full"))]
+#[path = "update_tests.rs"]
+mod update_tests;
+
+/// P5 item 06: what each IPv6 policy does, `block` in particular.
+#[cfg(all(test, feature = "full"))]
+#[path = "p5_ipv6_tests.rs"]
+mod p5_ipv6_tests;
+
+/// P5 items 01 and 03: the actual exit behind an unusable rule set, a
+/// saved selection that is gone, a filter that cannot be read.
+#[cfg(all(test, feature = "full"))]
+#[path = "p5_routing_tests.rs"]
+mod p5_routing_tests;

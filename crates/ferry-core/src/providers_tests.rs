@@ -263,11 +263,17 @@ fn a_rebuild_keeps_choices_test_results_and_saved_selections() {
     let reg3 = &v3.runtime.registry;
     let saved = reg3.group("SAVED").unwrap();
     assert_eq!(saved.now(), "c");
-    assert!(saved.unavailable.iter().any(|(n, why)| n == "c" && why.contains("不在配置里")));
+    // (P5 item 03 reworded the reason, which also covers a node that a
+    // filter keeps out, and gave the state a name of its own: the group
+    // waits for a choice. It used to read `member-failed`.)
+    assert!(saved.unavailable.iter().any(|(n, why)| n == "c" && why.contains("不是这个组的成员")));
     let status = reg3.group_status("SAVED").unwrap();
-    assert_eq!((status.state, status.exit.as_str()), ("member-failed", "REJECT"));
-    // Where the first member is a proxy, it simply starts there.
+    assert_eq!((status.state, status.exit.as_str()), ("needs-choice", "REJECT"));
+    assert_eq!(status.wanted.map(|(name, _)| name).as_deref(), Some("c"));
+    // Where the first member is a proxy, it starts there, standing in for
+    // the saved choice (here still a member, so nothing to stand in for).
     assert_eq!(reg3.group("KEEP").unwrap().now(), "a");
+    assert_eq!(reg3.group_status("KEEP").unwrap().wanted, None);
     // Without a previous configuration (another profile), nothing carries.
     let fresh = Load::new(&dir).run(&yaml(&["a", "b", "c"]));
     assert_eq!(fresh.runtime.registry.group("SEL").unwrap().now(), "a");

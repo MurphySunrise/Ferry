@@ -9,6 +9,10 @@
 //! IPv4 is always handled. IPv6 is handled when [`StackConfig::address6`] is
 //! set, in the same way and in the same tables (one connection limit, one
 //! association limit for both families); otherwise IPv6 packets are dropped.
+//! With [`StackConfig::block6`] IPv6 is refused instead of handled: a TCP
+//! segment is answered with a reset (no socket ever listens for it), a UDP
+//! packet with an ICMPv6 "administratively prohibited" error, and nothing
+//! IPv6 reaches the handler, so nothing is dialled for it.
 //! Of ICMPv6 only echo requests to unicast addresses are answered (like IPv4
 //! echo requests, to any such address, and without checking the checksum of
 //! what this machine's own kernel sent): neighbour discovery has no
@@ -77,6 +81,11 @@ const UDP_QUEUE: usize = 64;
 const DNS_INFLIGHT: usize = 256;
 /// Packets taken from the device before sockets are serviced again.
 const RX_BATCH: usize = 64;
+/// ICMPv6 errors sent per [`REFUSAL_WINDOW`] while IPv6 is blocked (RFC 4443
+/// asks for a limit); packets beyond it are dropped unanswered, which costs
+/// the application a wait and nothing else.
+const REFUSALS_PER_WINDOW: u32 = 256;
+const REFUSAL_WINDOW: Duration = Duration::from_millis(100);
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct StackConfig {
@@ -86,6 +95,9 @@ pub(crate) struct StackConfig {
     /// The device's own IPv6 address and the prefix length of its network.
     /// `None` turns IPv6 off: IPv6 packets are dropped.
     pub address6: Option<(Ipv6Addr, u8)>,
+    /// Refuse IPv6 instead of handling it (`Ipv6Mode::Block`). Means
+    /// nothing without `address6`.
+    pub block6: bool,
     pub mtu: usize,
     pub dns_hijack: bool,
     pub udp_idle: Duration,
@@ -513,6 +525,9 @@ struct Stack<D: PacketDevice> {
     txbuf: Vec<u8>,
     epoch: Instant,
     ident: Arc<AtomicU16>,
+    /// When the current window of ICMPv6 refusals began, and how many were
+    /// sent in it.
+    refusals: (Instant, u32),
 }
 
 struct UdpEntry {
@@ -620,6 +635,7 @@ impl<D: PacketDevice> Stack<D> {
             txbuf,
             epoch: Instant::now(),
             ident: Arc::new(AtomicU16::new(seed() as u16)),
+            refusals: (Instant::now(), 0),
         }
     }
 
@@ -680,6 +696,9 @@ impl<D: PacketDevice> Stack<D> {
         if ip.src.is_unspecified() || ip.src.is_multicast() {
             return;
         }
+        if self.cfg.block6 {
+            return self.refuse6(packet, &ip);
+        }
         match ip.next_header {
             PROTO_UDP => self.udp_in(ip.src.into(), ip.dst.into(), ip.payload),
             PROTO_TCP => {
@@ -704,6 +723,35 @@ impl<D: PacketDevice> Stack<D> {
             {
                 self.feed(packet)
             }
+            _ => {}
+        }
+    }
+
+    /// IPv6 while it is blocked: answered so that the application fails at
+    /// once, and never handed on. No listener is created, so smoltcp resets
+    /// every TCP segment; UDP gets an ICMPv6 error; an echo request is
+    /// answered only when it is for the device itself (a ping to anywhere
+    /// else that came back would look like IPv6 working).
+    fn refuse6(&mut self, packet: &[u8], ip: &packet::Ipv6View<'_>) {
+        let Some((own, _)) = self.cfg.address6 else { return };
+        match ip.next_header {
+            PROTO_TCP => self.feed(packet),
+            PROTO_UDP if packet::is_flow_destination(ip.dst.into()) => {
+                let now = Instant::now();
+                if now.duration_since(self.refusals.0) >= REFUSAL_WINDOW {
+                    self.refusals = (now, 0);
+                }
+                if self.refusals.1 >= REFUSALS_PER_WINDOW {
+                    return;
+                }
+                self.refusals.1 += 1;
+                let mut reply = [0u8; 1280];
+                let len = packet::write_icmp6_unreachable(&mut reply, &own, &ip.src, packet::ICMPV6_ADMIN_PROHIBITED, packet);
+                if let Err(e) = self.device.send(&reply[..len]) {
+                    tracing::trace!("could not answer a blocked IPv6 packet: {e}");
+                }
+            }
+            PROTO_ICMPV6 if ip.payload.first() == Some(&ICMPV6_ECHO_REQUEST) && ip.dst == own => self.feed(packet),
             _ => {}
         }
     }

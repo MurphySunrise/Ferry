@@ -312,7 +312,7 @@ export default {
 
     // ---- listeners: the profile's `listeners:`, each with its own switch
     const LISTENER_TYPES = { http: 'HTTP', socks: 'SOCKS5', mixed: 'HTTP+SOCKS5' };
-    const LISTENER_STATES = { running: '运行中', disabled: '已停用', conflict: '端口冲突，没有启动', error: '没有启动', unsupported: '不支持，没有启动' };
+    const LISTENER_STATES = { running: '运行中', disabled: '已停用', conflict: '端口冲突，没有启动', error: '没有启动', unsupported: '配置有问题或不支持，没有启动' };
     const listenerList = h('div', { class: 'listener-list' });
     let listenersAt = 0;
     let listenersShown = '';
@@ -358,7 +358,7 @@ export default {
       const unsupported = l.state === 'unsupported';
       const sw = toggle({ label: `启用监听器 ${l.name}`, onChange: (value) => switchListener(l.name, value) });
       sw.set(l.enabled && !unsupported);
-      sw.lock(unsupported, unsupported ? '配置文件里的写法不支持，不能启用' : '');
+      sw.lock(unsupported, unsupported ? '配置文件里这个监听器的写法有问题或不支持，改好配置后才能启用' : '');
       const where = l.address || `${l.listen || '127.0.0.1'}:${l.port}`;
       const how = unsupported ? '' : [
         l.proxy ? `全部交给「${l.proxy}」，不经过规则` : '按规则分流',
@@ -394,7 +394,19 @@ export default {
     }
 
     // ---- DNS: read-only, collapsed by default (advanced)
-    const IPV6 = { proxy: '代理（IPv6 进入隧道，按规则分流）', direct: '直连（IPv6 进入隧道后直接发出）', disabled: '禁用（不应答 IPv6 地址）' };
+    // Four different things, kept apart: answering AAAA, letting IPv6 out
+    // directly, taking it into the tunnel, stopping it from leaving. The
+    // policy that only suppresses AAAA (old name `disabled`) is never
+    // called "disabled" here.
+    const IPV6 = {
+      proxy: '代理：TUN 接管 IPv6，按规则分流（AAAA 应答 fake-ip 或为空）',
+      direct: '直连：TUN 接管 IPv6 后直接发出（AAAA 应答真实地址）',
+      'suppress-aaaa': '仅不应答 AAAA：IPv6 不进入隧道，也不阻止（旧名 disabled）',
+      block: '阻止：不应答 AAAA，TUN 接管 IPv6 后立即拒绝，不连接 IPv6 地址',
+    };
+    // An older core only sends ipv6Policy, with the old word.
+    const ipv6Mode = (d) => d.ipv6?.mode || (d.ipv6Policy === 'disabled' ? 'suppress-aaaa' : d.ipv6Policy);
+    const ipv6Text = (d) => IPV6[ipv6Mode(d)] || ipv6Mode(d) || '—';
     const dnsFacts = {
       servers: fact('上游服务器'), policy: fact('分域名服务器'), proxyServer: fact('代理服务器域名解析'), rules: fact('查询按规则发出'),
       ipv6: fact('IPv6 策略'), range: fact('fake-ip 网段'), cache: fact('缓存'), hits: fact('命中 / 未命中'),
@@ -413,7 +425,8 @@ export default {
     const ipv6Value = h('span', { class: 'fact-value', text: '—' });
     function renderDns(d) {
       if (!alive || !d) return;
-      ipv6Value.textContent = IPV6[d.ipv6Policy] || d.ipv6Policy || '—';
+      ipv6Value.textContent = ipv6Text(d);
+      ipv6Value.title = ipv6Value.textContent;
       const c = d.config || {};
       const m = d.stats?.main || {};
       dnsFacts.servers.value.textContent = (c.nameserver || []).join('，') || '—';
@@ -421,7 +434,8 @@ export default {
       dnsFacts.policy.value.textContent = c.nameserverPolicy?.length ? `${c.nameserverPolicy.length} 条` : '没有';
       dnsFacts.proxyServer.value.textContent = c.proxyServerNameserver?.length ? c.proxyServerNameserver.join('，') : '和上游服务器相同';
       dnsFacts.rules.value.textContent = c.respectRules ? '是（respect-rules）' : '否，直接发出';
-      dnsFacts.ipv6.value.textContent = IPV6[d.ipv6Policy] || d.ipv6Policy || '—';
+      dnsFacts.ipv6.value.textContent = ipv6Text(d);
+      dnsFacts.ipv6.value.title = dnsFacts.ipv6.value.textContent;
       dnsFacts.range.value.textContent = [d.fakeIpRange, d.fakeIpRange6].filter(Boolean).join('，') || '—';
       dnsFacts.cache.value.textContent = `${count(m.entries)} / ${count(m.capacity)} 条`;
       dnsFacts.hits.value.textContent = `${count(m.hits)} / ${count(m.misses)}`;
@@ -476,6 +490,7 @@ export default {
     const mixedState = stateSlot();
     const listenersState = stateSlot();
     const dnsState = stateSlot();
+    const ipv6State = stateSlot();
     const providersState = stateSlot();
     const advancedNote = h('span', { class: 'summary-note' });
     const advanced = h('details', { class: 'advanced-settings' },
@@ -501,6 +516,9 @@ export default {
         h('div', { class: 'setting-detail listener-intro' }, 'DNS 和 IPv6 策略按当前订阅的 dns 部分工作，这里只显示，不能修改。', dnsState),
         h('div', { class: 'panel list' },
           h('div', { class: 'list-row fact' }, h('div', { class: 'setting-label', text: 'IPv6 策略' }), ipv6Value)),
+        h('div', { class: 'setting-detail listener-intro' },
+          '「仅不应答 AAAA」不等于禁用 IPv6：直接写 IPv6 地址、用旧缓存或自带解析器（如 DoH）的程序仍会绕过 Ferry 从网卡直接出去。要阻止 IPv6 外泄，在订阅的 dns 部分写 ipv6-policy: block，并打开 TUN。即使这样也管不到：TUN 启动前和停止后的流量、链路本地和组播地址、自己绑定网卡的程序（包括部分系统服务和 root 进程）、其他 VPN 的 IPv6 路由、配置里直接写成 IPv6 地址的节点服务器和 DNS 服务器。Ferry 不会修改系统自身的 IPv6 开关。',
+          ipv6State),
         dnsBox),
     };
 
@@ -582,9 +600,10 @@ export default {
       mixedState.show(fl && fl.state === 'failed' ? fl : null);
       listenersState.show(fl);
       dnsState.show(f('dns'));
+      ipv6State.show(f('ipv6'));
       const fp = f('providers');
       providersState.show(fp && fp.configured ? fp : null);
-      const attention = ['strict', 'listeners', 'dns'].filter((key) => troubled(f(key)));
+      const attention = ['strict', 'listeners', 'dns', 'ipv6'].filter((key) => troubled(f(key)));
       advancedNote.textContent = attention.length ? `${attention.length} 项需要注意` : '严格模式、监听端口、DNS、日志等';
       advancedNote.className = `summary-note${attention.length ? ' warn' : ''}`;
     }

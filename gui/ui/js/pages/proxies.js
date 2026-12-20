@@ -16,6 +16,7 @@ const STATE_LABELS = {
   empty: '没有可用成员',
   'all-dead': '成员全部失效',
   'member-failed': '当前成员走不通',
+  'needs-choice': '等待选择',
   loop: '互相引用',
   missing: '策略不存在',
   unavailable: '不可用',
@@ -24,6 +25,12 @@ const POLICY_FROM = { default: '默认', profile: '订阅里设定', user: '你�
 
 /** A group that cannot carry a connection the way it should. */
 const failing = (p) => !!p?.state && p.state !== 'ok';
+/**
+ * A selector that works, but not through the member that was asked for (the
+ * saved choice is no longer a member, or the profile's first member is
+ * unusable): the core reports that member as `wanted`.
+ */
+const standingIn = (p) => !!p?.wanted && !failing(p);
 
 export default {
   id: 'proxies',
@@ -202,6 +209,7 @@ export default {
       const badges = [];
       if (failing(group)) badges.push(h('span', { class: 'badge bad', text: STATE_LABELS[group.state] || group.state }));
       if (group.exitByPolicy) badges.push(h('span', { class: 'badge warn', text: '按失败策略直连' }));
+      if (standingIn(group)) badges.push(h('span', { class: 'badge warn', text: '正在回退', title: group.reason || '' }));
       return badges;
     }
 
@@ -209,7 +217,8 @@ export default {
       const parts = [];
       if (group.now) {
         const unusable = (group.unavailable || []).some((u) => u.name === group.now);
-        parts.push(h('span', { text: `当前：${group.now}${unusable ? '（不可用）' : ''}` }));
+        const standIn = standingIn(group) ? `（顶替 ${group.wanted}）` : '';
+        parts.push(h('span', { text: `当前：${group.now}${unusable ? '（不可用）' : standIn}` }));
       }
       // The exit is worth naming when it is not simply the member shown.
       if (group.exit && (group.exit !== group.now || failing(group))) {
@@ -256,13 +265,18 @@ export default {
         h('span', { class: 'group-count', text: unusable ? `${usable} 个可用 · ${unusable} 个不可用` : `${usable} 个节点` }),
         h('button', { class: 'btn small', type: 'button', disabled: busy || !usable, text: busy ? '测速中…' : '测速', onClick: () => test(group) }),
       );
-      const el = h('section', { class: `group${failing(group) ? (group.exitByPolicy ? ' degraded' : ' failing') : ''}` }, head);
+      const degraded = group.exitByPolicy || standingIn(group);
+      const el = h('section', { class: `group${failing(group) || degraded ? (degraded ? ' degraded' : ' failing') : ''}` }, head);
       // Why it fails is shown folded or not: a failing group must never look healthy.
       if (failing(group) && group.reason) {
         const text = group.exitByPolicy
           ? `${group.reason}`
           : `${group.reason}。发往这个组的连接会被拒绝${group.type === 'Selector' && usable ? '，可以改选一个能用的成员' : ''}。`;
         el.append(h('div', { class: `group-alert${group.exitByPolicy ? ' warn' : ''}`, text }));
+      } else if (standingIn(group) && group.reason) {
+        // Working, through a member nobody chose: say which, and that it
+        // will not be allowed to end on a direct connection.
+        el.append(h('div', { class: 'group-alert warn', text: `${group.reason}。顶替期间这个组不会走直连：顶替的成员一旦通向直连，连接会被拒绝，直到你重新选择。` }));
       }
       if (isOpen) {
         if (group.type !== 'Selector' && usable) {

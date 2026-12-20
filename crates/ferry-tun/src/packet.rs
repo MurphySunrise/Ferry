@@ -320,6 +320,34 @@ pub fn write_udp_any(
     }
 }
 
+/// ICMPv6 Destination Unreachable.
+pub const ICMPV6_DST_UNREACHABLE: u8 = 1;
+/// Its code "communication with destination administratively prohibited".
+pub const ICMPV6_ADMIN_PROHIBITED: u8 = 1;
+/// No ICMPv6 error may be larger than the minimum IPv6 MTU (RFC 4443 2.4).
+const ICMPV6_ERROR_MAX: usize = 1280;
+
+/// Writes an ICMPv6 Destination Unreachable error with `code` from `src`
+/// to `dst` about the packet `invoking` (as much of it as the size limit
+/// leaves room for), and returns the length of what was written. `buf`
+/// must hold at least 1280 bytes.
+pub fn write_icmp6_unreachable(buf: &mut [u8], src: &Ipv6Addr, dst: &Ipv6Addr, code: u8, invoking: &[u8]) -> usize {
+    const HEAD: usize = IPV6_HEADER + 8;
+    let quoted = invoking.len().min(ICMPV6_ERROR_MAX.min(buf.len()) - HEAD);
+    let len = 8 + quoted;
+    write_ipv6_header(buf, src, dst, PROTO_ICMPV6, len);
+    let msg = &mut buf[IPV6_HEADER..IPV6_HEADER + len];
+    msg[..8].copy_from_slice(&[ICMPV6_DST_UNREACHABLE, code, 0, 0, 0, 0, 0, 0]);
+    msg[8..].copy_from_slice(&invoking[..quoted]);
+    let mut acc = sum(0, &src.octets());
+    acc = sum(acc, &dst.octets());
+    acc += len as u32 + PROTO_ICMPV6 as u32;
+    acc = sum(acc, msg);
+    let checksum = fold(acc);
+    msg[2..4].copy_from_slice(&checksum.to_be_bytes());
+    HEAD + quoted
+}
+
 /// Whether an address can be the destination of a captured flow: unicast,
 /// and not link-local (an IPv6 link-local address means nothing without its
 /// interface, so it cannot be dialled from elsewhere).

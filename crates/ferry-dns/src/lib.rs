@@ -18,9 +18,15 @@
 //!    no others. Entries are tried in configuration order, neighbouring
 //!    domain keys as one group in which the most specific pattern wins (as in
 //!    mihomo; see `policy::PolicyTable`). An entry whose servers are all
-//!    unusable makes the name fail; it is not sent elsewhere.
+//!    unusable makes the name fail; it is not sent elsewhere. An entry whose
+//!    `geosite:` / `rule-set:` key cannot be evaluated (no such set, data
+//!    not loaded) may or may not claim the name: unless every possibility
+//!    leads to the same servers, the name fails too, with the reason, and
+//!    is sent nowhere (`on-policy-unavailable: reject`, the default; see
+//!    [`OnPolicyUnavailable`] for the two other choices).
 //! 2. Otherwise `nameserver`. For A/AAAA questions with `fallback` set: names
-//!    matching `fallback-filter.domain` / `.geosite` go to `fallback` only;
+//!    matching `fallback-filter.domain` / `.geosite` go to `fallback` only
+//!    (and names that may be in a `.geosite` category that cannot be asked);
 //!    all others go to `nameserver` and `fallback` at the same time, and
 //!    `fallback-filter` decides whose answer is used.
 //! 3. A proxy server's name ([`Dns::resolve_proxy_server`]), when
@@ -82,7 +88,7 @@ use tokio::task::JoinHandle;
 pub use cache::CacheStats;
 pub use config::{
     default_fake_ip_filter, CacheConfig, DnsConfig, DnsProblem, DnsReport, FakeIpFilterMode, FallbackFilterConfig,
-    Ipv6Policy, PolicyEntry, RawDnsConfig, RawFallbackFilter,
+    Ipv6Policy, OnPolicyUnavailable, PolicyEntry, RawDnsConfig, RawFallbackFilter,
 };
 pub use hooks::{DnsHooks, DomainSets, GeoIp, UpstreamDialer, UpstreamTarget};
 
@@ -93,7 +99,7 @@ use message::{
     Query, Question, CLASS_IN, RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_SERVFAIL, TYPE_A, TYPE_AAAA,
     TYPE_HTTPS, TYPE_PTR, TYPE_SVCB,
 };
-use policy::{split_key, FallbackFilter, KeyPart, PolicyTable, SetKey};
+use policy::{any_holds, split_key, FallbackFilter, KeyPart, PolicyTable, SetKey, Verdict};
 use upstream::{Net, TlsConfigs, Upstream};
 
 const FAKE_TTL: u32 = 1;
@@ -141,6 +147,40 @@ struct Group {
     servers: Vec<Arc<Upstream>>,
 }
 
+impl Group {
+    /// Whether a question sent to `self` reaches exactly the servers one
+    /// sent to `other` would. (The same entry reached the same way is one
+    /// `Upstream`, whatever list it stands in.)
+    fn same_servers(&self, other: &Group) -> bool {
+        let within = |a: &Group, b: &Group| a.servers.iter().all(|s| b.servers.iter().any(|t| Arc::ptr_eq(s, t)));
+        within(self, other) && within(other, self)
+    }
+}
+
+/// Where a question goes, as far as the policy says.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// The servers of this policy entry.
+    Entry(usize),
+    /// No entry claims the name: `nameserver` (and `fallback`).
+    Default,
+    /// Nowhere: the policy cannot be evaluated.
+    Refused {
+        /// For the caller and the log.
+        why: String,
+        /// The set that could not be asked, as written (`rule-set:name`).
+        set: String,
+    },
+}
+
+/// A [`Route`], and whether it holds whatever the sets that could not be
+/// asked turn out to say. An answer fetched by a route that is only assumed
+/// is not cached.
+struct Routed {
+    to: Route,
+    certain: bool,
+}
+
 /// One resolver: its servers, its policy, its cache.
 struct ResolverSet {
     main: Arc<Group>,
@@ -149,6 +189,8 @@ struct ResolverSet {
     policy: PolicyTable,
     /// The policy entries' servers, by entry number.
     policy_groups: Vec<Arc<Group>>,
+    /// The option the policy was read from, for messages.
+    policy_option: &'static str,
     cache: Mutex<Cache>,
     inflight: Mutex<HashMap<Question, Flight>>,
     coalesced: AtomicU64,
@@ -162,6 +204,45 @@ impl ResolverSet {
             upstream_queries: self.upstream_queries.load(Ordering::Relaxed),
             ..self.cache.lock().unwrap().stats()
         }
+    }
+
+    /// Where `name` goes by this resolver's policy.
+    ///
+    /// When sets that cannot be asked stand before whatever claims the name,
+    /// the name has several possible destinations: the entries of those
+    /// sets, and where it goes if none of them holds it. If all of them are
+    /// the same servers, there is nothing to decide. Otherwise `choice`
+    /// (`on-policy-unavailable`) decides.
+    fn route(&self, name: &str, sets: Option<&dyn DomainSets>, choice: OnPolicyUnavailable) -> Routed {
+        let unknown = match self.policy.lookup(name, sets) {
+            Verdict::Entry(entry) => return Routed { to: Route::Entry(entry), certain: true },
+            Verdict::NoEntry => return Routed { to: Route::Default, certain: true },
+            Verdict::Unknown(unknown) => unknown,
+        };
+        let otherwise = || unknown.otherwise.map_or(Route::Default, Route::Entry);
+        // With fallback servers the default route is more than `nameserver`.
+        let target = match unknown.otherwise {
+            Some(entry) => Some(&self.policy_groups[entry]),
+            None => self.fallback.is_none().then_some(&self.main),
+        };
+        if target.is_some_and(|t| unknown.entries.iter().all(|e| self.policy_groups[*e].same_servers(t))) {
+            return Routed { to: otherwise(), certain: true };
+        }
+        let to = match choice {
+            OnPolicyUnavailable::Reject => {
+                let set = unknown.first.describe();
+                Route::Refused {
+                    why: format!(
+                        "{name}: {} cannot be evaluated, {set} is not available (no such set, or its data is not loaded); the name may belong to it, so it is not sent to any server (on-policy-unavailable: reject)",
+                        self.policy_option
+                    ),
+                    set,
+                }
+            }
+            OnPolicyUnavailable::Policy => Route::Entry(unknown.entries[0]),
+            OnPolicyUnavailable::Skip => otherwise(),
+        };
+        Routed { to, certain: false }
     }
 }
 
@@ -192,15 +273,22 @@ impl FakeFilter {
     }
 
     /// Whether `name` gets a fake address rather than the real answer.
-    fn gets_fake(&self, name: &str, sets: Option<&dyn DomainSets>) -> bool {
+    ///
+    /// When a set of the filter cannot be asked, a name no other entry lists
+    /// may or may not be listed. A fake address sends nothing to any server,
+    /// so that is what such a name gets: in blacklist mode always (it is
+    /// what an unlisted name gets), in whitelist mode unless
+    /// `on-policy-unavailable` is `skip`.
+    fn gets_fake(&self, name: &str, sets: Option<&dyn DomainSets>, choice: OnPolicyUnavailable) -> bool {
         // A name without a dot is a host on the local network.
         if !name.contains('.') {
             return false;
         }
-        let listed = self.domains.matches(name) || self.sets.iter().any(|key| key.contains(sets, name) == Some(true));
-        match self.mode {
-            FakeIpFilterMode::Blacklist => !listed,
-            FakeIpFilterMode::Whitelist => listed,
+        let listed = if self.domains.matches(name) { Some(true) } else { any_holds(&self.sets, sets, name) };
+        match (self.mode, listed) {
+            (FakeIpFilterMode::Blacklist, listed) => listed != Some(true),
+            (FakeIpFilterMode::Whitelist, Some(listed)) => listed,
+            (FakeIpFilterMode::Whitelist, None) => choice != OnPolicyUnavailable::Skip,
         }
     }
 }
@@ -220,6 +308,19 @@ struct Engine {
     prefer_ipv6: bool,
     dual_stack_grace: Duration,
     report: DnsReport,
+    /// `on-policy-unavailable`.
+    on_unavailable: OnPolicyUnavailable,
+    /// The `geosite:` / `rule-set:` keys that decide where a question goes
+    /// (both policies and `fallback-filter.geosite`), each once. Empty for a
+    /// configuration without such keys, which then pays nothing for them.
+    route_sets: Vec<SetKey>,
+    /// [`DomainSets::revision`] as of the answers in the caches.
+    sets_revision: AtomicU64,
+    /// Questions not sent anywhere because a policy could not be evaluated.
+    withheld: AtomicU64,
+    /// The last such question's reason, and the sets already warned about.
+    withheld_last: Mutex<Option<String>>,
+    withheld_warned: Mutex<Vec<String>>,
 }
 
 impl Engine {
@@ -232,6 +333,60 @@ impl Engine {
 
     fn sets(&self) -> impl Iterator<Item = &ResolverSet> {
         std::iter::once(&self.main).chain(self.proxy.as_ref())
+    }
+
+    /// The domain sets' revision now; 0 when no key of the configuration
+    /// asks them (nothing can then change where a question goes).
+    fn sets_now(&self) -> u64 {
+        if self.route_sets.is_empty() {
+            return 0;
+        }
+        self.hooks.domain_sets.as_deref().map_or(0, DomainSets::revision)
+    }
+
+    /// Drops what was learned under other set contents, if the sets changed
+    /// since: the cached answers (they may have come from servers the name
+    /// no longer belongs to) and the table of questions on their way (their
+    /// answers reach whoever already waits, are not cached, and new
+    /// questions do not join them). Called before every look into a cache;
+    /// one comparison when nothing changed.
+    fn follow_sets(&self) {
+        let now = self.sets_now();
+        if self.sets_revision.load(Ordering::Acquire) == now {
+            return;
+        }
+        for set in self.sets() {
+            // Same order as everywhere else: the flight table, then the cache.
+            let mut inflight = set.inflight.lock().unwrap();
+            inflight.clear();
+            set.cache.lock().unwrap().clear();
+        }
+        self.sets_revision.store(now, Ordering::Release);
+        tracing::debug!(revision = now, "the domain sets changed: cached DNS answers dropped, policies are evaluated afresh");
+    }
+
+    /// Where `name` goes in resolver `set`.
+    fn route(&self, set: &ResolverSet, name: &str) -> Routed {
+        set.route(name, self.hooks.domain_sets.as_deref(), self.on_unavailable)
+    }
+
+    /// Whether a policy entry may name servers for `name`: it does, or it
+    /// cannot be told. Only "no entry, for certain" lets a local-only name
+    /// be answered without asking; "cannot tell" goes on to the lookup,
+    /// which then follows `on-policy-unavailable`.
+    fn named(&self, set: &ResolverSet, name: &str) -> bool {
+        self.route(set, name).to != Route::Default
+    }
+
+    /// Counts a question that was not sent, and says so once per set.
+    fn note_withheld(&self, why: &str, set: &str) {
+        self.withheld.fetch_add(1, Ordering::Relaxed);
+        *self.withheld_last.lock().unwrap() = Some(why.to_string());
+        let mut warned = self.withheld_warned.lock().unwrap();
+        if !warned.iter().any(|known| known == set) {
+            tracing::warn!("DNS query withheld: {why} (said once for {set}; the DNS diagnostics count the rest)");
+            warned.push(set.to_string());
+        }
     }
 
     fn build(cfg: &DnsConfig, hooks: DnsHooks) -> io::Result<Engine> {
@@ -270,7 +425,11 @@ impl Engine {
             let servers = plan.servers.iter().filter_map(|s: &ServerPlan| make(&s.spec, s.routed)).collect();
             Arc::new(Group { name: plan.name.clone(), servers })
         };
-        let mut resolver = |main: &GroupPlan, fallback: Option<&GroupPlan>, policies: &[PolicyPlan]| -> ResolverSet {
+        let mut resolver = |main: &GroupPlan,
+                            fallback: Option<&GroupPlan>,
+                            policies: &[PolicyPlan],
+                            policy_option: &'static str|
+         -> ResolverSet {
             let mut policy = PolicyTable::default();
             let mut policy_groups = Vec::with_capacity(policies.len());
             for (entry, plan) in policies.iter().enumerate() {
@@ -285,6 +444,7 @@ impl Engine {
                 filter: FallbackFilter::new(&cfg.fallback_filter),
                 policy,
                 policy_groups,
+                policy_option,
                 cache: Mutex::new(Cache::new(&cfg.cache)),
                 inflight: Mutex::new(HashMap::new()),
                 coalesced: AtomicU64::new(0),
@@ -292,13 +452,13 @@ impl Engine {
             }
         };
 
-        let main = resolver(&plan.main, plan.fallback.as_ref(), &plan.policy);
+        let main = resolver(&plan.main, plan.fallback.as_ref(), &plan.policy, "nameserver-policy");
         if main.main.servers.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "none of the configured nameservers could be set up"));
         }
         let proxy = match &plan.proxy {
             Some((servers, policies)) => {
-                let set = resolver(servers, None, policies);
+                let set = resolver(servers, None, policies, "proxy-server-nameserver-policy");
                 if set.main.servers.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -312,11 +472,31 @@ impl Engine {
         let bootstrap: Vec<Arc<Upstream>> = plan.bootstrap.iter().filter_map(|spec| make(spec, false)).collect();
         let upstreams = known.into_values().collect();
 
+        let mut route_sets: Vec<SetKey> = Vec::new();
+        let policies = std::iter::once(&main).chain(proxy.as_ref()).flat_map(|set| set.policy.set_keys());
+        // Without fallback servers the filter decides nothing.
+        let filter = main.filter.set_keys().filter(|_| main.fallback.is_some());
+        for key in policies.chain(filter) {
+            if !route_sets.contains(key) {
+                route_sets.push(key.clone());
+            }
+        }
+        let sets_revision = match route_sets.is_empty() {
+            true => 0,
+            false => hooks.domain_sets.as_deref().map_or(0, DomainSets::revision),
+        };
+
         Ok(Engine {
             main,
             proxy,
             bootstrap,
             upstreams,
+            on_unavailable: cfg.on_policy_unavailable,
+            route_sets,
+            sets_revision: AtomicU64::new(sets_revision),
+            withheld: AtomicU64::new(0),
+            withheld_last: Mutex::new(None),
+            withheld_warned: Mutex::new(Vec::new()),
             fake: FakeFilter::new(&cfg.fake_ip_filter, cfg.fake_ip_filter_mode),
             ipv6: plan.ipv6,
             prefer_ipv6: cfg.prefer_ipv6,
@@ -341,6 +521,10 @@ pub struct DnsStats {
     pub fake_ipv6: usize,
     /// Times [`Dns::on_network_change`] was called.
     pub network_changes: u64,
+    /// Questions that were not sent to any server because a policy could
+    /// not be evaluated (`on-policy-unavailable: reject`), since the
+    /// configuration was last reloaded.
+    pub withheld: u64,
 }
 
 pub struct Dns {
@@ -554,8 +738,7 @@ impl Dns {
             return Ok((vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], None));
         }
         let engine = self.engine();
-        let sets = engine.hooks.domain_sets.as_deref();
-        if special::never_forwarded(&name) && engine.set(id).policy.lookup(&name, sets).is_none() {
+        if special::never_forwarded(&name) && !engine.named(engine.set(id), &name) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{name} is a local-only name and no nameserver-policy entry names a server for it"),
@@ -585,7 +768,7 @@ impl Dns {
 
         type Addrs = io::Result<Vec<IpAddr>>;
         // (preferred family, the other one)
-        let (first, second): (Addrs, Addrs) = if engine.ipv6 == Ipv6Policy::Disabled {
+        let (first, second): (Addrs, Addrs) = if !engine.ipv6.answers_aaaa() {
             (real(self.lookup(&engine, id, question(TYPE_A), false).await), Ok(Vec::new()))
         } else {
             let (preferred, other) = if engine.prefer_ipv6 { (TYPE_AAAA, TYPE_A) } else { (TYPE_A, TYPE_AAAA) };
@@ -727,13 +910,14 @@ impl Dns {
         if special::is_localhost(name) {
             return Some(match q.qtype {
                 TYPE_A => Local::Addrs(vec![Ipv4Addr::LOCALHOST.into()]),
-                TYPE_AAAA if engine.ipv6 != Ipv6Policy::Disabled => Local::Addrs(vec![Ipv6Addr::LOCALHOST.into()]),
+                TYPE_AAAA if engine.ipv6.answers_aaaa() => Local::Addrs(vec![Ipv6Addr::LOCALHOST.into()]),
                 _ => Local::Empty,
             });
         }
         // A nameserver-policy entry for the name is the configuration saying
-        // where it goes.
-        let named = || engine.main.policy.lookup(name, engine.hooks.domain_sets.as_deref()).is_some();
+        // where it goes. (An entry that may be for the name, behind a set
+        // that cannot be asked, is not "no entry": the lookup decides.)
+        let named = || engine.named(&engine.main, name);
         if let Some(arpa) = special::parse_arpa(name) {
             if self.in_fake_range(arpa.lo) && self.in_fake_range(arpa.hi) {
                 // Only Ferry knows what a fake address stands for.
@@ -800,14 +984,14 @@ impl Dns {
             None => {}
         }
 
-        let fake = engine.fake.gets_fake(&q.name, engine.hooks.domain_sets.as_deref());
+        let fake = engine.fake.gets_fake(&q.name, engine.hooks.domain_sets.as_deref(), engine.on_unavailable);
         match q.qtype {
             TYPE_A if fake => {
                 let ip = self.pool.assign(&q.name);
                 return Some(message::build_response(packet, &query, RCODE_NOERROR, &[ip.into()], FAKE_TTL));
             }
             TYPE_AAAA => match engine.ipv6 {
-                Ipv6Policy::Disabled => return empty(RCODE_NOERROR),
+                Ipv6Policy::Disabled | Ipv6Policy::Block => return empty(RCODE_NOERROR),
                 Ipv6Policy::Proxy if fake => {
                     return match self.pool6.get() {
                         Some(pool) => {
@@ -906,7 +1090,37 @@ impl Dns {
             fake_ipv4: self.pool.len(),
             fake_ipv6: self.pool6.get().map_or(0, FakeIpPool6::len),
             network_changes: self.generation.load(Ordering::SeqCst),
+            withheld: engine.withheld.load(Ordering::Relaxed),
         }
+    }
+
+    /// The `geosite:` / `rule-set:` keys of the configuration in force that
+    /// cannot be evaluated right now (no such set, or its data is not
+    /// loaded): those of both policies, of `fallback-filter.geosite` (with
+    /// fallback servers) and of `fake-ip-filter`, each once. Asked afresh on
+    /// every call, so a rule set that finished loading is gone from the list.
+    pub fn unavailable_sets(&self) -> Vec<String> {
+        let engine = self.engine();
+        let sets = engine.hooks.domain_sets.as_deref();
+        let mut out: Vec<String> = Vec::new();
+        for key in engine.route_sets.iter().chain(&engine.fake.sets) {
+            if key.contains(sets, "probe.invalid").is_none() && !out.contains(&key.describe()) {
+                out.push(key.describe());
+            }
+        }
+        out
+    }
+
+    /// Why the last question that was withheld was not sent (see
+    /// [`DnsStats::withheld`]); `None` when there was none since the
+    /// configuration was last reloaded.
+    pub fn last_withheld(&self) -> Option<String> {
+        self.engine().withheld_last.lock().unwrap().clone()
+    }
+
+    /// `on-policy-unavailable` of the configuration in force.
+    pub fn on_policy_unavailable(&self) -> OnPolicyUnavailable {
+        self.engine().on_unavailable
     }
 
     /// The raw upstream response for a question, from the cache when fresh.
@@ -918,6 +1132,9 @@ impl Dns {
     /// exchange; joining one, or a cache hit, needs none.
     async fn lookup(&self, engine: &Arc<Engine>, id: ResolverId, q: Question, limited: bool) -> io::Result<Answer> {
         let set = engine.set(id);
+        // An answer cached while the sets said otherwise may have come from
+        // servers the name does not belong to any more.
+        engine.follow_sets();
         let hit = set.cache.lock().unwrap().get(&q, self.now());
         match hit {
             Lookup::Fresh { response, remaining } => return Ok(Answer { response, remaining: Some(remaining) }),
@@ -1006,32 +1223,60 @@ impl Dns {
         let set = engine.set(id);
         let query = message::build_query(rand::random(), q)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid name: {}", q.name)))?;
+        // The revision first, then the route: an answer is only cached if
+        // the sets still are what the route was decided from.
+        let revision = engine.sets_now();
+        let routed = engine.route(set, &q.name);
+        if let Route::Refused { why, set } = &routed.to {
+            engine.note_withheld(why, set);
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why.clone()));
+        }
         set.upstream_queries.fetch_add(1, Ordering::Relaxed);
-        let raw = self.exchange(engine, set, q, &query).await?;
+        let (raw, certain) = self.exchange(engine, set, q, &query, routed).await?;
         let parsed = message::parse_response(&raw)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed DNS response"))?;
         let response: Arc<[u8]> = Arc::from(raw);
         let cacheable = parsed.rcode == RCODE_NOERROR || parsed.rcode == RCODE_NXDOMAIN;
         // An answer that was asked for on the previous network is delivered
-        // but not remembered.
-        if cacheable && self.generation.load(Ordering::SeqCst) == generation {
-            set.cache.lock().unwrap().put(q.clone(), response.clone(), &parsed, self.now());
+        // but not remembered. Neither is one whose servers were picked on an
+        // assumption about a set that could not be asked, nor one fetched
+        // while the sets changed: the next question is routed afresh.
+        if cacheable && certain && self.generation.load(Ordering::SeqCst) == generation {
+            let mut cache = set.cache.lock().unwrap();
+            if engine.sets_now() == revision {
+                cache.put(q.clone(), response.clone(), &parsed, self.now());
+            }
         }
         Ok(response)
     }
 
-    /// Picks the servers for a question and asks them.
-    async fn exchange(&self, engine: &Engine, set: &ResolverSet, q: &Question, query: &[u8]) -> io::Result<Vec<u8>> {
-        let sets = engine.hooks.domain_sets.as_deref();
-        if let Some(entry) = set.policy.lookup(&q.name, sets) {
-            return ask(engine, &set.policy_groups[entry], query).await;
+    /// Asks the servers `routed` names for a question. Returns the answer
+    /// and whether the choice of servers is certain (see [`Routed`]).
+    async fn exchange(
+        &self,
+        engine: &Engine,
+        set: &ResolverSet,
+        q: &Question,
+        query: &[u8],
+        routed: Routed,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let certain = routed.certain;
+        match routed.to {
+            Route::Entry(entry) => return Ok((ask(engine, &set.policy_groups[entry], query).await?, certain)),
+            Route::Refused { why, .. } => return Err(io::Error::new(io::ErrorKind::PermissionDenied, why)),
+            Route::Default => {}
         }
         let wants_address = q.qclass == CLASS_IN && matches!(q.qtype, TYPE_A | TYPE_AAAA);
         let Some(fallback) = set.fallback.as_ref().filter(|_| wants_address) else {
-            return ask(engine, &set.main, query).await;
+            return Ok((ask(engine, &set.main, query).await?, certain));
         };
-        if set.filter.only_fallback(&q.name, sets) {
-            return ask(engine, fallback, query).await;
+        // A name that may be in a category that cannot be asked goes to the
+        // fallback servers only, like one that is in it: they are asked in
+        // either case, the main servers only for names outside the category.
+        let only_fallback = set.filter.only_fallback(&q.name, engine.hooks.domain_sets.as_deref());
+        let certain = certain && only_fallback.is_some();
+        if only_fallback.unwrap_or(engine.on_unavailable != OnPolicyUnavailable::Skip) {
+            return Ok((ask(engine, fallback, query).await?, certain));
         }
         // Both at once, as mihomo does: when the main answer turns out to be
         // unusable, the fallback answer is already on its way. (The fallback
@@ -1052,13 +1297,14 @@ impl Dns {
             let addrs = addrs_of(response);
             let geoip = engine.hooks.geoip.as_deref();
             if !addrs.is_empty() && !addrs.iter().any(|ip| set.filter.suspicious(*ip, geoip)) {
-                return main;
+                return main.map(|response| (response, certain));
             }
         }
         match other_done {
             Some(answer) => answer,
             None => other.await,
         }
+        .map(|response| (response, certain))
     }
 
     #[cfg(test)]

@@ -191,6 +191,8 @@ pub struct Dispatcher {
     /// The IPv6 policy is `direct`: TUN connections to real (not fake) IPv6
     /// addresses go out directly instead of by the rules.
     ipv6_direct: AtomicBool,
+    /// The IPv6 policy `block`: see [`Dispatcher::set_ipv6_block`].
+    ipv6_block: AtomicBool,
 }
 
 /// Where a connection Ferry opens for itself goes (a DNS query that
@@ -253,6 +255,7 @@ impl Dispatcher {
             refused: AtomicU64::new(0),
             udp_reidentify_ms: AtomicU64::new(UDP_REIDENTIFY_EVERY.as_millis() as u64),
             ipv6_direct: AtomicBool::new(false),
+            ipv6_block: AtomicBool::new(false),
         }
     }
 
@@ -260,6 +263,22 @@ impl Dispatcher {
     /// (the IPv6 policy `direct`) or by the rules like IPv4 (`proxy`).
     pub fn set_ipv6_direct(&self, direct: bool) {
         self.ipv6_direct.store(direct, Ordering::Relaxed);
+    }
+
+    /// Sets whether IPv6 destinations are refused (the IPv6 policy `block`):
+    /// a connection or a UDP packet to an IPv6 address is then refused
+    /// before anything is dialled, whichever entry it came through (the
+    /// mixed port, a listener, TUN, Ferry's own connections), in every
+    /// mode and whatever the rules or a listener's proxy say. IPv4-mapped
+    /// addresses are IPv4 and are not affected.
+    pub fn set_ipv6_block(&self, block: bool) {
+        self.ipv6_block.store(block, Ordering::Relaxed);
+    }
+
+    /// Whether IPv6 destinations are being refused; see
+    /// [`set_ipv6_block`](Self::set_ipv6_block).
+    pub fn ipv6_block(&self) -> bool {
+        self.ipv6_block.load(Ordering::Relaxed)
     }
 
     /// Routes a connection Ferry itself opens, exactly as one from an
@@ -360,6 +379,19 @@ impl Dispatcher {
                 decided: Some((kind.to_string(), payload.to_string(), name.to_string())),
             }),
         };
+        // The IPv6 policy `block` comes before everything else that could
+        // send the connection somewhere.
+        if self.ipv6_block.load(Ordering::Relaxed) {
+            if let Host::Ip(IpAddr::V6(ip)) = session.target.host {
+                if ip.to_ipv4_mapped().is_none() {
+                    return Decision::Refuse(Refusal {
+                        reason: "IPv6 已设为阻止（dns.ipv6-policy: block），不连接 IPv6 地址".to_string(),
+                        rule: Some("IPv6 → block".to_string()),
+                        decided: Some(("IPv6".to_string(), "block".to_string(), "REJECT".to_string())),
+                    });
+                }
+            }
+        }
         // A listener with its own proxy sends everything there, in every
         // mode and past every rule; if that proxy cannot carry it, nothing
         // else does.
@@ -398,9 +430,9 @@ impl Dispatcher {
             process_path: process_path.as_deref(),
             process_origin: process_origin.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
         };
-        let mut hit = rt.rules.find(&input);
+        let mut hit = rt.rules.lookup(&input);
         if let (None, Some(name)) = (input.ip, input.domain) {
-            if rt.rules.wants_ip(hit) {
+            if rt.rules.wants_ip(hit.rule()) {
                 let resolver = self.names.load().resolver.clone();
                 match tokio::time::timeout(RESOLVE_TIMEOUT, resolver.resolve(name)).await {
                     Ok(Ok(ips)) if !ips.is_empty() => {
@@ -408,17 +440,34 @@ impl Dispatcher {
                         session.resolved_ip = Some(ip);
                         input.ip = Some(ip);
                         input.ip_lazy = true;
-                        hit = rt.rules.find(&input);
+                        hit = rt.rules.lookup(&input);
                     }
                     _ => debug!("规则匹配时解析 {name} 失败，跳过需要 IP 的规则"),
                 }
             }
         }
 
-        match hit {
+        match hit.rule() {
             Some(index) => {
                 let rule = rt.rules.rule(index);
-                to(&rule.target, &rule.kind, &rule.payload)
+                let decision = to(&rule.target, &rule.kind, &rule.payload);
+                // About to leave by DIRECT, as routed just now (by the rule
+                // itself, a group's selection or a failure policy). If a
+                // rule before this one could not be evaluated (its rule set
+                // is not loaded, the line cannot be read) and names a
+                // policy that would not send the connection out by DIRECT
+                // as things stand, the connection may have been meant for
+                // that policy: it is refused instead. Asked here, per
+                // connection, because selections, test results and failure
+                // policies change while the configuration runs.
+                let direct = matches!(&decision, Decision::Go(route) if route.node.outbound.kind() == "Direct");
+                match direct.then(|| hit.hold(&|policy| rt.registry.only_direct(policy))).flatten() {
+                    Some(held) => {
+                        let stand_in = rt.rules.rule(held);
+                        to(&stand_in.target, &stand_in.kind, &stand_in.payload)
+                    }
+                    None => decision,
+                }
             }
             // Nothing speaks for this connection. Without a profile the core
             // is a pass-through; with one, a connection the profile says

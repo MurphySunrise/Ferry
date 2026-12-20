@@ -16,6 +16,8 @@ use super::*;
 
 const TYPE_TXT: u16 = 16;
 
+mod policy_unknown;
+
 // ---- Fake upstreams -------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -332,16 +334,25 @@ async fn policy_sends_each_name_to_its_entry_only() {
     assert_eq!(a.names(), vec!["x.special.cn", "y.special.cn"]);
     assert_eq!(main.total(), 1);
 
-    // Without the domain-set hook the set keys match nothing (and say so).
+    // Without the domain-set hook the set keys cannot be asked (and say so).
+    // This used to assert that bar.cn then goes to `nameserver`: "cannot be
+    // asked" counted as "not in the set", which sent a name the entry was
+    // written for to the ordinary servers (P5 item 05). Now the name is not
+    // sent anywhere unless `on-policy-unavailable: skip` asks for the old
+    // behaviour, which is then exactly what it was.
     let cfg = DnsConfig {
         nameservers: vec![main.udp()],
         nameserver_policy: vec![PolicyEntry::new("geosite:cn", &[&c.udp()])],
         ..base()
     };
     assert!(cfg.validate(&DnsHooks::default()).has("domain-set-unsupported"));
-    let dns = Dns::new(cfg).unwrap();
+    let dns = Dns::new(cfg.clone()).unwrap();
+    assert!(dns.resolve("bar.cn").await.is_err());
+    assert_eq!(main.names(), vec!["other.test"]);
+    let dns = Dns::new(DnsConfig { on_policy_unavailable: OnPolicyUnavailable::Skip, ..cfg }).unwrap();
     dns.resolve("bar.cn").await.unwrap();
     assert_eq!(main.names(), vec!["other.test", "bar.cn"]);
+    assert_eq!(c.names(), vec!["foo.cn", "www.late.cn"], "the entry's server saw nothing of it");
 }
 
 #[tokio::test]

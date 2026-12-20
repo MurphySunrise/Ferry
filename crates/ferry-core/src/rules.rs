@@ -70,22 +70,36 @@
 //! download fallback that goes through the proxy. So matching is
 //! three-valued: such a condition is *pending*, `AND`/`OR`/`NOT` combine
 //! pending in the obvious way, and a pending rule is passed over, with this
-//! one exception: when the rule that finally decides a connection leads to
-//! DIRECT (its policy is DIRECT or a group that may end on DIRECT: a member
-//! path or a direct failure policy, as the loader works out), and a pending
-//! rule before it leads elsewhere, the connection is refused instead, with
-//! the reason. Connections a pending rule would only have sent to a proxy
-//! or refused anyway are not affected. There is no waiting: the loader
+//! one exception: when the connection, by the rule that finally decides
+//! it, leaves by DIRECT, and a pending rule before that one would have
+//! sent it anywhere else, the connection is refused instead, with the
+//! reason. Connections a pending rule would only have sent to a proxy or
+//! refused anyway are not affected. There is no waiting: the loader
 //! downloads missing rule sets before a configuration is swapped in (see
 //! `providers::prefetch`), so this only applies when that download failed.
+//!
+//! Both halves of that exception are about what the policies do *now*, and
+//! neither is the engine's to know: a group that lists DIRECT is on DIRECT
+//! or not as the user selects, as its members pass or fail their tests, as
+//! its failure policy is set. So nothing about it is worked out when the
+//! profile is loaded. [`RuleEngine::lookup`] returns the rule that decides
+//! together with the pending rules it passed ([`Found`]); the router
+//! routes the connection, and only when it actually leaves by DIRECT asks
+//! [`Found::hold`], which asks the router about each pending rule's policy:
+//! does a connection sent there now leave by DIRECT, whatever member is
+//! picked? If not for any of them, the refusal takes the decision's place.
+//! "The group has a DIRECT member" or "may fall back to DIRECT" is not
+//! "leaves by DIRECT": while such a group is on a proxy or on REJECT, the
+//! pending rule naming it stands for a proxy or a refusal.
 //!
 //! A line of the main list that cannot be understood at all (an unknown
 //! rule type, a payload that does not parse, a RULE-SET or a SUB-RULE list
 //! that does not exist) is left out, but where it stood is remembered with
 //! the policy it names: it is pending for good. A connection that a later
-//! rule would send DIRECT is refused when such a line before it names a
-//! policy that does not lead to DIRECT (or names a SUB-RULE list), for the
-//! same reason as above; mihomo refuses such a profile as a whole. A line
+//! rule sends out by DIRECT is refused when such a line before it names a
+//! policy that does not lead only to DIRECT right now (or names a SUB-RULE
+//! list), in the same way as above; mihomo refuses such a profile as a
+//! whole. A line
 //! without a policy says nothing about where it meant to send anything and
 //! is left out as before. An unreadable line inside a sub-rule list (a
 //! circle between lists included) stays in its list as a rule that is
@@ -93,7 +107,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
@@ -460,6 +474,9 @@ pub struct RuleSet {
     /// Content has been loaded at least once. Until then the set is
     /// pending: see the module documentation.
     ready: AtomicBool,
+    /// How many times content was stored. The DNS layer drops its cached
+    /// answers when this moves (P5 item 05, see `dns::Sets`).
+    revision: AtomicU64,
 }
 
 impl RuleSet {
@@ -469,6 +486,7 @@ impl RuleSet {
             behavior: behavior.to_ascii_lowercase(),
             data: ArcSwap::from_pointee(RuleSetData::default()),
             ready: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
         }
     }
 
@@ -480,9 +498,16 @@ impl RuleSet {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// Different after every (re)load of the content.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     fn store(&self, data: RuleSetData) {
         self.data.store(Arc::new(data));
         self.ready.store(true, Ordering::Release);
+        // Last: whoever sees the new number also sees the new content.
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     /// Replaces the contents from the provider's payload lines.
@@ -1080,8 +1105,6 @@ pub struct RuleEngine {
     first_resolve: u32,
     /// Whether any rule asks which program opened the connection.
     uses_process: bool,
-    /// Policies, besides DIRECT, that may end in a direct connection.
-    direct_like: HashSet<String>,
     /// Unreadable lines of the main list: (number of the rule that follows
     /// them, the policy they name, the refusal that stands in for them).
     blind: Vec<(u32, Arc<str>, u32)>,
@@ -1232,9 +1255,72 @@ impl Compiler<'_, '_> {
     }
 }
 
-/// Where a lookup is: the first pending rule that leads elsewhere than DIRECT.
+/// What a lookup passed on its way: the pending rules, in order. Empty
+/// (and never allocated) unless rule data is missing.
+#[derive(Default)]
 struct Scan {
-    uncertain: u32,
+    pending: Vec<u32>,
+}
+
+/// What [`RuleEngine::lookup`] found: the rule that decides, and what was
+/// in doubt before it.
+pub struct Found<'e> {
+    engine: &'e RuleEngine,
+    rule: Option<u32>,
+    pending: Vec<u32>,
+}
+
+impl<'e> Found<'e> {
+    /// What the router does with it, for tests: `only_direct` answers both
+    /// for the deciding rule's policy and for the ones in doubt.
+    #[cfg(test)]
+    fn settled(&self, only_direct: &dyn Fn(&str) -> bool) -> Option<usize> {
+        let rule = self.rule()?;
+        let held = if only_direct(&self.engine.rules[rule].target) { self.hold(only_direct) } else { None };
+        held.or(Some(rule))
+    }
+
+    /// Number of the rule that decides the connection: the first matching
+    /// rule, or the sub-rule a matching SUB-RULE leads to.
+    pub fn rule(&self) -> Option<usize> {
+        self.rule.map(|r| r as usize)
+    }
+
+    /// For a connection that, by [`rule`], leaves by DIRECT: the refusal
+    /// that takes its place when a pending rule or an unreadable line
+    /// before the deciding rule would have sent it elsewhere (see the
+    /// module documentation). `only_direct` says whether a connection sent
+    /// to a policy right now leaves by DIRECT whatever happens; it is asked
+    /// once per policy, and not at all when nothing was in doubt.
+    ///
+    /// The caller decides whether the connection leaves by DIRECT, from
+    /// where it was actually routed, and calls this only then.
+    ///
+    /// [`rule`]: Found::rule
+    pub fn hold(&self, only_direct: &dyn Fn(&str) -> bool) -> Option<usize> {
+        let engine = self.engine;
+        let decided = &engine.rules[self.rule? as usize];
+        if self.pending.is_empty() && engine.blind.is_empty() {
+            return None;
+        }
+        let mut asked: Vec<(&'e str, bool)> = Vec::new();
+        let mut direct = |policy: &'e str| match asked.iter().find(|(name, _)| *name == policy) {
+            Some((_, answer)) => *answer,
+            None => {
+                let answer = only_direct(policy);
+                asked.push((policy, answer));
+                answer
+            }
+        };
+        for &i in &self.pending {
+            let hold = engine.rules[i as usize].hold;
+            if hold != NONE && engine.leads_elsewhere(i, &mut direct) {
+                return Some(hold as usize);
+            }
+        }
+        // An unreadable line before it that might have sent it elsewhere.
+        engine.blind.iter().find(|(pos, target, _)| *pos <= decided.pos && !direct(target)).map(|&(_, _, hold)| hold as usize)
+    }
 }
 
 impl RuleEngine {
@@ -1423,20 +1509,20 @@ impl RuleEngine {
         rule.sub.map(|l| self.sub_lists[l].iter().map(|&r| &self.rules[r as usize]).collect()).unwrap_or_default()
     }
 
-    /// Any rule [`find`] returned: one of [`rules`], a rule of a sub-rule
+    /// Any rule a [`Found`] names: one of [`rules`], a rule of a sub-rule
     /// list, or a refusal standing in for a pending rule (its target is
-    /// [`HOLD_TARGET`], its kind and payload those of the pending rule).
+    /// [`HOLD_TARGET`] or [`UNREADABLE_TARGET`], its kind and payload those
+    /// of the pending rule).
     ///
-    /// [`find`]: RuleEngine::find
     /// [`rules`]: RuleEngine::rules
     pub fn rule(&self, index: usize) -> &Rule {
         &self.rules[index]
     }
 
     /// True when some rule looks at the program behind a connection, so the
-    /// caller should find it out before calling [`find`].
+    /// caller should find it out before calling [`lookup`].
     ///
-    /// [`find`]: RuleEngine::find
+    /// [`lookup`]: RuleEngine::lookup
     pub fn uses_process(&self) -> bool {
         self.uses_process
     }
@@ -1462,31 +1548,20 @@ impl RuleEngine {
         t
     }
 
-    /// Tells the engine which policies, besides DIRECT, may end in a direct
-    /// connection; for the pending-rule refusal.
-    pub fn set_direct_like(&mut self, direct: impl Fn(&str) -> bool) {
-        let blind = self.blind.iter().map(|(_, t, _)| &**t);
-        let names: Vec<String> = self.targets().into_iter().chain(blind).filter(|t| direct(t)).map(str::to_string).collect();
-        self.direct_like = names.into_iter().collect();
-    }
-
-    fn is_direct_like(&self, target: &str) -> bool {
-        target == "DIRECT" || self.direct_like.contains(target)
-    }
-
-    /// Whether rule `i` may send a connection somewhere other than DIRECT.
-    fn leads_elsewhere(&self, i: u32) -> bool {
+    /// Whether rule `i` may send a connection somewhere other than DIRECT,
+    /// as the policies stand now.
+    fn leads_elsewhere<'e>(&'e self, i: u32, direct: &mut dyn FnMut(&'e str) -> bool) -> bool {
         let rule = &self.rules[i as usize];
         match rule.sub {
-            None => !self.is_direct_like(&rule.target),
-            Some(list) => self.sub_lists[list].iter().any(|&r| self.leads_elsewhere(r)),
+            None => !direct(&rule.target),
+            Some(list) => self.sub_lists[list].iter().any(|&r| self.leads_elsewhere(r, direct)),
         }
     }
 
     /// True when a rule before `best` needs the destination IP, so the caller
-    /// should resolve the domain and call [`find`] again with `ip_lazy`.
+    /// should resolve the domain and call [`lookup`] again with `ip_lazy`.
     ///
-    /// [`find`]: RuleEngine::find
+    /// [`lookup`]: RuleEngine::lookup
     pub fn wants_ip(&self, best: Option<usize>) -> bool {
         match best.and_then(|b| self.rules.get(b)) {
             Some(rule) => self.first_resolve < rule.pos || rule.ip_before,
@@ -1505,39 +1580,16 @@ impl RuleEngine {
                 Some(list) => self.sub_lists[list].iter().find_map(|&r| self.eval_rule(r, pos, input, scan)),
             },
             Tri::Pending => {
-                if scan.uncertain == NONE && self.leads_elsewhere(i) {
-                    scan.uncertain = i;
-                }
+                scan.pending.push(i);
                 None
             }
             Tri::No | Tri::Undecided | Tri::NeedIp => None,
         }
     }
 
-    /// The decision, with the pending-rule refusal applied.
-    fn decide(&self, decided: Option<u32>, scan: &Scan) -> Option<usize> {
-        let decided = decided?;
-        let rule = &self.rules[decided as usize];
-        if !self.is_direct_like(&rule.target) {
-            return Some(decided as usize);
-        }
-        if scan.uncertain != NONE {
-            let hold = self.rules[scan.uncertain as usize].hold;
-            if hold != NONE {
-                return Some(hold as usize);
-            }
-        }
-        // An unreadable line before it that might have sent it elsewhere.
-        if let Some(&(_, _, hold)) = self.blind.iter().find(|(pos, target, _)| *pos <= rule.pos && !self.is_direct_like(target)) {
-            return Some(hold as usize);
-        }
-        Some(decided as usize)
-    }
-
-    /// Number of the rule that decides the connection: the first matching
-    /// rule (or the sub-rule a matching SUB-RULE leads to), or a refusal in
-    /// place of a pending rule (see the module documentation).
-    pub fn find(&self, input: &MatchInput<'_>) -> Option<usize> {
+    /// The rule that decides the connection, with the pending rules passed
+    /// on the way to it (see [`Found`] and the module documentation).
+    pub fn lookup(&self, input: &MatchInput<'_>) -> Found<'_> {
         let mut best = NONE;
         let mut candidates: Vec<u32> = Vec::new();
 
@@ -1586,7 +1638,7 @@ impl RuleEngine {
             candidates.sort_unstable();
             candidates.dedup();
         }
-        let mut scan = Scan { uncertain: NONE };
+        let mut scan = Scan::default();
         let mut decided = (best != NONE).then_some(best);
         // The slow list and the gated candidates, merged in rule order, up
         // to the best indexed hit.
@@ -1615,15 +1667,28 @@ impl RuleEngine {
                 break;
             }
         }
-        self.decide(decided, &scan)
+        Found { engine: self, rule: decided, pending: scan.pending }
     }
 
     /// Reference implementation for tests: every rule in order, no index.
     #[cfg(test)]
-    fn linear(&self, input: &MatchInput<'_>) -> Option<usize> {
-        let mut scan = Scan { uncertain: NONE };
+    fn lookup_linear(&self, input: &MatchInput<'_>) -> Found<'_> {
+        let mut scan = Scan::default();
         let decided = (0..self.main as u32).find_map(|i| self.eval_rule(i, i, input, &mut scan));
-        self.decide(decided, &scan)
+        Found { engine: self, rule: decided, pending: scan.pending }
+    }
+
+    /// For tests that have no groups: the decision as the router would take
+    /// it when the only policy that leaves by DIRECT is the one named
+    /// DIRECT.
+    #[cfg(test)]
+    fn find(&self, input: &MatchInput<'_>) -> Option<usize> {
+        self.lookup(input).settled(&|policy| policy == "DIRECT")
+    }
+
+    #[cfg(test)]
+    fn linear(&self, input: &MatchInput<'_>) -> Option<usize> {
+        self.lookup_linear(input).settled(&|policy| policy == "DIRECT")
     }
 }
 

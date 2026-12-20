@@ -453,6 +453,20 @@ impl PolicySource {
     }
 }
 
+/// The member a group is on.
+struct Selected {
+    name: String,
+    /// False when the group was left on a name that is not one of its
+    /// members ([`Group::hold_on_unusable`]). Such a name is never routed
+    /// through, whatever else in the profile answers to it.
+    member: bool,
+    /// Set while a selector is not on the member that was asked for (the
+    /// saved choice, or the member the profile lists first): that member,
+    /// and why it is not in use. Nobody chose what the group is on instead,
+    /// so it must not end on DIRECT; see [`Registry::route`].
+    wanted: Option<(String, String)>,
+}
+
 pub struct Group {
     pub name: String,
     pub kind: GroupKind,
@@ -465,7 +479,7 @@ pub struct Group {
     pub url: String,
     pub interval: u64,
     pub tolerance: u16,
-    selected: Mutex<String>,
+    selected: Mutex<Selected>,
     round_robin: AtomicUsize,
     on_failure: AtomicU8,
     policy_source: AtomicU8,
@@ -482,7 +496,7 @@ impl Group {
             url: DEFAULT_TEST_URL.to_string(),
             interval: 300,
             tolerance: 50,
-            selected: Mutex::new(first),
+            selected: Mutex::new(Selected { name: first, member: true, wanted: None }),
             round_robin: AtomicUsize::new(0),
             on_failure: AtomicU8::new(OnFailure::Reject as u8),
             policy_source: AtomicU8::new(PolicySource::Default as u8),
@@ -491,34 +505,73 @@ impl Group {
 
     /// The member shown as current.
     pub fn now(&self) -> String {
-        self.selected.lock().clone()
+        self.selected.lock().name.clone()
     }
 
-    /// Sets the current member. Fails if `member` is not in the group.
+    /// The user's choice of a member. Fails if `member` is not in the group.
     pub fn select(&self, member: &str) -> bool {
         if !self.members.iter().any(|m| m == member) {
             return false;
         }
-        *self.selected.lock() = member.to_string();
+        *self.selected.lock() = Selected { name: member.to_string(), member: true, wanted: None };
         true
     }
 
-    /// Puts an automatic group back on the member it was on before a
-    /// reload, if that is still a member.
+    /// Puts a group back on the member it was on before a reload, if that
+    /// is still a member. Unlike [`select`] this is nobody's choice: what
+    /// [`fall_back_from`] recorded stays.
+    ///
+    /// [`select`]: Group::select
+    /// [`fall_back_from`]: Group::fall_back_from
     pub fn restore_now(&self, member: &str) -> bool {
         if !self.members.iter().any(|m| m == member) {
             return false;
         }
-        *self.selected.lock() = member.to_string();
+        let mut selected = self.selected.lock();
+        selected.name = member.to_string();
+        selected.member = true;
         true
     }
 
-    /// Leaves a selector on a member that cannot be used, so that it refuses
-    /// until the user picks another. For the loader, when the member the
-    /// profile lists first is unusable and the only thing left to slide to
-    /// would be DIRECT: going direct has to be somebody's choice.
+    /// Leaves a selector on a name that is not one of its members, so that
+    /// it refuses until the user picks another. For the loader, when the
+    /// member that was asked for is unusable and the only thing left to
+    /// slide to would be DIRECT: going direct has to be somebody's choice.
+    /// The name is shown, never routed through, even when a node or group
+    /// of the profile answers to it.
     pub fn hold_on_unusable(&self, member: &str) {
-        *self.selected.lock() = member.to_string();
+        let mut selected = self.selected.lock();
+        selected.name = member.to_string();
+        selected.member = false;
+    }
+
+    /// Records that the group is not on the member that was asked for
+    /// (`wanted`: the saved choice, or the member the profile lists first)
+    /// and why. Until the user chooses, whatever the group is on instead
+    /// carries connections only as long as it does not end on DIRECT.
+    pub fn fall_back_from(&self, wanted: &str, reason: &str) {
+        self.selected.lock().wanted = Some((wanted.to_string(), reason.to_string()));
+    }
+
+    /// The member that was asked for and is not in use, with the reason.
+    pub fn wanted(&self) -> Option<(String, String)> {
+        self.selected.lock().wanted.clone()
+    }
+
+    /// The member to route through and, when it stands in for another, the
+    /// one that was asked for; `Err` with the name the group is held on.
+    fn current(&self) -> Result<(String, Option<(String, String)>), String> {
+        let selected = self.selected.lock();
+        match selected.member {
+            true => Ok((selected.name.clone(), selected.wanted.clone())),
+            false => Err(selected.name.clone()),
+        }
+    }
+
+    fn set_now(&self, member: &str) {
+        let mut selected = self.selected.lock();
+        selected.name = member.to_string();
+        selected.member = true;
     }
 
     pub fn on_failure(&self) -> OnFailure {
@@ -556,6 +609,10 @@ pub enum FailureKind {
     AllDead,
     /// A group whose current member leads nowhere.
     Member,
+    /// A selector that waits for the user to choose: the member that was
+    /// asked for (the saved choice, or the profile's first) cannot be used,
+    /// and what is left would send the connection out directly.
+    Choice,
     /// Groups nested too deep (a reference cycle the loader did not remove).
     Loop,
 }
@@ -568,6 +625,7 @@ impl FailureKind {
             FailureKind::Empty => "empty",
             FailureKind::AllDead => "all-dead",
             FailureKind::Member => "member-failed",
+            FailureKind::Choice => "needs-choice",
             FailureKind::Loop => "loop",
         }
     }
@@ -604,6 +662,38 @@ pub struct GroupStatus {
     pub by_policy: bool,
     /// The member in use.
     pub now: String,
+    /// The member that was asked for and is not in use (the saved choice
+    /// that is gone, the profile's first member that is unusable), with
+    /// the reason. With `state` `ok` the group is standing in for it with
+    /// `now`; with `needs-choice` it waits for the user.
+    pub wanted: Option<(String, String)>,
+}
+
+/// What can become of a connection sent to a policy, as bit flags.
+mod exits {
+    use super::Node;
+
+    /// Leaves through a direct outbound that is not known to be dead.
+    pub const DIRECT: u8 = 1;
+    /// Leaves through any other node that is not known to be dead.
+    pub const OTHER: u8 = 2;
+    /// The same two for a node whose last test failed: a selector still
+    /// uses it, an automatic group passes it over.
+    pub const DEAD_DIRECT: u8 = 4;
+    pub const DEAD_OTHER: u8 = 8;
+    /// Is refused.
+    pub const FAIL: u8 = 16;
+    pub const ALIVE: u8 = DIRECT | OTHER;
+    pub const ANYTHING: u8 = 31;
+
+    pub fn of(node: &Node) -> u8 {
+        match (node.outbound.kind() == "Direct", node.last_delay() == Some(0)) {
+            (true, false) => DIRECT,
+            (true, true) => DEAD_DIRECT,
+            (false, false) => OTHER,
+            (false, true) => DEAD_OTHER,
+        }
+    }
 }
 
 /// Groups may nest; this bounds how deep a lookup follows them.
@@ -663,27 +753,93 @@ impl Registry {
         self.providers.iter().find(|p| p.name == name)
     }
 
-    /// Whether a connection sent to `name` may end on DIRECT: it is DIRECT,
-    /// or a group with a way to DIRECT through its members or by its
-    /// failure policy as it is set now.
-    pub fn may_go_direct(&self, name: &str) -> bool {
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![name.to_string()];
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n.clone()) {
-                continue;
-            }
-            if self.nodes.get(&n).is_some_and(|node| node.outbound.kind() == "Direct") {
-                return true;
-            }
-            if let Some(group) = self.groups.get(&n) {
-                if group.on_failure() == OnFailure::Direct {
-                    return true;
+    /// Whether a connection sent to `name` right now leaves by DIRECT
+    /// whatever happens: every member the groups on the way can pick as
+    /// things stand (selections, test results, failure policies) ends on a
+    /// direct outbound. False as soon as it could be refused or leave
+    /// through anything else. Nothing is changed by asking (a
+    /// load-balancing group is not moved on).
+    ///
+    /// This is about now. "Has a DIRECT member" or "may fall back to
+    /// DIRECT" answers a different question; see `rules`, which asks this
+    /// for the policy of a rule it could not evaluate.
+    pub fn only_direct(&self, name: &str) -> bool {
+        let mut budget = 4096u32;
+        let exits = self.exits(name, 0, &mut budget);
+        exits != 0 && exits & !(exits::DIRECT | exits::DEAD_DIRECT) == 0
+    }
+
+    /// Every outcome [`walk`] can have for `name` right now, as a set of
+    /// [`exits`] flags. It follows `walk` and `choose` step by step without
+    /// picking: where they take one member of several, this takes them all.
+    ///
+    /// [`walk`]: Registry::walk
+    fn exits(&self, name: &str, depth: usize, budget: &mut u32) -> u8 {
+        // Groups nested in a way that makes this expensive: say "anything".
+        if *budget == 0 {
+            return exits::ANYTHING;
+        }
+        *budget -= 1;
+        if let Some(node) = self.nodes.get(name) {
+            return exits::of(node);
+        }
+        let Some(group) = self.groups.get(name) else { return exits::FAIL };
+        if depth >= MAX_DEPTH {
+            return exits::FAIL;
+        }
+        let mut set = match group.kind {
+            GroupKind::Selector if group.members.is_empty() => exits::FAIL,
+            GroupKind::Selector => match group.current() {
+                Err(_) => exits::FAIL,
+                Ok((member, wanted)) => {
+                    let mut inner = self.exits(&member, depth + 1, budget);
+                    // Standing in for the member that was asked for: not
+                    // by a direct connection.
+                    if wanted.is_some() && inner & (exits::DIRECT | exits::DEAD_DIRECT) != 0 {
+                        inner = inner & !(exits::DIRECT | exits::DEAD_DIRECT) | exits::FAIL;
+                    }
+                    // A member that leads nowhere is the group's failure.
+                    inner
                 }
-                stack.extend(group.members.iter().cloned());
+            },
+            GroupKind::LoadBalance => {
+                // Any member may be the one it starts from.
+                let (mut set, mut all_passed) = (0, true);
+                for member in &group.members {
+                    let inner = self.exits(member, depth + 1, budget);
+                    set |= inner & exits::ALIVE;
+                    all_passed &= inner & !exits::ALIVE != 0;
+                }
+                if all_passed {
+                    set |= exits::FAIL;
+                }
+                set
+            }
+            GroupKind::UrlTest | GroupKind::Fallback => {
+                let current = group.now();
+                let first = group.members.iter().find(|m| group.kind == GroupKind::UrlTest && **m == current);
+                let rest = group.members.iter().filter(|m| first != Some(*m));
+                let (mut set, mut all_passed) = (0, true);
+                for member in first.into_iter().chain(rest) {
+                    let inner = self.exits(member, depth + 1, budget);
+                    set |= inner & exits::ALIVE;
+                    if inner & !exits::ALIVE == 0 {
+                        all_passed = false;
+                        break;
+                    }
+                }
+                if all_passed {
+                    set |= exits::FAIL;
+                }
+                set
+            }
+        };
+        if set & exits::FAIL != 0 && group.on_failure() == OnFailure::Direct {
+            if let Some(direct) = self.nodes.get("DIRECT") {
+                set = set & !exits::FAIL | exits::of(direct);
             }
         }
-        false
+        set
     }
 
     /// Adds a proxy node together with its server host name, so that a test
@@ -759,6 +915,15 @@ impl Registry {
     /// there is none. Nothing in here ever substitutes DIRECT on its own:
     /// the only way to DIRECT is a member, a rule or a failure policy that
     /// the user or the profile wrote.
+    ///
+    /// A selector is followed through its current member only, and only if
+    /// that is one of its members: a name the group was left on that is not
+    /// (a saved choice the group's filter no longer lets in, a reference
+    /// that was cut) is not looked up among the profile's nodes and groups.
+    /// A selector that is not on the member that was asked for (see
+    /// [`Group::fall_back_from`]) carries connections through what it is on
+    /// instead unless that ends on a direct outbound, however deep: then it
+    /// fails, and its failure policy decides like for any other failure.
     pub fn route(&self, name: &str) -> Result<Resolved, Failure> {
         self.walk(name, 0)
     }
@@ -816,12 +981,44 @@ impl Registry {
             if group.members.is_empty() {
                 return Err(self.empty(group));
             }
-            let member = group.now();
-            return self.walk(&member, depth + 1).map_err(|inner| Failure {
+            let (member, wanted) = match group.current() {
+                Ok(current) => current,
+                Err(held) => {
+                    let why = match group.wanted().filter(|(name, _)| *name == held) {
+                        Some((_, why)) => why,
+                        None => group
+                            .unavailable
+                            .iter()
+                            .find(|(name, _)| *name == held)
+                            .map(|(_, why)| why.clone())
+                            .unwrap_or_else(|| "不是这个代理组的可用成员".to_string()),
+                    };
+                    return Err(Failure {
+                        kind: FailureKind::Choice,
+                        at: group.name.clone(),
+                        reason: format!(
+                            "代理组 {} 停在 {held} 上，但它用不了：{why}。剩下能用的只有直连，直连需要你自己选",
+                            group.name
+                        ),
+                    });
+                }
+            };
+            let resolved = self.walk(&member, depth + 1).map_err(|inner| Failure {
                 kind: FailureKind::Member,
                 at: group.name.clone(),
                 reason: format!("代理组 {} 当前选中的 {} 走不通（{}）", group.name, member, inner.reason),
-            });
+            })?;
+            return match wanted {
+                Some((wanted, why)) if resolved.node.outbound.kind() == "Direct" => Err(Failure {
+                    kind: FailureKind::Choice,
+                    at: group.name.clone(),
+                    reason: format!(
+                        "代理组 {} 原本该用 {wanted}，但它用不了：{why}。顶替它的 {member} 现在通向直连，直连需要你自己选",
+                        group.name
+                    ),
+                }),
+                _ => Ok(resolved),
+            };
         }
 
         let n = group.members.len();
@@ -873,19 +1070,24 @@ impl Registry {
     /// What the group `name` does with a connection right now.
     pub fn group_status(&self, name: &str) -> Option<GroupStatus> {
         let group = self.groups.get(name)?;
+        let wanted = group.wanted();
         Some(match self.route(name) {
             Ok(resolved) => {
                 let exit = resolved.node.name.clone();
                 match resolved.fallback {
                     None => {
                         let now = resolved.chain.iter().rev().nth(1).cloned().unwrap_or_else(|| group.now());
-                        GroupStatus { state: "ok", reason: None, exit, by_policy: false, now }
+                        // Standing in for the member that was asked for.
+                        let reason = wanted
+                            .as_ref()
+                            .map(|(wanted, why)| format!("原本该用 {wanted}，但它用不了：{why}。现在由 {now} 顶替，可以在这里重新选择"));
+                        GroupStatus { state: "ok", reason, exit, by_policy: false, now, wanted }
                     }
                     Some(failure) => {
                         // The policy that applied may be an inner group's.
                         let state = if failure.at == name { failure.kind.as_str() } else { FailureKind::Member.as_str() };
                         let reason = format!("{}；按代理组 {} 的失败策略改为直连", failure.reason, failure.at);
-                        GroupStatus { state, reason: Some(reason), exit, by_policy: true, now: group.now() }
+                        GroupStatus { state, reason: Some(reason), exit, by_policy: true, now: group.now(), wanted }
                     }
                 }
             }
@@ -895,6 +1097,7 @@ impl Registry {
                 exit: "REJECT".to_string(),
                 by_policy: false,
                 now: group.now(),
+                wanted,
             },
         })
     }
@@ -942,14 +1145,14 @@ impl Registry {
                     _ => false,
                 };
                 if !keep {
-                    *group.selected.lock() = best_name.clone();
+                    group.set_now(best_name);
                 }
             }
             GroupKind::Fallback | GroupKind::LoadBalance => {
                 // The member last on the chain is the one the group picked.
                 if let Ok(resolved) = self.choose(group, 0) {
                     if let Some(member) = resolved.chain.last() {
-                        *group.selected.lock() = member.clone();
+                        group.set_now(member);
                     }
                 }
             }
@@ -1655,6 +1858,327 @@ mod tests {
         assert_eq!(names(&["PROXY"]), ["FB", "PROXY"]);
         assert_eq!(names(&["NESTED"]), ["FB", "NESTED"], "automatic groups reach all their members");
         assert!(names(&[]).is_empty());
+    }
+
+    // ------------------------------------------------ P5 items 01 and 03
+
+    /// An outbound of a given kind: `Direct` is what the router and the
+    /// registry take for a direct connection.
+    struct Kind(&'static str, &'static str);
+
+    #[async_trait]
+    impl Outbound for Kind {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn kind(&self) -> &'static str {
+            self.1
+        }
+        async fn connect_tcp(&self, _: &Target) -> io::Result<BoxStream> {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    /// DIRECT and REJECT of their real kinds, proxy nodes a, b, c, and
+    /// `own-direct`, a node of the profile that connects directly.
+    fn net() -> Registry {
+        let mut r = Registry::default();
+        for (name, kind) in [("DIRECT", "Direct"), ("REJECT", "Reject"), ("a", "Fake"), ("b", "Fake"), ("c", "Fake"), ("own-direct", "Direct")] {
+            assert!(r.add_node(Arc::new(Kind(name, kind))));
+        }
+        r
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// P5 item 03, reproduction two: a selector left on a name that is not
+    /// one of its members used to look that name up among all the nodes
+    /// and groups of the profile, and route through whatever answered.
+    #[test]
+    fn a_selector_is_never_routed_through_a_name_that_is_not_a_member() {
+        let mut r = net();
+        r.add_group(Group::new("OTHER", GroupKind::Selector, names(&["c"])));
+        r.add_group(Group::new("G", GroupKind::Selector, names(&["DIRECT", "a"])));
+        let g = r.group("G").unwrap().clone();
+        for outsider in ["b", "OTHER", "REJECT", "own-direct", "nowhere"] {
+            assert!(!g.select(outsider), "{outsider}: not a member, cannot be chosen");
+            assert!(!g.restore_now(outsider), "{outsider}");
+            g.hold_on_unusable(outsider);
+            assert_eq!(g.now(), outsider, "shown as what the group is stuck on");
+            let failure = r.route("G").err().unwrap_or_else(|| panic!("{outsider}: routed through a non-member"));
+            assert_eq!((failure.kind, failure.at.as_str()), (FailureKind::Choice, "G"), "{outsider}");
+            assert!(failure.reason.contains(outsider), "{}", failure.reason);
+            let status = r.group_status("G").unwrap();
+            assert_eq!((status.state, status.exit.as_str(), status.now.as_str()), ("needs-choice", "REJECT", outsider));
+            assert!(!r.only_direct("G"), "{outsider}");
+            // Its failure policy decides, like for any failure.
+            g.set_on_failure(OnFailure::Direct, PolicySource::User);
+            let resolved = r.route("G").ok().unwrap();
+            assert_eq!((resolved.node.name.as_str(), resolved.fallback.map(|f| f.kind)), ("DIRECT", Some(FailureKind::Choice)));
+            assert!(r.only_direct("G"));
+            g.set_on_failure(OnFailure::Reject, PolicySource::User);
+        }
+        // A choice ends it.
+        assert!(g.select("a"));
+        assert_eq!(exit_of(&r, "G"), "a");
+        assert_eq!(r.group_status("G").unwrap().state, "ok");
+    }
+
+    /// P5 item 03, reproduction one: a selector that is not on the member
+    /// that was asked for carries connections through its stand-in, but
+    /// not to a direct outbound, however many groups down that is, however
+    /// it comes about, and whenever it comes about.
+    #[test]
+    fn a_selector_standing_in_for_its_choice_never_ends_on_direct() {
+        let mut r = net();
+        r.add_group(Group::new("L3", GroupKind::Selector, names(&["a", "DIRECT", "own-direct"])));
+        r.add_group(Group::new("L2", GroupKind::Fallback, names(&["b", "L3"])));
+        r.add_group(Group::new("L1", GroupKind::Selector, names(&["L2", "c"])));
+        r.add_group(Group::new("G", GroupKind::Selector, names(&["L1", "c"])));
+        let g = r.group("G").unwrap().clone();
+        let (l1, l3) = (r.group("L1").unwrap().clone(), r.group("L3").unwrap().clone());
+        // The saved choice is gone; the loader left G on its first member.
+        g.fall_back_from("gone", "上次选中的节点已经不是这个组的成员");
+        assert_eq!(exit_of(&r, "G"), "b", "the stand-in leads to a proxy: used");
+        let status = r.group_status("G").unwrap();
+        assert_eq!((status.state, status.now.as_str(), status.exit.as_str()), ("ok", "L1", "b"));
+        assert_eq!(status.wanted.as_ref().map(|(name, _)| name.as_str()), Some("gone"), "and it says it is standing in");
+        assert!(status.reason.unwrap().contains("gone"));
+
+        // b fails its test: L2 moves on to L3, which is on a.
+        r.node("b").unwrap().record(0);
+        assert_eq!(exit_of(&r, "G"), "a");
+        // Three groups down somebody selects DIRECT: G must not follow.
+        for direct in ["DIRECT", "own-direct"] {
+            assert!(l3.select(direct));
+            assert_eq!(exit_of(&r, "L1"), direct, "L1 itself is on what was chosen for it");
+            let failure = r.route("G").err().unwrap();
+            assert_eq!((failure.kind, failure.at.as_str()), (FailureKind::Choice, "G"), "{direct}");
+            assert!(failure.reason.contains("gone") && failure.reason.contains("L1"), "{}", failure.reason);
+            assert_eq!(r.group_status("G").unwrap().state, "needs-choice");
+        }
+        // A failure policy of direct further down is a direct exit too.
+        assert!(l3.select("a"));
+        r.node("a").unwrap().record(0);
+        assert_eq!(exit_of(&r, "G"), "refused: member-failed", "everything L2 has is dead: an ordinary failure");
+        assert!(l1.select("c"));
+        assert_eq!(exit_of(&r, "G"), "c");
+        assert!(l1.select("L2"));
+        r.group("L2").unwrap().set_on_failure(OnFailure::Direct, PolicySource::Profile);
+        // L2: b dead, L3 → a dead: all dead, so its policy sends it direct.
+        assert_eq!(exit_of(&r, "L1"), "DIRECT");
+        assert_eq!(exit_of(&r, "G"), "refused: needs-choice");
+        // G's own policy is the explicit permission, and is reported as such.
+        g.set_on_failure(OnFailure::Direct, PolicySource::User);
+        let status = r.group_status("G").unwrap();
+        assert_eq!((status.state, status.exit.as_str(), status.by_policy), ("needs-choice", "DIRECT", true));
+        g.set_on_failure(OnFailure::Reject, PolicySource::User);
+        // A reload puts the group back where it was without that being a choice.
+        assert!(g.restore_now("L1"));
+        assert_eq!(exit_of(&r, "G"), "refused: needs-choice");
+        // The user's choice is one, also when it is the same member.
+        assert!(g.select("L1"));
+        assert_eq!(exit_of(&r, "G"), "DIRECT");
+        assert_eq!(g.wanted(), None);
+    }
+
+    /// P5 item 01: what a connection sent to a policy would leave through
+    /// right now, as the router asks for the policy of a rule it could not
+    /// evaluate. Having a DIRECT member, or a failure policy of direct that
+    /// is not in force, does not make a policy "direct".
+    #[test]
+    fn only_direct_is_about_where_a_policy_leads_now() {
+        let mut r = net();
+        r.add_group(Group::new("PICK", GroupKind::Selector, names(&["REJECT", "DIRECT", "a"])));
+        r.add_group(Group::new("OUTER", GroupKind::Selector, names(&["PICK", "DIRECT"])));
+        r.add_group(Group::new("FB", GroupKind::Fallback, names(&["a", "DIRECT"])));
+        r.add_group(Group::new("UT", GroupKind::UrlTest, names(&["a", "DIRECT"])));
+        r.add_group(Group::new("LB", GroupKind::LoadBalance, names(&["a", "DIRECT"])));
+        r.add_group(Group::new("EMPTY", GroupKind::Selector, Vec::new()));
+        r.add_group(Group::new("DEAD", GroupKind::Fallback, names(&["b"])));
+        for (name, want) in [("DIRECT", true), ("own-direct", true), ("REJECT", false), ("a", false), ("nowhere", false)] {
+            assert_eq!(r.only_direct(name), want, "{name}");
+        }
+        let pick = r.group("PICK").unwrap().clone();
+        for (member, want) in [("REJECT", false), ("DIRECT", true), ("a", false), ("DIRECT", true)] {
+            assert!(pick.select(member));
+            assert_eq!((r.only_direct("PICK"), r.only_direct("OUTER")), (want, want), "PICK on {member}");
+        }
+        assert!(r.group("OUTER").unwrap().select("DIRECT") && pick.select("a"));
+        assert!(r.only_direct("OUTER") && !r.only_direct("PICK"));
+
+        // Automatic groups: by the member they would use.
+        let rounds = r.group("LB").unwrap().round_robin.load(Ordering::Relaxed);
+        for name in ["FB", "UT", "LB"] {
+            assert!(!r.only_direct(name), "{name}: a is not known dead");
+        }
+        r.node("a").unwrap().record(0);
+        for name in ["FB", "UT", "LB"] {
+            assert!(r.only_direct(name), "{name}: a is dead, DIRECT is the member in use");
+            assert_eq!(exit_of(&r, name), "DIRECT");
+        }
+        r.node("a").unwrap().record(30);
+        assert!(!r.only_direct("FB") && !r.only_direct("UT") && !r.only_direct("LB"));
+        assert_eq!(r.group("LB").unwrap().round_robin.load(Ordering::Relaxed), rounds + 1, "asking moved nothing; the one route did");
+
+        // A failure policy counts when it is the thing that applies.
+        for name in ["EMPTY", "DEAD"] {
+            let group = r.group(name).unwrap().clone();
+            r.node("b").unwrap().record(0);
+            assert!(!r.only_direct(name), "{name}: refuses");
+            group.set_on_failure(OnFailure::Direct, PolicySource::User);
+            assert!(r.only_direct(name), "{name}: fails, and the policy says direct");
+            group.set_on_failure(OnFailure::Reject, PolicySource::User);
+            assert!(!r.only_direct(name), "{name}");
+        }
+        // ... and not while the group works.
+        let fb = r.group("FB").unwrap().clone();
+        fb.set_on_failure(OnFailure::Direct, PolicySource::User);
+        assert!(!r.only_direct("FB"), "FB is on a; its policy is not in force");
+        // Groups that only refer to each other.
+        r.add_group(Group::new("X", GroupKind::Selector, names(&["Y"])));
+        r.add_group(Group::new("Y", GroupKind::Selector, names(&["X"])));
+        assert!(!r.only_direct("X"));
+    }
+
+    /// `only_direct` works on a set of everything `route` could return,
+    /// without picking. This builds many random group layouts and states
+    /// and checks, group by group, that whatever `route` returns was in
+    /// that set, and that without load balancing the set is exactly it.
+    #[test]
+    fn the_set_of_possible_exits_covers_every_route_whatever_the_layout() {
+        fn flag(outcome: &Result<Resolved, Failure>) -> u8 {
+            match outcome {
+                Ok(resolved) => exits::of(&resolved.node),
+                Err(_) => exits::FAIL,
+            }
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let leaves = ["DIRECT", "REJECT", "a", "b", "c", "own-direct"];
+        let (mut exact, mut direct_only) = (0, 0);
+        for round in 0..3000 {
+            let mut r = net();
+            let count = 2 + next(5);
+            let balanced = round % 2 == 0;
+            // Group i may contain nodes and groups after it: no circles.
+            let mut made: Vec<String> = Vec::new();
+            for i in (0..count).rev() {
+                let mut members: Vec<String> = Vec::new();
+                for _ in 0..next(5) {
+                    let pick = if !made.is_empty() && next(3) == 0 { made[next(made.len())].clone() } else { leaves[next(leaves.len())].to_string() };
+                    if !members.contains(&pick) {
+                        members.push(pick);
+                    }
+                }
+                let kind = match next(if balanced { 5 } else { 4 }) {
+                    0 | 1 => GroupKind::Selector,
+                    2 => GroupKind::Fallback,
+                    3 => GroupKind::UrlTest,
+                    _ => GroupKind::LoadBalance,
+                };
+                let group = Group::new(&format!("G{i}"), kind, members.clone());
+                if !members.is_empty() {
+                    let member = &members[next(members.len())];
+                    match kind {
+                        GroupKind::Selector => assert!(group.select(member)),
+                        _ => assert!(group.restore_now(member)),
+                    }
+                }
+                if kind == GroupKind::Selector {
+                    match next(6) {
+                        0 => group.hold_on_unusable(leaves[next(leaves.len())]),
+                        1 => group.fall_back_from("gone", "test"),
+                        _ => {}
+                    }
+                }
+                if next(3) == 0 {
+                    group.set_on_failure(OnFailure::Direct, PolicySource::User);
+                }
+                r.add_group(group);
+                made.push(format!("G{i}"));
+            }
+            for leaf in leaves {
+                match next(3) {
+                    0 => r.node(leaf).unwrap().record(0),
+                    1 => r.node(leaf).unwrap().record(50),
+                    _ => {}
+                }
+            }
+            for name in &made {
+                let mut budget = u32::MAX;
+                let set = r.exits(name, 0, &mut budget);
+                assert_ne!(set, 0, "round {round} {name}: something always happens");
+                let mut seen = 0u8;
+                for _ in 0..if balanced { 40 } else { 2 } {
+                    seen |= flag(&r.route(name));
+                }
+                assert_eq!(seen & !set, 0, "round {round} {name}: route returned {seen:#b}, outside {set:#b}");
+                if !balanced {
+                    assert_eq!(seen, set, "round {round} {name}: without load balancing there is one outcome");
+                    exact += 1;
+                }
+                let only = r.only_direct(name);
+                assert_eq!(only, set & !(exits::DIRECT | exits::DEAD_DIRECT) == 0, "round {round} {name}");
+                if only {
+                    direct_only += 1;
+                    assert_eq!(seen & !(exits::DIRECT | exits::DEAD_DIRECT), 0, "round {round} {name}");
+                }
+            }
+        }
+        assert!(exact > 3000 && direct_only > 300, "the layouts cover both cases: {exact} {direct_only}");
+    }
+
+    /// Not a correctness test: what one `only_direct` question costs, next
+    /// to routing through the same policy. Run with
+    /// `cargo test --release -p ferry-core --no-default-features --lib -- --ignored --nocapture bench_only_direct`.
+    #[test]
+    #[ignore]
+    fn bench_only_direct() {
+        let mut r = Registry::default();
+        assert!(r.add_node(Arc::new(Kind("DIRECT", "Direct"))));
+        assert!(r.add_node(Arc::new(Kind("REJECT", "Reject"))));
+        let many: Vec<String> = (0..300).map(|i| format!("node {i:03}")).collect();
+        for name in &many {
+            let name: &'static str = Box::leak(name.clone().into_boxed_str());
+            assert!(r.add_node(Arc::new(Kind(name, "Fake"))));
+        }
+        r.add_group(Group::new("PICK", GroupKind::Selector, many.clone()));
+        r.add_group(Group::new("L3", GroupKind::Selector, names(&["PICK", "DIRECT"])));
+        r.add_group(Group::new("L2", GroupKind::Selector, names(&["L3", "DIRECT"])));
+        r.add_group(Group::new("L1", GroupKind::Selector, names(&["L2", "DIRECT"])));
+        r.add_group(Group::new("AUTO", GroupKind::UrlTest, many.clone()));
+        r.add_group(Group::new("LB", GroupKind::LoadBalance, many.clone()));
+        let mut dead = many.clone();
+        dead.push("DIRECT".into());
+        r.add_group(Group::new("ALL-DEAD", GroupKind::Fallback, dead));
+        let time = |f: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            let mut yes = 0u32;
+            for _ in 0..20_000 {
+                yes += u32::from(f());
+            }
+            (start.elapsed().as_nanos() as f64 / 20_000.0, yes)
+        };
+        for name in ["DIRECT", "PICK", "L1", "AUTO", "LB"] {
+            let (asked, _) = time(&|| r.only_direct(name));
+            let (routed, _) = time(&|| r.route(name).is_ok());
+            println!("{name}: only_direct {asked:.0} ns, route {routed:.0} ns");
+        }
+        for name in &many {
+            r.node(name).unwrap().record(0);
+        }
+        let (asked, yes) = time(&|| r.only_direct("ALL-DEAD"));
+        let (routed, _) = time(&|| r.route("ALL-DEAD").is_ok());
+        assert_eq!(yes, 20_000);
+        println!("ALL-DEAD (300 dead members, then DIRECT): only_direct {asked:.0} ns, route {routed:.0} ns");
     }
 
     #[test]

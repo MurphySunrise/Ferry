@@ -14,6 +14,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use super::testing::*;
 use super::*;
 
+#[path = "dns_policy_tests.rs"]
+mod policy_unavailable;
+
 // ---------------------------------------------------------------- fakes
 
 /// One question a fake server got: name, type, over TCP.
@@ -557,7 +560,7 @@ async fn ipv6_follows_the_policy_through_dns_tun_and_routing() {
     core.import_profile(None, None, Some(format!("dns:\n  nameserver: ['{}']\nrules:\n  - MATCH,REJECT\n", main.udp())))
         .await
         .unwrap();
-    assert_eq!(core.tun_ipv6_mode(), ferry_tun::Ipv6Mode::Disabled);
+    assert_eq!(core.tun_ipv6_mode(), ferry_tun::Ipv6Mode::Untouched);
     assert!(hijacked(&core, "six.test", TYPE_AAAA).await.is_empty());
 
     // proxy: fake IPv6 addresses from the TUN device's network; a TUN
@@ -595,7 +598,7 @@ async fn ipv6_follows_the_policy_through_dns_tun_and_routing() {
     core.activate_profile(&core.profiles.list().into_iter().find(|p| p.name != "proxy" && p.name != "direct").unwrap().id)
         .await
         .unwrap();
-    assert_eq!(core.tun_ipv6_mode(), ferry_tun::Ipv6Mode::Disabled);
+    assert_eq!(core.tun_ipv6_mode(), ferry_tun::Ipv6Mode::Untouched);
     assert!(!reach_as(&core, InboundKind::Tun, tun_source, v6(p6)).await);
     core.shutdown().await;
 }

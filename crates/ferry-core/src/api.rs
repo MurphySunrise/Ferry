@@ -84,6 +84,7 @@ pub fn router(core: App) -> Router {
         .route("/ferry/profiles/{id}", delete(delete_profile))
         .route("/ferry/profiles/{id}/activate", put(activate_profile))
         .route("/ferry/profiles/{id}/update", axum::routing::post(update_profile))
+        .route("/ferry/profiles/{id}/held", get(held_update).post(apply_held_update).delete(discard_held_update))
         // Proxy providers: Clash's /providers/proxies and /ferry/providers.
         .merge(crate::providers::routes())
         // The default limit is 2 MB; a profile with its rules inline can be
@@ -219,14 +220,20 @@ fn proxy_json(registry: &Registry, name: &str) -> Option<Value> {
             "history": history_json(&history),
             // Ferry extensions. `state` is `ok` or why the group cannot
             // carry a connection (`empty`, `all-dead`, `member-failed`,
-            // `loop`), `reason` says it for the user, and `exit` is what a
-            // connection sent here gets right now: a node's name, `REJECT`,
-            // or `DIRECT` with `exitByPolicy` when only the failure policy
-            // allows it.
+            // `needs-choice`, `loop`), `reason` says it for the user, and
+            // `exit` is what a connection sent here gets right now: a
+            // node's name, `REJECT`, or `DIRECT` with `exitByPolicy` when
+            // only the failure policy allows it. `wanted` is the member
+            // that was asked for and is not in use (a saved choice that is
+            // no longer a member, a first member that is unusable): with
+            // `state` `ok` the group stands in for it with `now`, with
+            // `needs-choice` it waits for the user to pick.
             "state": status.state,
             "reason": status.reason,
             "exit": status.exit,
             "exitByPolicy": status.by_policy,
+            "wanted": status.wanted.as_ref().map(|(name, _)| name),
+            "wantedReason": status.wanted.as_ref().map(|(_, why)| why),
             "onFailure": group.on_failure().as_str(),
             "onFailureFrom": group.policy_source().as_str(),
             "unavailable": unavailable,
@@ -685,6 +692,10 @@ async fn status(State(core): State<App>) -> Json<Value> {
         // `state` is `blocked`, the configuration from before it is running.
         "error": core.load_error(),
         "held": { "sysProxy": held_sysproxy, "tun": held_tun },
+        // Subscription updates that were downloaded and wait for the user
+        // (they bring new risks): what is stored and running is the version
+        // before them. See `/ferry/profiles/{id}/held`.
+        "heldUpdates": core.held_updates(),
         "refused": core.dispatcher.refused(),
         // What in the running configuration does not take effect as
         // written (the DNS section, for now), for the user.
@@ -790,6 +801,11 @@ async fn set_tun(State(core): State<App>, Json(body): Json<TunBody>) -> ApiResul
 fn profile_json(core: &Core, meta: &crate::profiles::ProfileMeta) -> Value {
     let mut value = serde_json::to_value(meta).unwrap_or_default();
     value["active"] = json!(core.active_profile().as_deref() == Some(meta.id.as_str()));
+    // Bookkeeping of the update check, of no use to a client.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("accepted");
+        fields.remove("dismissed");
+    }
     value
 }
 
@@ -845,7 +861,9 @@ struct UpdateBody {
 
 /// Downloads and applies the subscription, or, with `{stage}`, applies what
 /// `/ferry/profiles/check` downloaded (`accept` for new problems). The body
-/// may be empty.
+/// may be empty; nobody has seen the report then, so an update that brings
+/// new risks is not applied: it is held (`/ferry/profiles/{id}/held`, and
+/// `held` in the profile list) and the answer is 409.
 async fn update_profile(State(core): State<App>, Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
     let body: UpdateBody = if body.iter().all(u8::is_ascii_whitespace) {
         UpdateBody::default()
@@ -857,6 +875,26 @@ async fn update_profile(State(core): State<App>, Path(id): Path<String>, body: a
         None => core.update_profile_checked(&id).await?,
     };
     Ok(profile_with_report(&core, &meta, &report))
+}
+
+/// The update held for a profile: when it was downloaded, why it is held
+/// (`reasons`) and its whole compatibility report as of now.
+async fn held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let report = core.held_report(&id).await?;
+    let held = core.profiles.get(&id).and_then(|meta| meta.held);
+    Ok(Json(json!({ "held": held, "report": report.to_json() })))
+}
+
+/// Applies the held update: the user saw why it was held.
+async fn apply_held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (meta, report) = core.apply_held(&id).await?;
+    Ok(profile_with_report(&core, &meta, &report))
+}
+
+/// Discards the held update; the version in use stays.
+async fn discard_held_update(State(core): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let meta = core.discard_held(&id).await?;
+    Ok(Json(profile_json(&core, &meta)))
 }
 
 async fn activate_profile(State(core): State<App>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -901,6 +939,64 @@ mod tests {
         assert_eq!(percent_decode("%4"), "%4");
         assert_eq!(percent_decode("%a\u{e9}"), "%a\u{e9}", "must not split a multi-byte character");
         assert_eq!(percent_decode("%E4%B8%AD"), "\u{4e2d}");
+    }
+
+    /// P5 item 03: what the proxies page is told about a selector whose
+    /// saved choice is gone: standing in for it (`wanted`, state `ok`), or
+    /// waiting for the user (`needs-choice`), as it is at that moment.
+    #[tokio::test]
+    async fn the_api_says_when_a_group_stands_in_for_a_choice_or_waits_for_one() {
+        use crate::core::testing::{seed, start, TempDir};
+
+        let dir = TempDir::new("api-wanted");
+        let yaml = "proxy-groups:\n  - {name: BLOCK, type: select, proxies: [REJECT, DIRECT]}\n\
+                    \x20 - {name: STAND-IN, type: select, proxies: [BLOCK, DIRECT]}\n\
+                    \x20 - {name: WAITING, type: select, proxies: [DIRECT, BLOCK]}\n\
+                    \x20 - {name: CHOSEN, type: select, proxies: [BLOCK, DIRECT]}\n\
+                    rules:\n  - MATCH,STAND-IN\n";
+        let id = seed(&dir, yaml);
+        let saved = json!({ id.clone(): { "STAND-IN": "gone-1", "WAITING": "gone-2", "CHOSEN": "DIRECT" } });
+        let core = start(&dir, json!({ "activeProfile": id, "selected": saved })).await;
+        let view = |body: &Value, name: &str| {
+            let g = &body["proxies"][name];
+            let text = |key: &str| g[key].as_str().map(str::to_string);
+            (text("state"), text("now"), text("exit"), text("wanted"))
+        };
+        let some = |s: &str| Some(s.to_string());
+
+        let Json(body) = get_proxies(State(core.clone())).await;
+        // Standing in with its first member, which leads to REJECT.
+        assert_eq!(view(&body, "STAND-IN"), (some("ok"), some("BLOCK"), some("REJECT"), some("gone-1")));
+        let stand_in = &body["proxies"]["STAND-IN"];
+        assert!(stand_in["reason"].as_str().unwrap().contains("gone-1"), "{stand_in}");
+        assert!(stand_in["wantedReason"].as_str().unwrap().contains("不是这个组的成员"), "{stand_in}");
+        // Its first member is DIRECT: it waits on the name that is gone.
+        assert_eq!(view(&body, "WAITING"), (some("needs-choice"), some("gone-2"), some("REJECT"), some("gone-2")));
+        let waiting = &body["proxies"]["WAITING"];
+        assert_eq!(waiting["all"], json!(["DIRECT", "BLOCK"]));
+        assert_eq!(waiting["unavailable"][0]["name"], json!("gone-2"));
+        assert!(waiting["reason"].as_str().unwrap().contains("直连需要你自己选"), "{waiting}");
+        // A saved choice that is there, DIRECT included, is just that.
+        assert_eq!(view(&body, "CHOSEN"), (some("ok"), some("DIRECT"), some("DIRECT"), None));
+        assert!(body["proxies"]["CHOSEN"]["wanted"].is_null() && body["proxies"]["CHOSEN"]["reason"].is_null());
+
+        // The stand-in turns to DIRECT: the group that nobody put there waits.
+        let select = |group: &str, name: &str| {
+            select_proxy(State(core.clone()), Path(group.to_string()), Json(SelectBody { name: name.to_string() }))
+        };
+        assert_eq!(select("BLOCK", "DIRECT").await.ok(), Some(StatusCode::NO_CONTENT));
+        let Json(body) = get_proxies(State(core.clone())).await;
+        assert_eq!(view(&body, "STAND-IN"), (some("needs-choice"), some("BLOCK"), some("REJECT"), some("gone-1")));
+        assert_eq!(body["proxies"]["STAND-IN"]["exitByPolicy"], json!(false));
+        // A name that is not a member cannot be chosen, gone or not.
+        assert!(select("WAITING", "gone-2").await.is_err());
+        // Choosing ends both states.
+        assert_eq!(select("STAND-IN", "BLOCK").await.ok(), Some(StatusCode::NO_CONTENT));
+        assert_eq!(select("WAITING", "DIRECT").await.ok(), Some(StatusCode::NO_CONTENT));
+        let Json(body) = get_proxies(State(core.clone())).await;
+        assert_eq!(view(&body, "STAND-IN"), (some("ok"), some("BLOCK"), some("DIRECT"), None));
+        assert_eq!(view(&body, "WAITING"), (some("ok"), some("DIRECT"), some("DIRECT"), None));
+        core.shutdown().await;
     }
 
     #[tokio::test]
@@ -1188,11 +1284,33 @@ pub(crate) fn dns_json(
     let policy = |entries: &[ferry_dns::PolicyEntry]| -> Vec<Value> {
         entries.iter().map(|e| json!({ "key": e.key, "servers": e.servers })).collect()
     };
-    let ipv6 = match dns.ipv6_policy() {
+    // `ipv6Policy` keeps the vocabulary older clients know, in which the
+    // AAAA-only mode was called "disabled". `ipv6` says what the policy
+    // does, under its real name.
+    let policy6 = dns.ipv6_policy();
+    let ipv6 = match policy6 {
         ferry_dns::Ipv6Policy::Proxy => "proxy",
         ferry_dns::Ipv6Policy::Direct => "direct",
         ferry_dns::Ipv6Policy::Disabled => "disabled",
+        ferry_dns::Ipv6Policy::Block => "block",
     };
+    let ipv6_detail = json!({
+        "mode": policy6.as_str(),
+        // AAAA questions get an empty answer.
+        "aaaaSuppressed": !policy6.answers_aaaa(),
+        // What TUN does with IPv6 packets under this policy, when it runs.
+        "tun": match policy6 {
+            ferry_dns::Ipv6Policy::Proxy | ferry_dns::Ipv6Policy::Direct => "capture",
+            ferry_dns::Ipv6Policy::Disabled => "untouched",
+            ferry_dns::Ipv6Policy::Block => "block",
+        },
+        // What happens to an IPv6 destination that reaches Ferry.
+        "destinations": match policy6 {
+            ferry_dns::Ipv6Policy::Proxy | ferry_dns::Ipv6Policy::Disabled => "rules",
+            ferry_dns::Ipv6Policy::Direct => "direct",
+            ferry_dns::Ipv6Policy::Block => "refused",
+        },
+    });
     let config = cfg.map(|cfg| {
         json!({
             "nameserver": cfg.nameservers,
@@ -1209,6 +1327,7 @@ pub(crate) fn dns_json(
             "proxyServerNameserver": cfg.proxy_server_nameservers,
             "proxyServerNameserverPolicy": policy(&cfg.proxy_server_nameserver_policy),
             "respectRules": cfg.respect_rules,
+            "onPolicyUnavailable": cfg.on_policy_unavailable.as_str(),
             "fakeIpFilterMode": match cfg.fake_ip_filter_mode {
                 ferry_dns::FakeIpFilterMode::Blacklist => "blacklist",
                 ferry_dns::FakeIpFilterMode::Whitelist => "whitelist",
@@ -1231,11 +1350,22 @@ pub(crate) fn dns_json(
         "fakeIpRange": fake_range,
         "fakeIpRange6": dns.fake_range6().map(|(net, prefix)| format!("{net}/{prefix}")),
         "ipv6Policy": ipv6,
+        "ipv6": ipv6_detail,
         "findings": findings
             .iter()
             .map(|p| json!({ "code": p.code, "message": crate::dns::describe(p), "detail": p.message }))
             .collect::<Vec<_>>(),
         "error": error,
+        // Policies that cannot be evaluated right now (a rule set that is
+        // not loaded or does not exist, GEOSITE data that is missing), what
+        // happens to the names that may belong to them, and how many
+        // queries were not sent to any server because of it.
+        "policy": {
+            "onUnavailable": dns.on_policy_unavailable().as_str(),
+            "unavailableSets": dns.unavailable_sets(),
+            "withheld": stats.withheld,
+            "lastWithheld": dns.last_withheld(),
+        },
         "stats": {
             "main": cache_json(&stats.main),
             "proxyServer": stats.proxy_server.as_ref().map(cache_json),

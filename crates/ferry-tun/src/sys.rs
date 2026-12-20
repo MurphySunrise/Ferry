@@ -1141,7 +1141,7 @@ pub(crate) mod tests {
 
     /// `netstat -rn -f inet` with both split routes on utun7, in macOS's
     /// shortened notation.
-    const NETSTAT_OURS: &str = "Routing tables\n\nInternet:\n\
+    pub(crate) const NETSTAT_OURS: &str = "Routing tables\n\nInternet:\n\
         Destination        Gateway            Flags               Netif Expire\n\
         0/1                198.18.0.1         UGSc                utun7       \n\
         default            192.168.1.1        UGScg                 en0       \n\

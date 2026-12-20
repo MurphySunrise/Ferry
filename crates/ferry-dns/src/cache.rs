@@ -38,7 +38,8 @@ pub struct CacheStats {
     pub coalesced: u64,
     /// Questions sent upstream.
     pub upstream_queries: u64,
-    /// Times the cache was emptied because the network changed.
+    /// Times the cache was emptied: the network changed, or a domain set
+    /// the policies ask was loaded or updated.
     pub flushes: u64,
 }
 
@@ -143,7 +144,7 @@ impl Cache {
         }
     }
 
-    /// Empties the cache (the network changed).
+    /// Empties the cache (the network changed, or the domain sets did).
     pub fn clear(&mut self) {
         self.map.clear();
         self.stats.flushes += 1;

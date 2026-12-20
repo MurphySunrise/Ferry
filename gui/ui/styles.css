@@ -507,6 +507,10 @@ button.feature:hover { background: #f6f7f8; }
 .profile-notes { display: block; }
 .profile-notes > summary { cursor: pointer; }
 .profile-note { margin-top: 3px; color: var(--text-2); overflow-wrap: anywhere; }
+/* An update that waits for the user (profiles page). */
+.profile-held { margin-top: 7px; padding: 8px 10px; border-radius: 6px; background: var(--warn-weak); font-size: 12px; }
+.profile-held-head { color: #775f2f; }
+.profile-held-actions { display: flex; gap: 8px; margin-top: 7px; }
 
 /* Settings: advanced settings, folded away by default */
 .advanced-settings { display: flex; flex-direction: column; gap: 12px; }

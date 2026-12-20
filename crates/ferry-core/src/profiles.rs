@@ -183,6 +183,42 @@ pub struct ProfileMeta {
     /// Hours between automatic updates, when the server asked for a rhythm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_interval_hours: Option<u64>,
+    /// An update that was downloaded and is not applied: it brings problems
+    /// the stored version does not have, and nobody has confirmed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldUpdate>,
+    /// When the subscription was last downloaded without the result being
+    /// applied (held, or the same content the user discarded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    /// The fingerprint of the held update the user discarded: the automatic
+    /// update does not hold the same content again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<String>,
+    /// The findings the user accepted when confirming an update of this
+    /// profile (`compat::Finding::identity`): an update that brings only
+    /// these again does not ask again. Newest last, at most [`MAX_ACCEPTED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<String>,
+}
+
+/// At most this many accepted findings are remembered per profile; the
+/// oldest go first.
+pub const MAX_ACCEPTED: usize = 100;
+
+/// An update waiting for the user. Its content is in `<id>.held.yaml`, next
+/// to the profile's file, which it does not replace until it is accepted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldUpdate {
+    /// When it was downloaded.
+    pub at: String,
+    pub node_count: usize,
+    /// [`fingerprint`] of the content, which the file must still have.
+    pub fingerprint: String,
+    /// Why it is held: the new findings, as the compatibility report gives
+    /// them (`compat::Report::new_risks_json`).
+    pub reasons: Vec<serde_json::Value>,
 }
 
 impl ProfileMeta {
@@ -190,6 +226,22 @@ impl ProfileMeta {
     pub fn updated(&self) -> Option<OffsetDateTime> {
         OffsetDateTime::parse(&self.updated_at, &Rfc3339).ok()
     }
+
+    /// When the subscription was last downloaded, applied or not: what the
+    /// automatic update counts from.
+    pub fn checked(&self) -> Option<OffsetDateTime> {
+        let checked = self.checked_at.as_deref().and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+        self.updated().max(checked)
+    }
+}
+
+/// Tells one version of a profile's text from another (FNV-1a and the
+/// length). Not a secure hash: it only decides whether a download is the
+/// content that is held or was discarded, and taking two for the same
+/// leaves an update unapplied, never the other way round.
+pub fn fingerprint(content: &str) -> String {
+    let hash = content.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{hash:016x}-{}", content.len())
 }
 
 pub struct ProfileStore {
@@ -327,6 +379,10 @@ impl ProfileStore {
             node_count,
             usage: info.usage.clone(),
             update_interval_hours: info.update_interval_hours,
+            held: None,
+            checked_at: None,
+            dismissed: None,
+            accepted: Vec::new(),
         };
         fsutil::write_private(&self.path(&meta.id), content.as_bytes())?;
         let mut index = self.index.lock();
@@ -353,6 +409,22 @@ impl ProfileStore {
         info: &SubscriptionInfo,
         node_count: usize,
     ) -> Result<ProfileMeta> {
+        self.replace_accepting(id, content, info, node_count, &[])
+    }
+
+    /// [`replace_checked`], remembering `accepted` (finding identities) as
+    /// what the user confirmed with this update. An update that was held
+    /// for this profile is over with it.
+    ///
+    /// [`replace_checked`]: ProfileStore::replace_checked
+    pub fn replace_accepting(
+        &self,
+        id: &str,
+        content: &str,
+        info: &SubscriptionInfo,
+        node_count: usize,
+        accepted: &[String],
+    ) -> Result<ProfileMeta> {
         let mut index = self.index.lock();
         let meta = index.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
         fsutil::write_private(&self.path(id), content.as_bytes())?;
@@ -365,9 +437,117 @@ impl ProfileStore {
         if info.update_interval_hours.is_some() {
             meta.update_interval_hours = info.update_interval_hours;
         }
+        let had_held = meta.held.take().is_some();
+        meta.checked_at = None;
+        meta.dismissed = None;
+        for identity in accepted {
+            meta.accepted.retain(|a| a != identity);
+            meta.accepted.push(identity.clone());
+        }
+        let extra = meta.accepted.len().saturating_sub(MAX_ACCEPTED);
+        meta.accepted.drain(..extra);
         let meta = meta.clone();
         self.save_index(&index)?;
+        if had_held {
+            let _ = std::fs::remove_file(self.held_path(id));
+        }
         Ok(meta)
+    }
+
+    fn held_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.held.yaml"))
+    }
+
+    /// Changes the entry of profile `id` and saves the index; the entry in
+    /// memory changes only when the index was saved.
+    fn amend(&self, id: &str, change: impl FnOnce(&mut ProfileMeta)) -> Result<ProfileMeta> {
+        let mut index = self.index.lock();
+        let at = index.iter().position(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
+        let mut next = index.clone();
+        change(&mut next[at]);
+        self.save_index(&next)?;
+        *index = next;
+        Ok(index[at].clone())
+    }
+
+    /// Keeps `content` as an update of profile `id` that waits for the
+    /// user, with the reasons. The profile's own file is not touched. The
+    /// content is written first and the index second: if the index cannot
+    /// be saved, the entry still describes what was held before (or
+    /// nothing), and [`held_content`] refuses a file that is not the one
+    /// the entry describes.
+    ///
+    /// [`held_content`]: ProfileStore::held_content
+    pub fn hold(
+        &self,
+        id: &str,
+        content: &str,
+        info: &SubscriptionInfo,
+        node_count: usize,
+        reasons: Vec<serde_json::Value>,
+    ) -> Result<ProfileMeta> {
+        let Some(before) = self.get(id) else { bail!("没有这个订阅") };
+        fsutil::write_private(&self.held_path(id), content.as_bytes())?;
+        let now = now_rfc3339();
+        let held = HeldUpdate { at: now.clone(), node_count, fingerprint: fingerprint(content), reasons };
+        self.amend(id, |meta| {
+            meta.held = Some(held);
+            meta.checked_at = Some(now);
+            meta.dismissed = None;
+            Self::note_info(meta, info);
+        })
+        .inspect_err(|_| {
+            // Nothing was held before: the file just written belongs to
+            // no entry. (Had something been held, the entry still names
+            // that content, which the file no longer is; `held_content`
+            // says so.)
+            if before.held.is_none() {
+                let _ = std::fs::remove_file(self.held_path(id));
+            }
+        })
+    }
+
+    fn note_info(meta: &mut ProfileMeta, info: &SubscriptionInfo) {
+        if info.usage.is_some() {
+            meta.usage = info.usage.clone();
+        }
+        if info.update_interval_hours.is_some() {
+            meta.update_interval_hours = info.update_interval_hours;
+        }
+    }
+
+    /// The content of the update held for profile `id`.
+    pub fn held_content(&self, id: &str) -> Result<String> {
+        let held = self.get(id).ok_or_else(|| anyhow!("没有这个订阅"))?.held.ok_or_else(|| anyhow!("这个订阅没有等待确认的更新"))?;
+        let content = std::fs::read_to_string(self.held_path(id)).context("暂存的更新读不到了，请重新更新")?;
+        if fingerprint(&content) != held.fingerprint {
+            bail!("暂存的更新和记录对不上，请重新更新");
+        }
+        Ok(content)
+    }
+
+    /// Drops the update held for profile `id`. `remember`: the user said
+    /// no to it, so the automatic update does not hold the same content
+    /// again.
+    pub fn discard_held(&self, id: &str, remember: bool) -> Result<ProfileMeta> {
+        let meta = self.amend(id, |meta| {
+            if let Some(held) = meta.held.take() {
+                if remember {
+                    meta.dismissed = Some(held.fingerprint);
+                }
+            }
+        })?;
+        let _ = std::fs::remove_file(self.held_path(id));
+        Ok(meta)
+    }
+
+    /// Notes that the subscription was downloaded now and nothing was
+    /// applied (the content is what the user discarded).
+    pub fn note_checked(&self, id: &str, info: &SubscriptionInfo) -> Result<ProfileMeta> {
+        self.amend(id, |meta| {
+            meta.checked_at = Some(now_rfc3339());
+            Self::note_info(meta, info);
+        })
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
@@ -379,6 +559,7 @@ impl ProfileStore {
         }
         self.save_index(&index)?;
         let _ = std::fs::remove_file(self.path(id));
+        let _ = std::fs::remove_file(self.held_path(id));
         Ok(())
     }
 }
@@ -460,6 +641,95 @@ mod tests {
         assert_eq!(reopened.get(&meta.id).unwrap().node_count, 2);
         reopened.remove(&meta.id).unwrap();
         assert!(reopened.list().is_empty() && !reopened.path(&meta.id).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// P5 item 02: an update that waits for the user is kept next to the
+    /// profile without touching it, and what the user accepted is kept
+    /// with the profile; both survive a restart.
+    #[test]
+    fn holds_an_update_beside_the_profile_and_remembers_what_was_accepted() {
+        let dir = std::env::temp_dir().join(format!("ferry-held-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let store = ProfileStore::open(&dir).unwrap();
+        let none = SubscriptionInfo::default();
+        let (v1, v2, v3) = ("rules:\n  - MATCH,REJECT\n", "rules:\n  - MATCH,DIRECT\n", "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n");
+        let meta = store.add(None, Some("https://sub.test/s".into()), v1, &none).unwrap();
+        let held_file = dir.join(format!("{}.held.yaml", meta.id));
+        assert!(store.held_content(&meta.id).is_err() && store.hold("missing", v2, &none, 0, vec![]).is_err());
+
+        let info = SubscriptionInfo { usage: parse_userinfo("upload=1; download=2; total=3"), ..Default::default() };
+        let held = store.hold(&meta.id, v2, &info, 0, vec![serde_json::json!({ "message": "why" })]).unwrap();
+        assert_eq!(store.read(&meta.id).unwrap(), v1, "the profile's own file is not touched");
+        assert_eq!(held.updated_at, meta.updated_at);
+        assert_eq!(held.usage.as_ref().map(|u| u.total), Some(3), "what the server said about the quota is noted");
+        assert!(held.checked().unwrap() >= held.updated().unwrap() && held.checked_at.is_some());
+        assert_eq!(store.held_content(&meta.id).unwrap(), v2);
+        // After a restart it is still there, with its reasons.
+        let reopened = ProfileStore::open(&dir).unwrap();
+        assert_eq!(reopened.get(&meta.id).unwrap().held, held.held);
+        assert_eq!(reopened.held_content(&meta.id).unwrap(), v2);
+        // A file that is not the one the entry describes is not handed out.
+        std::fs::write(&held_file, v3).unwrap();
+        assert!(store.held_content(&meta.id).is_err());
+
+        // A newer one replaces it; discarding remembers which content it was.
+        store.hold(&meta.id, v3, &none, 0, vec![]).unwrap();
+        assert_eq!(store.held_content(&meta.id).unwrap(), v3);
+        let dropped = store.discard_held(&meta.id, true).unwrap();
+        assert!(dropped.held.is_none() && !held_file.exists());
+        assert_eq!(dropped.dismissed.as_deref(), Some(fingerprint(v3).as_str()));
+        assert_ne!(fingerprint(v2), fingerprint(v3));
+        assert_eq!(store.read(&meta.id).unwrap(), v1);
+
+        // Replacing the content ends a held update and remembers what was
+        // accepted with it: each identity once, the newest last, the oldest
+        // dropped beyond the limit.
+        store.hold(&meta.id, v2, &none, 0, vec![]).unwrap();
+        let replaced = store.replace_accepting(&meta.id, v2, &none, 0, &["a".into(), "b".into()]).unwrap();
+        assert!(replaced.held.is_none() && replaced.dismissed.is_none() && replaced.checked_at.is_none() && !held_file.exists());
+        assert_eq!(replaced.accepted, ["a", "b"]);
+        let many: Vec<String> = (0..MAX_ACCEPTED).map(|i| format!("n{i}")).collect();
+        store.replace_accepting(&meta.id, v2, &none, 0, &["a".into()]).unwrap();
+        let full = store.replace_accepting(&meta.id, v2, &none, 0, &many).unwrap();
+        assert_eq!(full.accepted.len(), MAX_ACCEPTED);
+        assert_eq!((full.accepted[0].as_str(), full.accepted.last().map(String::as_str)), ("n0", Some("n99")));
+        assert_eq!(ProfileStore::open(&dir).unwrap().get(&meta.id).unwrap().accepted, full.accepted);
+        assert!(store.replace(&meta.id, v1, &none).unwrap().accepted.len() == MAX_ACCEPTED, "a plain update keeps them");
+
+        // Removing the profile removes what was held for it.
+        store.hold(&meta.id, v3, &none, 0, vec![]).unwrap();
+        store.remove(&meta.id).unwrap();
+        assert!(!held_file.exists());
+
+        // An index written before these fields existed still reads.
+        std::fs::write(
+            dir.join("index.json"),
+            r#"[{"id":"old","name":"n","url":null,"updatedAt":"2026-01-01T00:00:00Z","nodeCount":1}]"#,
+        )
+        .unwrap();
+        let old = ProfileStore::open(&dir).unwrap().get("old").unwrap();
+        assert!(old.held.is_none() && old.accepted.is_empty() && old.checked() == old.updated());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// When the index cannot be saved, a hold changes nothing that a
+    /// restart would see, and the entry in memory says the same.
+    #[test]
+    fn a_hold_whose_index_cannot_be_saved_leaves_the_entry_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("ferry-held-ro-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let store = ProfileStore::open(&dir).unwrap();
+        let none = SubscriptionInfo::default();
+        let meta = store.add(None, None, "rules:\n  - MATCH,REJECT\n", &none).unwrap();
+        // The held file can be written, the index cannot be replaced: a
+        // directory with something in it stands in its place.
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+        std::fs::create_dir(dir.join("index.json")).unwrap();
+        std::fs::write(dir.join("index.json").join("x"), "x").unwrap();
+        assert!(store.hold(&meta.id, "rules:\n  - MATCH,DIRECT\n", &none, 0, vec![]).is_err());
+        assert!(store.get(&meta.id).unwrap().held.is_none(), "memory follows the disk");
+        assert!(store.held_content(&meta.id).is_err());
+        assert!(!dir.join(format!("{}.held.yaml", meta.id)).exists(), "no file is left behind");
+        assert!(store.note_checked(&meta.id, &none).is_err() && store.get(&meta.id).unwrap().checked_at.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

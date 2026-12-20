@@ -18,11 +18,21 @@ use crate::upstream::{Route, Spec};
 /// Servers used when a configuration names none at all.
 pub(crate) const BUILTIN_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
 
-/// What happens to IPv6. The three values the task list asks for.
+/// What happens to IPv6, as far as names are concerned.
 ///
 /// In this crate:
 /// - `Disabled`: AAAA questions get an empty NOERROR answer and
 ///   [`Dns::resolve`](crate::Dns::resolve) returns IPv4 addresses only.
+///   That is all it does: it suppresses IPv6 answers, it does not disable
+///   IPv6. Whatever is sent to an IPv6 address anyway (a literal, an
+///   address cached earlier, an application with its own resolver) is not
+///   this policy's concern and, with it, nobody else's. Its name in a
+///   configuration is `suppress-aaaa`; the old name `disabled` is still
+///   read and means exactly the same.
+/// - `Block`: the same answers as `Disabled`, and in addition the caller
+///   is asked to stop IPv6 from leaving (TUN takes IPv6 in and refuses it,
+///   the core refuses IPv6 destinations). This crate only carries the
+///   choice; see [`Ipv6Policy::answers_aaaa`].
 /// - `Proxy`: IPv6 is treated like IPv4. A name that gets a fake IPv4
 ///   address gets a fake IPv6 address too when an IPv6 fake range is
 ///   configured; without one its AAAA answer is empty, so applications stay
@@ -38,18 +48,40 @@ pub enum Ipv6Policy {
     Proxy,
     Direct,
     Disabled,
+    Block,
+}
+
+impl Ipv6Policy {
+    /// Whether AAAA questions get an answer other than the empty one (and
+    /// whether resolving for Ferry's own connections may return IPv6).
+    pub fn answers_aaaa(self) -> bool {
+        matches!(self, Ipv6Policy::Proxy | Ipv6Policy::Direct)
+    }
+
+    /// The name a configuration uses: `proxy`, `direct`, `suppress-aaaa`
+    /// (for [`Ipv6Policy::Disabled`]) or `block`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ipv6Policy::Proxy => "proxy",
+            Ipv6Policy::Direct => "direct",
+            Ipv6Policy::Disabled => "suppress-aaaa",
+            Ipv6Policy::Block => "block",
+        }
+    }
 }
 
 impl std::str::FromStr for Ipv6Policy {
     type Err = String;
 
-    /// `proxy`, `direct` or `disabled`, in any letter case.
+    /// `proxy`, `direct`, `suppress-aaaa` or `block`, in any letter case.
+    /// `disabled` is the old name of `suppress-aaaa` and is still read.
     fn from_str(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "proxy" => Ok(Ipv6Policy::Proxy),
             "direct" => Ok(Ipv6Policy::Direct),
-            "disabled" => Ok(Ipv6Policy::Disabled),
-            other => Err(format!("`{other}` is not an IPv6 policy (proxy, direct or disabled)")),
+            "suppress-aaaa" | "disabled" => Ok(Ipv6Policy::Disabled),
+            "block" => Ok(Ipv6Policy::Block),
+            other => Err(format!("`{other}` is not an IPv6 policy (proxy, direct, suppress-aaaa or block)")),
         }
     }
 }
@@ -58,6 +90,75 @@ impl<'de> Deserialize<'de> for Ipv6Policy {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
         text.parse().map_err(de::Error::custom)
+    }
+}
+
+/// What happens to a name when a `geosite:` / `rule-set:` key cannot be
+/// evaluated: the set does not exist, or its data is not loaded (a rule set
+/// still being downloaded or unreadable, GEOSITE data missing). The name may
+/// or may not belong to the set, so where it would have gone is not known.
+///
+/// `on-policy-unavailable` in the `dns:` section; Ferry's own key.
+///
+/// The choice is only consulted when it makes a difference. In
+/// `nameserver-policy` / `proxy-server-nameserver-policy`: a name an earlier
+/// entry claims is not affected, and neither is a name that would reach the
+/// very same servers whether the set holds it or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnPolicyUnavailable {
+    /// The default. The name is not sent to any server it might not belong
+    /// to: the lookup fails (`SERVFAIL` to an application), with the reason.
+    /// Elsewhere the choice that asks the fewest servers is taken: a name
+    /// that may be in a `fallback-filter.geosite` category is asked of the
+    /// fallback servers only, and in whitelist mode a name that may be in a
+    /// `fake-ip-filter` set gets a fake address.
+    #[default]
+    Reject,
+    /// The set is taken to hold the name: it goes to that entry's servers
+    /// (the first such entry in configuration order). Elsewhere as `Reject`.
+    Policy,
+    /// The set is taken not to hold the name: the entry is passed over, and
+    /// later entries or `nameserver` / `fallback` get the name. This is what
+    /// mihomo does, and what Ferry did before this option existed; it sends
+    /// names of the set to servers the entry was written to keep them from.
+    Skip,
+}
+
+impl OnPolicyUnavailable {
+    /// As written in the configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnPolicyUnavailable::Reject => "reject",
+            OnPolicyUnavailable::Policy => "policy",
+            OnPolicyUnavailable::Skip => "skip",
+        }
+    }
+
+    /// What a set that cannot be asked means for names, for findings.
+    pub fn effect(self) -> &'static str {
+        match self {
+            OnPolicyUnavailable::Reject => {
+                "names it may hold are not resolved and not sent to other servers (on-policy-unavailable: reject)"
+            }
+            OnPolicyUnavailable::Policy => "it is taken to hold every name no earlier entry claims (on-policy-unavailable: policy)",
+            OnPolicyUnavailable::Skip => {
+                "it is taken to hold no name, so names of the set go to the other servers (on-policy-unavailable: skip)"
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for OnPolicyUnavailable {
+    type Err = String;
+
+    /// `reject`, `policy` or `skip`, in any letter case.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "reject" => Ok(OnPolicyUnavailable::Reject),
+            "policy" => Ok(OnPolicyUnavailable::Policy),
+            "skip" => Ok(OnPolicyUnavailable::Skip),
+            other => Err(format!("`{other}` is not a choice for on-policy-unavailable (reject, policy or skip)")),
+        }
     }
 }
 
@@ -183,6 +284,9 @@ pub struct DnsConfig {
     /// servers travel as the routing rules say, through the
     /// [`UpstreamDialer`](crate::UpstreamDialer) hook.
     pub respect_rules: bool,
+    /// `on-policy-unavailable`: what happens to a name when a `geosite:` /
+    /// `rule-set:` key cannot be evaluated. Default: [`OnPolicyUnavailable::Reject`].
+    pub on_policy_unavailable: OnPolicyUnavailable,
     pub cache: CacheConfig,
 }
 
@@ -205,6 +309,7 @@ impl Default for DnsConfig {
             proxy_server_nameservers: Vec::new(),
             proxy_server_nameserver_policy: Vec::new(),
             respect_rules: false,
+            on_policy_unavailable: OnPolicyUnavailable::Reject,
             cache: CacheConfig::default(),
         }
     }
@@ -442,7 +547,7 @@ impl Planner<'_> {
             }
             for part in &parts {
                 if let KeyPart::Set(key) = part {
-                    self.check_set(key, &context, "names in it are not sent to this entry's servers");
+                    self.check_set(key, &context, None);
                 }
             }
             let servers = self.servers(&entry.servers, role, &context);
@@ -472,8 +577,12 @@ impl Planner<'_> {
         out
     }
 
-    /// Warns when a `geosite:` / `rule-set:` key cannot be looked up.
-    fn check_set(&mut self, key: &SetKey, context: &str, effect: &str) {
+    /// Warns when a `geosite:` / `rule-set:` key cannot be evaluated, and
+    /// says what that means for names under the configured
+    /// `on-policy-unavailable`. `effect` overrides that text where the
+    /// choice does not decide (the fake-IP and fallback filters).
+    fn check_set(&mut self, key: &SetKey, context: &str, effect: Option<&str>) {
+        let effect = effect.unwrap_or(self.cfg.on_policy_unavailable.effect());
         let Some(sets) = self.hooks.domain_sets.as_deref() else {
             self.report.warn(
                 "domain-set-unsupported",
@@ -482,7 +591,10 @@ impl Planner<'_> {
             return;
         };
         if key.contains(Some(sets), "probe.invalid").is_none() {
-            self.report.warn("domain-set-missing", format!("{context}: {} does not exist; {effect}", key.describe()));
+            self.report.warn(
+                "domain-set-missing",
+                format!("{context}: {} cannot be evaluated (no such set, or its data is not loaded); {effect}", key.describe()),
+            );
         }
     }
 }
@@ -596,7 +708,11 @@ pub(crate) fn plan(cfg: &DnsConfig, hooks: &DnsHooks) -> Plan {
         }
         for code in &filter.geosite {
             let key = SetKey::Geosite(code.trim().to_ascii_lowercase());
-            p.check_set(&key, "fallback-filter.geosite", "names in it are not sent to the fallback servers only");
+            let effect = match cfg.on_policy_unavailable {
+                OnPolicyUnavailable::Skip => "names in it are asked of the main servers too (on-policy-unavailable: skip)",
+                _ => "until it can be asked, every name is asked of the fallback servers only, so that none of its names reaches the main servers",
+            };
+            p.check_set(&key, "fallback-filter.geosite", Some(effect));
         }
         Some(GroupPlan { name: "fallback".to_string(), servers })
     };
@@ -643,7 +759,14 @@ pub(crate) fn plan(cfg: &DnsConfig, hooks: &DnsHooks) -> Plan {
     for entry in &cfg.fake_ip_filter {
         for part in split_key(entry) {
             if let KeyPart::Set(key) = part {
-                p.check_set(&key, "fake-ip-filter", "names in it are not treated as listed");
+                let effect = match (cfg.fake_ip_filter_mode, cfg.on_policy_unavailable) {
+                    (FakeIpFilterMode::Blacklist, _) => "until it can be asked, its names get fake addresses like any other name",
+                    (FakeIpFilterMode::Whitelist, OnPolicyUnavailable::Skip) => {
+                        "its names get real answers instead of fake addresses (on-policy-unavailable: skip)"
+                    }
+                    (FakeIpFilterMode::Whitelist, _) => "until it can be asked, every name gets a fake address, so that none of its names is sent to a server",
+                };
+                p.check_set(&key, "fake-ip-filter", Some(effect));
             }
         }
     }
@@ -802,8 +925,9 @@ pub struct RawFallbackFilter {
 /// The profile's `dns:` section, with mihomo's key names. Deserialize it
 /// from the YAML mapping, then call [`to_config`](Self::to_config).
 ///
-/// `ipv6-policy` (`proxy` / `direct` / `disabled`) is Ferry's own key; all
-/// others are mihomo's. Keys this type does not know end up in `other`.
+/// `ipv6-policy` (`proxy` / `direct` / `suppress-aaaa`, formerly `disabled` / `block`) and
+/// `on-policy-unavailable` (`reject` / `policy` / `skip`, see
+/// [`OnPolicyUnavailable`]) are Ferry's own keys; all others are mihomo's. Keys this type does not know end up in `other`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawDnsConfig {
@@ -813,6 +937,8 @@ pub struct RawDnsConfig {
     pub enhanced_mode: Option<String>,
     pub listen: Option<String>,
     pub respect_rules: Option<bool>,
+    /// Ferry's own key: `reject` (the default), `policy` or `skip`.
+    pub on_policy_unavailable: Option<String>,
     pub fake_ip_range: Option<String>,
     pub fake_ip_range6: Option<String>,
     #[serde(deserialize_with = "string_list")]
@@ -897,6 +1023,13 @@ impl RawDnsConfig {
         cfg.proxy_server_nameservers = self.proxy_server_nameserver.clone();
         cfg.proxy_server_nameserver_policy = self.proxy_server_nameserver_policy.clone();
         cfg.respect_rules = self.respect_rules.unwrap_or(false);
+        if let Some(written) = self.on_policy_unavailable.as_deref().filter(|w| !w.trim().is_empty()) {
+            match written.parse() {
+                Ok(choice) => cfg.on_policy_unavailable = choice,
+                // The default is the choice that sends nothing anywhere.
+                Err(why) => note("on-policy-unavailable-unknown", format!("{why}; reject is used")),
+            }
+        }
 
         if let Some(mode) = self.enhanced_mode.as_deref().map(|m| m.trim().to_ascii_lowercase()) {
             if mode != "fake-ip" && !mode.is_empty() {
@@ -913,5 +1046,49 @@ impl RawDnsConfig {
             note("unknown-key", format!("`{key}` is not supported and has no effect"));
         }
         (cfg, problems)
+    }
+}
+
+/// P5 item 06: the names of the IPv6 policies. The one that only suppresses
+/// AAAA answers is `suppress-aaaa`; `disabled`, its old name, still reads
+/// as exactly that and never as `block`.
+#[cfg(test)]
+mod ipv6_policy_names {
+    use super::*;
+
+    #[test]
+    fn old_and_new_names_are_read_and_block_is_its_own_policy() {
+        for (text, policy) in [
+            ("proxy", Ipv6Policy::Proxy),
+            ("direct", Ipv6Policy::Direct),
+            ("disabled", Ipv6Policy::Disabled),
+            ("suppress-aaaa", Ipv6Policy::Disabled),
+            (" Suppress-AAAA ", Ipv6Policy::Disabled),
+            ("block", Ipv6Policy::Block),
+            ("BLOCK", Ipv6Policy::Block),
+        ] {
+            assert_eq!(text.parse::<Ipv6Policy>(), Ok(policy), "{text}");
+        }
+        for bad in ["off", "none", "", "disable", "blocked"] {
+            assert!(bad.parse::<Ipv6Policy>().is_err(), "{bad} must not be read as some policy");
+        }
+        // What is written back never says "disabled".
+        assert_eq!(Ipv6Policy::Disabled.as_str(), "suppress-aaaa");
+        for policy in [Ipv6Policy::Proxy, Ipv6Policy::Direct, Ipv6Policy::Disabled, Ipv6Policy::Block] {
+            assert_eq!(policy.as_str().parse::<Ipv6Policy>(), Ok(policy));
+        }
+        assert!(Ipv6Policy::Proxy.answers_aaaa() && Ipv6Policy::Direct.answers_aaaa());
+        assert!(!Ipv6Policy::Disabled.answers_aaaa() && !Ipv6Policy::Block.answers_aaaa());
+
+        // In a profile's dns section, and the old boolean beside it.
+        let read = |yaml: &str| -> Ipv6Policy {
+            let raw: RawDnsConfig = serde_yaml_ng::from_str(yaml).unwrap();
+            raw.to_config().0.effective_ipv6_policy()
+        };
+        assert_eq!(read("ipv6-policy: disabled"), Ipv6Policy::Disabled);
+        assert_eq!(read("ipv6-policy: suppress-aaaa"), Ipv6Policy::Disabled);
+        assert_eq!(read("ipv6-policy: block"), Ipv6Policy::Block);
+        assert_eq!(read("ipv6: false"), Ipv6Policy::Disabled, "the old boolean is AAAA suppression, not a block");
+        assert_eq!(read("ipv6: true\nipv6-policy: block"), Ipv6Policy::Block, "ipv6-policy decides when both are written");
     }
 }
