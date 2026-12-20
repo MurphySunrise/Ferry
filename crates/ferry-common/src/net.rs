@@ -95,11 +95,23 @@ fn keep_alive(stream: &TcpStream) {
 /// Connects a TCP socket to `addr`, pinned to the outbound interface unless
 /// `addr` is on this machine.
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
+    // A burst of local clients can finish the SOCKS handshake faster
+    // than a local service drains its listen queue. Bound only in-flight
+    // loopback connects. Established streams and WAN dials hold no slots.
+    static LOCAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let _slot = if addr.ip().to_canonical().is_loopback() {
+        Some(tokio::time::timeout_at(deadline, LOCAL.acquire()).await
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "本机连接队列已满"))?
+            .map_err(io::Error::other)?)
+    } else {
+        None
+    };
     let socket = if addr.is_ipv6() { TcpSocket::new_v6()? } else { TcpSocket::new_v4()? };
     if !stays_local(addr.ip()) {
         pin(SockRef::from(&socket), addr.is_ipv6())?;
     }
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(addr))
+    let stream = tokio::time::timeout_at(deadline, socket.connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("connect to {addr} timed out")))??;
     stream.set_nodelay(true)?;
@@ -574,6 +586,24 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn p54_loopback_slots_are_released_before_the_connections_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut pending = tokio::task::JoinSet::new();
+        for _ in 0..48 {
+            pending.spawn(connect_tcp(addr));
+        }
+        let mut held = Vec::new();
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            while let Some(result) = pending.join_next().await {
+                held.push(result.unwrap().unwrap());
+                held.push(listener.accept().await.unwrap().0);
+            }
+        }).await.expect("established sockets must not consume dial slots");
+        assert_eq!(held.len(), 96);
     }
 
     /// Outgoing connections probe an idle peer after a minute instead of the

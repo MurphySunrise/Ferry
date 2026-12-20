@@ -63,10 +63,19 @@ impl Rng {
     }
 }
 
+// Distinguish a completed SOCKS handshake from a connection that
+// reached the fake upstream and the echo server.
+static ACCEPT_DIRECT: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_PROXY: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_UPSTREAM: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
+
 async fn tcp_echo(port: u16) {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("echo port");
     loop {
         let Ok((mut s, _)) = listener.accept().await else { continue };
+        let accepted = if port == DIRECT_ECHO { &ACCEPT_DIRECT } else { &ACCEPT_PROXY };
+        accepted.fetch_add(1, Relaxed);
         tokio::spawn(async move {
             let (mut r, mut w) = s.split();
             let _ = tokio::io::copy(&mut r, &mut w).await;
@@ -90,6 +99,7 @@ async fn upstream(port: u16) {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("upstream port");
     loop {
         let Ok((mut s, _)) = listener.accept().await else { continue };
+        ACCEPT_UPSTREAM.fetch_add(1, Relaxed);
         tokio::spawn(async move {
             let mut head = [0u8; 2];
             s.read_exact(&mut head).await.ok()?;
@@ -113,7 +123,15 @@ async fn upstream(port: u16) {
                 _ => return None,
             };
             let port = s.read_u16().await.ok()?;
-            let mut out = TcpStream::connect((host.as_str(), port)).await.ok()?;
+            let mut out = match TcpStream::connect((host.as_str(), port)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if UPSTREAM_ERRORS.fetch_add(1, Relaxed) == 0 {
+                        eprintln!("mock upstream connect: {e}");
+                    }
+                    return None;
+                }
+            };
             s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
             let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
             Some(())
@@ -330,6 +348,9 @@ async fn concurrent(mixed: u16, pid: u32, n: usize, secs: u64) {
     for t in tasks {
         let _ = t.await;
     }
+    println!("accepted: direct echo {}, proxy {}, proxied echo {}, upstream dial failures {}",
+        ACCEPT_DIRECT.load(Relaxed), ACCEPT_UPSTREAM.load(Relaxed),
+        ACCEPT_PROXY.load(Relaxed), UPSTREAM_ERRORS.load(Relaxed));
     println!("peak rss {peak:.1} MB, peak fds {peak_fds}");
     report("closed", pid, &c, started);
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -483,14 +504,20 @@ async fn soak(mixed: u16, pid: u32, secs: u64) {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| -> u64 { args.get(i).and_then(|s| s.parse().ok()).expect("see the usage in the source") };
-    tokio::spawn(tcp_echo(DIRECT_ECHO));
-    tokio::spawn(tcp_echo(PROXIED_ECHO));
-    tokio::spawn(udp_echo(UDP_ECHO));
-    tokio::spawn(upstream(UPSTREAM));
+    // A burst of clients sharing the same scheduler with their fake
+    // servers can starve accept() and overflow the loopback listen queue.
+    // Keep the burst unchanged and give the servers their own workers.
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3).enable_all().build().expect("echo runtime");
+    servers.spawn(tcp_echo(DIRECT_ECHO));
+    servers.spawn(tcp_echo(PROXIED_ECHO));
+    servers.spawn(udp_echo(UDP_ECHO));
+    servers.spawn(upstream(UPSTREAM));
     tokio::time::sleep(Duration::from_millis(200)).await;
     match args.first().map(String::as_str) {
         Some("conc") => concurrent(arg(1) as u16, arg(2) as u32, arg(3) as usize, arg(4)).await,
         Some("soak") => soak(arg(1) as u16, arg(2) as u32, arg(3)).await,
         _ => eprintln!("usage: soak conc <mixed port> <core pid> <connections> <seconds> | soak soak <mixed port> <core pid> <seconds>"),
     }
+    servers.shutdown_background();
 }
