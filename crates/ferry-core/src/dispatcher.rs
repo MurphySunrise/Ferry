@@ -173,6 +173,7 @@ pub struct Names {
 }
 
 pub struct Dispatcher {
+    pub(crate) app_exits: ArcSwap<crate::exits::Exits>,
     pub runtime: ArcSwap<Runtime>,
     pub names: ArcSwap<Names>,
     pub stats: Arc<Stats>,
@@ -247,6 +248,7 @@ impl Dispatcher {
     pub fn new(names: Names, stats: Arc<Stats>) -> Dispatcher {
         Dispatcher {
             runtime: ArcSwap::from_pointee(Runtime::default()),
+            app_exits: ArcSwap::from_pointee(Default::default()),
             names: ArcSwap::from_pointee(names),
             stats,
             mode: AtomicU8::new(Mode::Rule as u8),
@@ -398,6 +400,31 @@ impl Dispatcher {
                     });
                 }
             }
+        }
+        // Protected traffic may never use a group fallback, another
+        // listener policy, IPv6-direct, global mode or the no-profile default.
+        if let Some((app, pin)) = self.app_exits.load().matched(session) {
+            let refuse = |why: &str| Decision::Refuse(Refusal {
+                reason: format!("{} 出口保护：{why}", app.label()),
+                rule: Some(format!("{} → {}", app.label(), pin.name)),
+                decided: Some(("AppExit".into(), app.label().into(), "REJECT".into())),
+            });
+            if app == crate::exits::App::Claude && session.network == Network::Udp {
+                return refuse("禁止 UDP，应用可改用 TCP");
+            }
+            if session.special_proxy.as_ref().is_some_and(|p| p != &pin.name) {
+                return refuse("独立监听器的出口与指定出口冲突");
+            }
+            if !pin.valid(&rt.registry, app) {
+                return refuse("节点不可用或配置已变化，请核对后重新确认");
+            }
+            return match to(&pin.name, "AppExit", app.label()) {
+                Decision::Go(route) if route.fallback.is_none()
+                    && !matches!(route.node.outbound.kind(), "Direct" | "Reject")
+                    && rt.registry.exit_ids.get(&route.node.name).is_some_and(|id| pin.members.contains(id)) =>
+                    Decision::Go(route),
+                _ => refuse("没有可用的已确认出口，连接已停止"),
+            };
         }
         // A listener with its own proxy sends everything there, in every
         // mode and past every rule; if that proxy cannot carry it, nothing
@@ -567,7 +594,8 @@ impl Dispatcher {
     /// reading of the table.
     #[must_use]
     fn identify(&self, rt: &Runtime, session: &mut Session, remote: Option<SocketAddr>, since: Instant) -> bool {
-        let decides_route = self.mode() == Mode::Rule && session.special_proxy.is_none() && rt.rules.uses_process();
+        let decides_route = self.app_exits.load().enabled()
+            || (self.mode() == Mode::Rule && session.special_proxy.is_none() && rt.rules.uses_process());
         session.process = None;
         session.process_path = None;
         session.process_pid = None;
@@ -632,7 +660,7 @@ impl Dispatcher {
     /// name: only when it came addressed to a bare IP, rules are in play, and
     /// the port is one where the client speaks first.
     fn should_sniff(&self, session: &Session) -> bool {
-        self.mode() == Mode::Rule
+        (self.mode() == Mode::Rule || self.app_exits.load().claude.is_some())
             && matches!(session.target.host, Host::Ip(_))
             && crate::sniff::PORTS.contains(&session.target.port)
     }
@@ -2448,6 +2476,61 @@ mod tests {
         assert_eq!(world.sent()[0].0, "node-a");
         app.close().await;
         app2.close().await;
+    }
+
+    #[tokio::test]
+    async fn app_exit_guards_are_independent_of_mode_and_refuse_changed_routes() {
+        use crate::exits::{App as Kind, Exits, Pin};
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,DIRECT"]);
+        let mut rt = world.runtime(&["MATCH,DIRECT"]);
+        let r = &mut Arc::get_mut(&mut rt).unwrap().registry;
+        r.exit_ids.insert("node-a".into(), [1;32]);
+        r.exit_ids.insert("node-b".into(), [2;32]);
+        r.add_group(Group::new("line",GroupKind::Fallback,vec!["node-a".into(),"node-b".into()]));
+        assert!(Pin::create(r,"DIRECT",Kind::Claude).is_err());
+        assert!(Pin::create(r,"PROXY",Kind::Claude).is_err());
+        let pins = Exits {
+            claude: Some(Pin::create(r,"line",Kind::Claude).unwrap()),
+            skydive: Some(Pin::create(r,"node-b",Kind::Skydive).unwrap()),
+            udp_target: Some("192.0.2.9:3478".parse().unwrap()),
+        };
+        d.app_exits.store(Arc::new(pins));
+        d.runtime.store(rt.clone());
+        let src = "192.0.2.1:42100".parse().unwrap();
+        let mut web = Session::new(Network::Tcp, InboundKind::Tun, src, Target::domain("API.Claude.AI.",443));
+        for mode in [Mode::Direct,Mode::Rule,Mode::Global] {
+            d.set_mode(mode);
+            assert!(matches!(d.route(&rt,&mut web).await,Decision::Go(r) if r.node.name == "node-a"));
+        }
+        d.set_mode(Mode::Direct);
+        web.network = Network::Udp;
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Refuse(_)));
+        web.network = Network::Tcp;
+        web.target = Target::domain("notclaude.ai",443);
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Go(r) if r.node.name == "DIRECT"));
+        web.process = Some("Claude Helper (Renderer)".into());
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Go(r) if r.node.name == "node-a"));
+        web.special_proxy = Some("DIRECT".into());
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Refuse(_)));
+        web.special_proxy = None;
+        rt.registry.node("node-a").unwrap().record(0);
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Go(r) if r.node.name == "node-b"));
+        rt.registry.node("node-b").unwrap().record(0);
+        assert!(matches!(d.route(&rt,&mut web).await,Decision::Refuse(_)));
+        assert!(matches!(d.route(&world.runtime(&["MATCH,DIRECT"]),&mut web).await,Decision::Refuse(_)));
+
+        let mut app = App::open_from(&d,InboundKind::Tun,src,Target::from_host_port("192.0.2.9",3478));
+        app.ask("192.0.2.9:3478",b"1").await.unwrap();
+        *app.source.lock() = Some("192.0.2.1:42101".parse().unwrap());
+        app.ask("192.0.2.9:3478",b"2").await.unwrap();
+        let sent = world.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|(via,_)| via == "node-b"));
+        d.runtime.store(world.runtime(&["MATCH,DIRECT"]));
+        assert!(app.ask("192.0.2.9:3478",b"3").await.is_none());
+        assert!(world.sent().is_empty());
+        app.close().await;
     }
 
     /// 8.2: a port shared by two programs is ambiguous; a program rule

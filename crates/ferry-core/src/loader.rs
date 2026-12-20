@@ -336,7 +336,7 @@ fn load_provider(
             node.name = take(&node.name, registry);
             match build_node(&node, dialer_for(&node, ctx)) {
                 Ok(outbound) => {
-                    registry.add_proxy_node(outbound, &node.server, dialer_for(&node, ctx));
+                    registry.add_configured(outbound, &node, dialer_for(&node, ctx));
                 }
                 Err(e) => {
                     let reason = unusable_reason(&node, &e);
@@ -446,7 +446,7 @@ fn build(profile: &Profile, ctx: &LoadContext<'_>, state: RuntimeState) -> Loade
     for cfg in &profile.proxies {
         match build_node(cfg, dialer_for(cfg, ctx)) {
             Ok(node) => {
-                if registry.add_proxy_node(node, &cfg.server, dialer_for(cfg, ctx)) {
+                if registry.add_configured(node, cfg, dialer_for(cfg, ctx)) {
                     profile_nodes.push(cfg.name.clone());
                     node_types.insert(cfg.name.clone(), cfg.kind.clone());
                 } else {

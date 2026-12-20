@@ -53,6 +53,7 @@ pub struct Settings {
     /// (compared like `PROCESS-NAME`) or full paths. Their sockets bound to
     /// a physical interface's IPv4 address are steered.
     pub strict_apps: Vec<String>,
+    pub app_exits: crate::exits::Exits,
     /// Strict mode's static destinations, steered for every program.
     pub strict_targets: Vec<TargetSetting>,
     /// The user's own rules, placed before the active profile's.
@@ -71,6 +72,14 @@ pub struct Settings {
     pub on_failure: HashMap<String, HashMap<String, String>>,
 }
 
+impl Settings {
+    fn effective_scope(&self) -> (Vec<String>, Vec<TargetSetting>) {
+        let (mut apps, mut targets) = (self.strict_apps.clone(), self.strict_targets.clone());
+        self.app_exits.extend_scope(&mut apps, &mut targets);
+        (apps, targets)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -82,6 +91,7 @@ impl Default for Settings {
             tun: false,
             tun_strict: false,
             strict_apps: Vec::new(),
+            app_exits: Default::default(),
             strict_targets: Vec::new(),
             custom_rules: Vec::new(),
             active_profile: None,
@@ -425,13 +435,11 @@ fn make_dns(profile: Option<&Profile>, dialer: &Arc<crate::dns::RuleDialer>) -> 
     }
 }
 
-fn load_settings(dir: &std::path::Path) -> Settings {
+fn load_settings(dir: &std::path::Path) -> anyhow::Result<Settings> {
     match std::fs::read(dir.join("settings.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            eprintln!("settings.json 无法解析，使用默认设置：{e}");
-            Settings::default()
-        }),
-        Err(_) => Settings::default(),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("设置损坏，无法确认应用出口，已停止启动：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -462,7 +470,7 @@ impl Core {
                 dir.display()
             );
         }
-        let mut settings = load_settings(&dir);
+        let mut settings = load_settings(&dir)?;
         let secret = load_or_create_secret(&dir, owner_uid.filter(|_| privileged))?;
         logs.set_level(&settings.log_level);
         let profiles = ProfileStore::open(&dir.join("profiles"))?;
@@ -513,6 +521,7 @@ impl Core {
         #[cfg(feature = "full")]
         dialer.set_ipv6(dns.ipv6_policy().answers_aaaa());
         let dispatcher = Arc::new(Dispatcher::new(names, stats.clone()));
+        dispatcher.app_exits.store(Arc::new(settings.app_exits.clone()));
         dispatcher.set_mode(Mode::parse(&settings.mode).unwrap_or(Mode::Rule));
         #[cfg(feature = "full")]
         dns_dialer.attach(&dispatcher);
@@ -658,7 +667,16 @@ impl Core {
         let bytes = serde_json::to_vec_pretty(settings)
             .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))?;
         fsutil::write_private(&self.dir.join("settings.json"), &bytes)
-            .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))
+            .map_err(|e| CoreError::Internal(format!("设置没能保存：{e}")))?;
+        if self.privileged {
+            // Keep the GUI crash guard working without granting read
+            // access to private settings or profile metadata.
+            let guard = serde_json::json!({"mixedPort":settings.mixed_port,"sysProxy":settings.sys_proxy});
+            if let Err(e) = fsutil::write(&self.dir.join("proxy-guard.json"), guard.to_string().as_bytes()) {
+                warn!("代理恢复提示未能更新：{e}");
+            }
+        }
+        Ok(())
     }
 
     fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
@@ -678,6 +696,55 @@ impl Core {
         self.update_settings(|s| s.mode = mode.as_str().to_string());
         self.stats.close_all();
         info!("模式切换为 {}", mode.as_str());
+    }
+
+    pub async fn set_exit(&self, app: crate::exits::App, name: String, target: Option<SocketAddr>, revision: &str, restore: Option<crate::exits::Pin>) -> CoreResult<()> {
+        use crate::exits::{App, Pin};
+        let _guard = self.reload_lock.lock().await;
+        let rt = self.dispatcher.runtime.load_full();
+        if rt.registry.revision() != revision {
+            return Err(CoreError::Conflict("配置已更新，请刷新并重新核对出口".into()));
+        }
+        let mut exits = self.settings().app_exits;
+        // On transfer to a fresh service, retain the exact old pin even
+        // before profiles exist. No connection can use it until verified.
+        let choice = if let Some(saved) = restore {
+            if !self.privileged || !self.profiles.list().is_empty() || saved.name.is_empty()
+                || saved.name != name || saved.members.is_empty() || saved.members.len() > 4096 {
+                return Err(CoreError::BadRequest("不能恢复此应用的出口记录".into()));
+            }
+            Some(saved)
+        } else if name.is_empty() {
+            None
+        } else {
+            Some(Pin::create(&rt.registry, &name, app).map_err(|e| CoreError::BadRequest(e.into()))?)
+        };
+        if let Some(addr) = target {
+            if app != App::Skydive || choice.is_none() || !addr.is_ipv4() || addr.port() == 0 || crate::geoip::is_lan(addr.ip()) {
+                return Err(CoreError::BadRequest("仅可给已指定出口的 Skydive 设置公网 IPv4 和 UDP 端口".into()));
+            }
+        }
+        match app {
+            App::Claude => exits.claude = choice,
+            App::Skydive => {
+                exits.skydive = choice;
+                exits.udp_target = target;
+            }
+        }
+        let mut apps = self.settings().strict_apps;
+        let mut targets = self.settings().strict_targets;
+        exits.extend_scope(&mut apps, &mut targets);
+        crate::strict::check_targets(&targets).map_err(CoreError::BadRequest)?;
+        self.save_settings(|s| s.app_exits = exits.clone())?;
+        let old = self.dispatcher.app_exits.swap(Arc::new(exits.clone()));
+        if *old != exits {
+            self.stats.close_where(|conn| {
+                old.matched(&conn.session).is_some_and(|(a,_)| a == app)
+                    || exits.matched(&conn.session).is_some_and(|(a,_)| a == app)
+            });
+            self.strict_wake.notify_one();
+        }
+        Ok(())
     }
 
     pub fn auto_update(&self) -> bool {
@@ -1292,6 +1359,12 @@ impl Core {
         self.dispatcher.runtime.store(runtime.clone());
         if close_connections {
             self.stats.close_all();
+        } else {
+            let exits = self.dispatcher.app_exits.load();
+            if exits.enabled() {
+                self.stats.close_where(|c| exits.matched(&c.session)
+                    .is_some_and(|(app, pin)| !pin.valid(&runtime.registry, app)));
+            }
         }
         debug_assert_eq!(self.active_profile(), id);
         *self.load_error.lock() = None;
@@ -2199,8 +2272,9 @@ impl Core {
         {
             let settings = self.settings.lock();
             status.strict.enabled = settings.tun_strict;
-            status.strict.apps = settings.strict_apps.len();
-            status.strict.target_count = settings.strict_targets.len();
+            let (apps, targets) = settings.effective_scope();
+            status.strict.apps = apps.len();
+            status.strict.target_count = targets.len();
         }
         status.strict.switched_off = self.strict_error.lock().clone();
         status.strict.cleanup = self.strict_cleanup.lock().clone();
@@ -2511,7 +2585,7 @@ impl Core {
     /// the selected programs hold (reads the socket tables).
     #[cfg(feature = "full")]
     async fn current_scope(&self) -> Result<crate::strict::Scope, String> {
-        let (apps, targets) = self.strict_scope();
+        let (apps, targets) = self.settings.lock().effective_scope();
         let (_, targets) = crate::strict::check_targets(&targets).map_err(|e| format!("严格模式的目标设置有误：{e}"))?;
         let tunnel = crate::strict::tunnel_network(&self.fake_ip_range);
         tokio::task::spawn_blocking(move || crate::strict::scan(&apps, &targets, tunnel))
@@ -2711,7 +2785,8 @@ impl Core {
         use crate::strict::{self, Cadence};
         let (wanted, apps, targets) = {
             let s = self.settings.lock();
-            (s.tun && s.tun_strict, s.strict_apps.clone(), s.strict_targets.clone())
+            let (apps, targets) = s.effective_scope();
+            (s.tun && s.tun_strict, apps, targets)
         };
         if !wanted || !self.tun_status.lock().running {
             cadence.reset();

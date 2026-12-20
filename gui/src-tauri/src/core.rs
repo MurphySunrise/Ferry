@@ -87,6 +87,7 @@ impl Core {
         // covers a core that crashed with the proxy on and now cannot start.
         let settings_dir = if service_installed() { PathBuf::from(SERVICE_DIR) } else { data_dir.clone() };
         let saved: serde_json::Value = std::fs::read(settings_dir.join("settings.json"))
+            .or_else(|_| std::fs::read(settings_dir.join("proxy-guard.json")))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -343,11 +344,11 @@ impl Core {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
-        if result.is_ok() && install {
-            if let Err(e) = self.carry_over_to_service() {
-                eprintln!("could not carry subscriptions over to the service: {e}");
-            }
-        }
+        let result = if result.is_ok() && install {
+            self.carry_over_to_service().map_err(|_| "服务已安装，迁移未完成，请核对订阅和应用出口后再开启代理".to_owned())
+        } else {
+            result
+        };
         self.busy.store(false, Ordering::SeqCst);
         self.retry();
         result
@@ -375,6 +376,17 @@ impl Core {
         };
         let settings = read_json(self.data_dir.join("settings.json"));
         let index = read_json(self.data_dir.join("profiles").join("index.json"));
+        // Restore pinned identities before the first imported profile can
+        // become active. Never silently trust a new server with the same name.
+        for app in ["claude", "skydive"] {
+            let pin = &settings["appExits"][app];
+            if let Some(name) = pin["name"].as_str() {
+                let state = call("GET", "/ferry/app-exits", None)?;
+                let target = if app == "skydive" { settings["appExits"]["udpTarget"].clone() } else { Value::Null };
+                let body = json!({"revision":state["revision"],"app":app,"name":name,"restore":pin,"udpTarget":target});
+                call("PUT", "/ferry/app-exits", Some(&body))?;
+            }
+        }
         let was_active = settings["activeProfile"].as_str().unwrap_or_default();
 
         let mut activate = None;

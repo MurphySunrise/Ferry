@@ -36,6 +36,7 @@ maxminddb = "0.34.0"
 parking_lot = "0.13.0"
 rand = "0.10.5"
 regex = "1.13.2"
+ring = "0.17.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1.16.0"

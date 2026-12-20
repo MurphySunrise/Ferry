@@ -101,6 +101,7 @@ const LOAD_ERROR = { profile: 'p1', message: '订阅更新失败：下载到的�
 const blocked = () => runtime.config === 'blocked';
 
 const proxies = {};
+const appExits = { claude: null, skydive: null, udpTarget: null };
 const nodeNames = [];
 const regions = [['香港', 12, 45], ['日本', 10, 70], ['新加坡', 8, 85], ['美国', 8, 170], ['台湾', 4, 60], ['德国', 3, 230]];
 const nodeTypes = ['Shadowsocks', 'Trojan', 'Vmess', 'Vless'];
@@ -1114,6 +1115,19 @@ async function handle(req, res) {
 
   if (route === 'GET /version') return send(res, 200, { version: '0.1.0', ferry: true });
 
+  if (route === 'GET /ferry/app-exits' || route === 'PUT /ferry/app-exits') {
+    if (route.startsWith('PUT')) {
+      const body = await readJson(req);
+      if (!['skydive', 'claude'].includes(body.app)) return fail(res, 400, '未知应用');
+      appExits[body.app] = body.name || null;
+      if (body.app === 'skydive') appExits.udpTarget = body.udpTarget;
+    }
+    const describe = (app) => {
+      const choices = nodeNames.filter((name) => app !== 'skydive' || proxies[name]?.udp);
+      return { choices, name: appExits[app], verified: choices.includes(appExits[app]) };
+    };
+    return send(res, 200, { revision: 'demo', claude: describe('claude'), skydive: describe('skydive'), udpTarget: appExits.udpTarget });
+  }
   if (route === 'GET /configs') return send(res, 200, configs);
   if (route === 'PATCH /configs') {
     const body = await readJson(req);

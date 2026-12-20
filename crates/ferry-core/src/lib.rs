@@ -8,6 +8,7 @@ pub mod compat;
 pub mod config;
 pub mod core;
 pub mod dispatcher;
+pub mod exits;
 #[cfg(feature = "full")]
 pub mod dns;
 pub mod features;

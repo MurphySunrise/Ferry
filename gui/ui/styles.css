@@ -586,3 +586,9 @@ button.feature:hover { background: #f6f7f8; }
 .compat-item-list { max-height: 180px; margin-top: 3px; padding: 4px 8px; overflow-y: auto; border-radius: 4px; background: var(--surface-2); }
 .compat-item { padding: 1px 0; font-size: 11.5px; overflow-wrap: anywhere; }
 .compat-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.exit-controls { display: grid; gap: 8px; justify-items: end; }
+.exit-controls .exit-select { width: clamp(130px, 20vw, 220px); text-overflow: ellipsis; }
+.exit-controls .exit-target { width: 100%; min-width: 0; }
+.exit-status { margin-top: 5px; overflow-wrap: anywhere; font-weight: 500; }
+.exit-status.warn { color: var(--warn); }

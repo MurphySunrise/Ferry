@@ -72,6 +72,75 @@ export default {
       },
     });
 
+    // Application exits are local decisions, independent of subscription rules.
+    const exitList = h('div', { class: 'panel list' });
+    const exitsPanel = h('section', { class: 'settings-group' },
+      h('h2', { text: '应用出口保护' }), exitList,
+      h('div', { class: 'setting-detail listener-intro', text: '只保护进入 Ferry 的连接。节点配置变化时会暂停对应连接。要接管绑定物理网卡的流量，还需开启 TUN 和严格模式。' }));
+    let exitVersion = '';
+    let exitLast = 0;
+    let exitRequest = 0;
+    function showExits(data) {
+      if (!alive) return;
+      const version = JSON.stringify(data);
+      if (version === exitVersion) return;
+      exitVersion = version;
+      const controls = ['claude', 'skydive'].map((app) => {
+        const info = data[app];
+        const sky = app === 'skydive';
+        const label = sky ? 'Skydive' : 'Claude';
+        const select = h('select', { class: 'select exit-select', 'aria-label': label + ' 出口' },
+          h('option', { value: '', text: '按原规则' }),
+          info.choices.map((name) => h('option', { value: name, text: name })));
+        if (info.name && !info.choices.includes(info.name)) {
+          select.append(h('option', { value: info.name, disabled: true, text: info.name + '（不可用）' }));
+        }
+        select.value = info.name || '';
+        const target = h('input', { class: 'input exit-target', placeholder: '可选，目标 IPv4:端口',
+          'aria-label': 'Skydive UDP 目标', value: data.udpTarget || '', spellcheck: false });
+        const status = !info.name ? '未指定出口' : info.verified ? '配置已核对 · ' + info.name : '已阻止 · 原出口不可用或配置已改变';
+        const save = confirmButton('保存', '确认更改', async (button) => {
+          const udpTarget = sky && select.value && target.value.trim() ? target.value.trim() : null;
+          if (udpTarget && !/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/.test(udpTarget)) {
+            toast('请输入目标 IPv4 和端口，例如 192.0.2.1:3478', 'error');
+            return;
+          }
+          const body = { app, name: select.value, udpTarget, revision: data.revision };
+          await busy(button, '保存中…', () => attempt(async () => {
+            const response = await api('PUT', '/ferry/app-exits', body);
+            exitRequest++;
+            exitVersion = '';
+            showExits(response);
+            await refreshStatus();
+          }, label + ' 出口设置已保存'));
+        });
+        const description = sky
+          ? '选择支持 UDP 的节点。可选目标会匹配所有发往该地址和端口的本机 UDP，不受源端口变化影响。'
+          : '识别到的 Claude 进程和已知域名只使用指定节点或备用组，禁止 UDP。无法识别的其他连接按原规则处理。';
+        const detail = h('div', { class: 'exit-status' + (info.name && !info.verified ? ' warn' : ''), text: status });
+        const sync = () => { target.disabled = !select.value; };
+        select.addEventListener('change', sync);
+        sync();
+        return row(label, [description, detail], h('div', { class: 'exit-controls' },
+          h('div', { class: 'inline-form' }, select, save), sky && target));
+      });
+      exitList.replaceChildren(...controls);
+    }
+    async function loadExits() {
+      if (Date.now() - exitLast < 3000) return;
+      exitLast = Date.now();
+      const id = ++exitRequest;
+      try {
+        const data = await api('GET', '/ferry/app-exits');
+        if (id === exitRequest) showExits(data);
+      } catch {
+        if (alive && id === exitRequest) {
+          exitVersion = '';
+          exitList.replaceChildren(row('无法核对应用出口', '请确认当前内核和界面版本一致。', null));
+        }
+      }
+    }
+
     // ---- launch at login
     const autostart = toggle({
       label: '开机启动',
@@ -538,6 +607,7 @@ export default {
         row('混合端口', ['HTTP 和 SOCKS5 共用这一个本地端口', mixedState], portForm),
         row('允许局域网连接', '打开后，同一网络里的其他设备可以把这台电脑当作代理', lan),
       ),
+      exitsPanel,
       group('订阅', row('自动更新订阅', ['按订阅服务器建议的间隔重新下载；服务器没有说明时每天一次', providersState], autoUpdate)),
       group('启动', row('开机启动', '登录系统后自动在菜单栏运行，不弹出窗口', autostart)),
       sections.service,
@@ -608,11 +678,12 @@ export default {
       advancedNote.className = `summary-note${attention.length ? ' warn' : ''}`;
     }
 
-    const offs = [on('status', render), on('status', () => loadListeners()), on('status', () => loadDns()), on('connections', renderPicker)];
+    const offs = [on('status', render), on('status', loadExits), on('status', () => loadListeners()), on('status', () => loadDns()), on('connections', renderPicker)];
     render();
     loadListeners(true);
     renderApps();
     loadAutostart();
+    loadExits();
     loadCore();
 
     return () => {

@@ -729,6 +729,8 @@ const MAX_DEPTH: usize = 16;
 /// Every outbound of the active profile, by name.
 #[derive(Default)]
 pub struct Registry {
+    revision: std::sync::OnceLock<String>,
+    pub(crate) exit_ids: HashMap<String, [u8; 32]>,
     nodes: HashMap<String, Arc<Node>>,
     groups: HashMap<String, Arc<Group>>,
     /// Nodes and groups the profile declares that could not be built, with
@@ -751,6 +753,10 @@ pub struct Registry {
 pub const GLOBAL: &str = "GLOBAL";
 
 impl Registry {
+    pub fn revision(&self) -> &str {
+        self.revision.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+    }
+
     pub fn add_node(&mut self, outbound: Arc<dyn Outbound>) -> bool {
         let name = outbound.name().to_string();
         if self.declares(&name) {
@@ -872,6 +878,20 @@ impl Registry {
     /// Adds a proxy node together with its server host name, so that a test
     /// can try each address the name resolves to. An IP literal has nothing to
     /// choose from and is added as a plain node.
+    pub(crate) fn add_configured(&mut self, outbound: Arc<dyn Outbound>, cfg: &ferry_common::ProxyConfig, dialer: &Dialer) -> bool {
+        let eligible = !matches!(outbound.kind(), "Direct" | "Reject") && !cfg.server.is_empty() && cfg.port != 0;
+        if !self.add_proxy_node(outbound, &cfg.server, dialer) { return false; }
+        if eligible {
+            if let Ok(bytes) = serde_json::to_vec(cfg) {
+                let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+                let mut id = [0; 32];
+                id.copy_from_slice(digest.as_ref());
+                self.exit_ids.insert(cfg.name.clone(), id);
+            }
+        }
+        true
+    }
+
     pub fn add_proxy_node(&mut self, outbound: Arc<dyn Outbound>, server: &str, dialer: &Dialer) -> bool {
         let name = outbound.name().to_string();
         if self.declares(&name) {

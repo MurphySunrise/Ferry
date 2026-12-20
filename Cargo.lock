@@ -1432,6 +1432,7 @@ dependencies = [
  "rand 0.10.5",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",

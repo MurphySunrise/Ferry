@@ -73,6 +73,7 @@ pub fn router(core: App) -> Router {
         .route("/ferry/dns/flush", axum::routing::post(flush_dns))
         .route("/ferry/sysproxy", get(get_sysproxy).put(set_sysproxy))
         .route("/ferry/tun", put(set_tun))
+        .route("/ferry/app-exits", get(get_exits).put(set_exit))
         .route("/ferry/tun/strict-scope", get(get_strict_scope).put(set_strict_scope))
         .route("/ferry/autoupdate", put(set_auto_update))
         .route("/ferry/rules", get(get_custom_rules).put(set_custom_rules))
@@ -408,6 +409,48 @@ async fn set_group_failure(
     let policy = OnFailure::parse(&body.policy).ok_or_else(|| bad_request("policy 只能是 reject 或 direct"))?;
     core.set_group_failure(&group, policy).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_exits(State(core): State<App>) -> Json<Value> {
+    use crate::exits::{App as Kind, Pin};
+    let rt = core.dispatcher.runtime.load();
+    let r = &rt.registry;
+    let exits = core.dispatcher.app_exits.load();
+    let describe = |app, saved: &Option<Pin>| {
+        let choices: Vec<_> = r.group_order.iter().chain(&r.node_order)
+            .filter(|n| Pin::create(r, n, app).is_ok()).collect();
+        json!({
+            "choices": choices,
+            "name": saved.as_ref().map(|p| &p.name),
+            "verified": saved.as_ref().is_some_and(|p| p.valid(r, app)),
+        })
+    };
+    Json(json!({
+        "revision": r.revision(),
+        "claude": describe(Kind::Claude, &exits.claude),
+        "skydive": describe(Kind::Skydive, &exits.skydive),
+        "udpTarget": exits.udp_target
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExitRequest {
+    restore: Option<crate::exits::Pin>,
+    revision: String,
+    app: String,
+    name: String,
+    udp_target: Option<std::net::SocketAddr>,
+}
+
+async fn set_exit(State(core): State<App>, Json(body): Json<ExitRequest>) -> ApiResult<Json<Value>> {
+    let app = match body.app.as_str() {
+        "claude" => crate::exits::App::Claude,
+        "skydive" => crate::exits::App::Skydive,
+        _ => return Err(bad_request("未知应用")),
+    };
+    core.set_exit(app, body.name, body.udp_target, &body.revision, body.restore).await?;
+    Ok(get_exits(State(core)).await)
 }
 
 async fn get_custom_rules(State(core): State<App>) -> Json<Value> {
@@ -932,6 +975,45 @@ async fn delete_profile(State(core): State<App>, Path(id): Path<String>) -> ApiR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn application_exit_pins_survive_restart_but_not_a_same_name_replacement() {
+        use crate::core::testing::{seed, start, TempDir};
+        let dir = TempDir::new("exit-pins");
+        let yaml = "proxies:\n  - {name: fixed, type: http, server: 127.0.0.1, port: 18001}\n  - {name: voice, type: socks5, server: 127.0.0.1, port: 18002, udp: true}\nrules:\n  - MATCH,DIRECT\n";
+        let id = seed(&dir, yaml);
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let Json(first) = get_exits(State(core.clone())).await;
+        let request = |app: &str, name: &str| Json(ExitRequest {
+            revision: first["revision"].as_str().unwrap().into(), restore: None,
+            app: app.into(), name: name.into(),
+            udp_target: (app == "skydive").then(|| "192.0.2.9:3478".parse().unwrap()),
+        });
+        assert!(set_exit(State(core.clone()),request("claude","DIRECT")).await.is_err());
+        assert!(set_exit(State(core.clone()),request("skydive","fixed")).await.is_err());
+        let Json(state) = set_exit(State(core.clone()),request("claude","fixed")).await.ok().unwrap();
+        assert_eq!(state["claude"]["verified"],true);
+        let Json(state) = set_exit(State(core.clone()),request("skydive","voice")).await.ok().unwrap();
+        assert_eq!(state["skydive"]["verified"],true);
+        assert_eq!(state["udpTarget"],"192.0.2.9:3478");
+        assert!(!state.to_string().contains("members"));
+        let status = core.tun_status();
+        assert!(status.strict.apps >= 2 && status.strict.target_count == 1);
+        core.shutdown().await;
+        let core = Core::start(dir.0.clone(), crate::logbus::LogBus::new(), None).await.unwrap();
+        let Json(state) = get_exits(State(core.clone())).await;
+        assert_eq!(state["claude"]["verified"],true);
+        assert_eq!(state["skydive"]["verified"],true);
+        assert!(set_exit(State(core.clone()),request("claude","")).await.is_err());
+        core.profiles.replace(&id, &yaml.replace("18001","18003"), &Default::default()).unwrap();
+        core.activate_profile(&id).await.unwrap();
+        let Json(state) = get_exits(State(core.clone())).await;
+        assert_eq!(state["claude"]["verified"],false);
+        assert_eq!(state["claude"]["name"],"fixed");
+        assert_eq!(state["skydive"]["verified"],true);
+        core.shutdown().await;
+    }
 
     #[test]
     fn helpers() {
