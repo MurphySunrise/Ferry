@@ -411,6 +411,55 @@ async fn set_group_failure(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Observed connections, never inferred from a switch or a selected name.
+/// Do not expose peer addresses, process paths or per-connection identifiers.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExitActivity {
+    active: usize,
+    tun: usize,
+    udp: usize,
+    replied_udp: usize,
+    target_only: usize,
+    upload: u64,
+    download: u64,
+    nodes: std::collections::BTreeSet<String>,
+}
+
+fn exit_activity(core: &Core, exits: &crate::exits::Exits, registry: &Registry) -> Value {
+    use crate::exits::App as Kind;
+    use ferry_common::{Network, InboundKind};
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut claude, mut skydive) = (ExitActivity::default(), ExitActivity::default());
+    if exits.enabled() {
+        for c in core.stats.snapshot() {
+            if c.rule != "AppExit" || c.is_closed() || !c.is_connected() {
+                continue;
+            }
+            let Some((app, pin)) = exits.matched(&c.session) else { continue };
+            let Some(node) = c.chains.first() else { continue };
+            if c.rule_payload != app.label() || c.chains.last() != Some(&pin.name)
+                || !registry.exit_ids.get(node).is_some_and(|id| pin.members.contains(id)) {
+                continue;
+            }
+            let a = match app { Kind::Claude => &mut claude, Kind::Skydive => &mut skydive };
+            let up = c.upload.load(Relaxed);
+            let down = c.download.load(Relaxed);
+            a.active += 1;
+            a.nodes.insert(node.clone());
+            a.upload = a.upload.saturating_add(up);
+            a.download = a.download.saturating_add(down);
+            a.tun += usize::from(c.session.inbound == InboundKind::Tun);
+            if c.session.network == Network::Udp {
+                a.udp += 1;
+                a.replied_udp += usize::from(up > 0 && down > 0);
+                a.target_only += usize::from(app == Kind::Skydive && !crate::exits::program(&c.session, app));
+            }
+        }
+    }
+    json!({"claude": claude, "skydive": skydive})
+}
+
 async fn get_exits(State(core): State<App>) -> Json<Value> {
     use crate::exits::{App as Kind, Pin};
     let rt = core.dispatcher.runtime.load();
@@ -427,6 +476,7 @@ async fn get_exits(State(core): State<App>) -> Json<Value> {
     };
     Json(json!({
         "revision": r.revision(),
+        "activity": exit_activity(&core, &exits, r),
         "claude": describe(Kind::Claude, &exits.claude),
         "skydive": describe(Kind::Skydive, &exits.skydive),
         "udpTarget": exits.udp_target
@@ -1012,6 +1062,51 @@ mod tests {
         assert_eq!(state["claude"]["verified"],false);
         assert_eq!(state["claude"]["name"],"fixed");
         assert_eq!(state["skydive"]["verified"],true);
+        core.shutdown().await;
+    }
+
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn p54_exit_activity_only_counts_open_matching_flows() {
+        use crate::core::testing::{seed, start, TempDir};
+        use ferry_common::{InboundKind, Network, Session, Target};
+        let dir = TempDir::new("exit-activity");
+        let id = seed(&dir, "proxies:\n  - {name: voice, type: socks5, server: 127.0.0.1, port: 18002, udp: true}\nrules:\n  - MATCH,DIRECT\n");
+        let core = start(&dir, json!({"activeProfile": id})).await;
+        let revision = get_exits(State(core.clone())).await.0["revision"].as_str().unwrap().to_owned();
+        core.set_exit(crate::exits::App::Skydive, "voice".into(),
+            Some("192.0.2.9:3478".parse().unwrap()), &revision, None).await.unwrap();
+        let mut s = Session::new(Network::Udp, InboundKind::Tun,
+            "192.0.2.8:41004".parse().unwrap(), Target::from_host_port("192.0.2.9", 3478));
+        let track = |s, kind: &str| core.stats.track(s, vec!["voice".into()], kind.into(), "Skydive".into());
+        let ordinary = track(s.clone(), "MATCH");
+        ordinary.set_connected(None);
+        let target = track(s.clone(), "AppExit");
+        s.process = Some("Skydive".into());
+        let process = track(s, "AppExit");
+        let activity = || async { get_exits(State(core.clone())).await.0["activity"]["skydive"].clone() };
+        assert_eq!(activity().await["active"], 0);
+        target.set_connected(None);
+        target.add_upload(121);
+        let live = activity().await;
+        assert_eq!(live["active"], 1);
+        assert_eq!(live["udp"], 1);
+        assert_eq!(live["targetOnly"], 1);
+        assert_eq!(live["repliedUdp"], 0);
+        process.set_connected(None);
+        process.add_upload(3);
+        process.add_download(4);
+        let live = activity().await;
+        assert_eq!(live["active"], 2);
+        assert_eq!(live["repliedUdp"], 1);
+        assert_eq!(live["upload"], 124);
+        assert_eq!(live["download"], 4);
+        assert_eq!(live["tun"], 2);
+        assert_eq!(live["nodes"], json!(["voice"]));
+        assert!(!live.to_string().contains("192.0.2."));
+        target.close();
+        process.close();
+        assert_eq!(activity().await["active"], 0);
         core.shutdown().await;
     }
 

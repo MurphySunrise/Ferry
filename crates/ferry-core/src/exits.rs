@@ -121,7 +121,7 @@ fn claude_domain(name: &str) -> bool {
     })
 }
 
-fn program(session: &Session, app: App) -> bool {
+pub(crate) fn program(session: &Session, app: App) -> bool {
     let matches = |name: &str, path: &str| {
         let names = match app {
             App::Claude => CLAUDE,

@@ -1,7 +1,7 @@
 import { api, apiBase, invoke, tauri } from '../api.js';
 import { on, refreshStatus, state, use } from '../store.js';
 import { attempt, busy, confirmButton, toast, toggle } from '../ui.js';
-import { h, icon, spanText } from '../util.js';
+import { formatBytes, h, icon, spanText } from '../util.js';
 import { feature, stateLine, troubled } from '../features.js';
 
 const PROTOS = [['both', 'TCP+UDP'], ['udp', 'UDP'], ['tcp', 'TCP']];
@@ -81,10 +81,30 @@ export default {
     let exitVersion = '';
     let exitLast = 0;
     let exitRequest = 0;
+    const liveExits = new Map();
+    function showActivity(activity) {
+      for (const [app, el] of liveExits) {
+        const a = activity?.[app];
+        if (!a?.active) {
+          el.textContent = a ? '当前没有匹配的活动连接' : '当前内核未提供流量记录';
+          continue;
+        }
+        const lines = [a.nodes.join('、'), a.active + ' 条活动连接（TUN ' + a.tun + ' 条）',
+          '↑ ' + formatBytes(a.upload) + '  ↓ ' + formatBytes(a.download)];
+        if (app === 'skydive') {
+          lines.push(a.udp ? 'UDP 双向收发 ' + a.repliedUdp + '/' + a.udp : '尚未观察到 UDP');
+          if (a.targetOnly) lines.push(a.targetOnly + ' 条仅按目标匹配，无法确认发送程序');
+        }
+        el.textContent = lines.join(' · ');
+      }
+    }
     function showExits(data) {
       if (!alive) return;
-      const version = JSON.stringify(data);
-      if (version === exitVersion) return;
+      // Live counters must not recreate an open picker or erase edits.
+      const { activity, ...config } = data;
+      const version = JSON.stringify(config);
+      if (version === exitVersion) return showActivity(activity);
+      liveExits.clear();
       exitVersion = version;
       const controls = ['claude', 'skydive'].map((app) => {
         const info = data[app];
@@ -119,13 +139,16 @@ export default {
           ? '选择支持 UDP 的节点。可选目标会匹配所有发往该地址和端口的本机 UDP，不受源端口变化影响。'
           : '识别到的 Claude 进程和已知域名只使用指定节点或备用组，禁止 UDP。无法识别的其他连接按原规则处理。';
         const detail = h('div', { class: 'exit-status' + (info.name && !info.verified ? ' warn' : ''), text: status });
+        const live = h('div', { class: 'exit-status' });
+        if (info.name && info.verified) liveExits.set(app, live);
         const sync = () => { target.disabled = !select.value; };
         select.addEventListener('change', sync);
         sync();
-        return row(label, [description, detail], h('div', { class: 'exit-controls' },
+        return row(label, [description, detail, live], h('div', { class: 'exit-controls' },
           h('div', { class: 'inline-form' }, select, save), sky && target));
       });
       exitList.replaceChildren(...controls);
+      showActivity(activity);
     }
     async function loadExits() {
       if (Date.now() - exitLast < 3000) return;
@@ -136,6 +159,7 @@ export default {
         if (id === exitRequest) showExits(data);
       } catch {
         if (alive && id === exitRequest) {
+          liveExits.clear();
           exitVersion = '';
           exitList.replaceChildren(row('无法核对应用出口', '请确认当前内核和界面版本一致。', null));
         }

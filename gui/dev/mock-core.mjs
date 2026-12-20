@@ -1115,7 +1115,7 @@ async function handle(req, res) {
 
   if (route === 'GET /version') return send(res, 200, { version: '0.1.0', ferry: true });
 
-  if (route === 'GET /ferry/app-exits' || route === 'PUT /ferry/app-exits') {
+  if (path === '/ferry/app-exits' && (method === 'GET' || method === 'PUT')) {
     if (route.startsWith('PUT')) {
       const body = await readJson(req);
       if (!['skydive', 'claude'].includes(body.app)) return fail(res, 400, '未知应用');
@@ -1126,7 +1126,8 @@ async function handle(req, res) {
       const choices = nodeNames.filter((name) => app !== 'skydive' || proxies[name]?.udp);
       return { choices, name: appExits[app], verified: choices.includes(appExits[app]) };
     };
-    return send(res, 200, { revision: 'demo', claude: describe('claude'), skydive: describe('skydive'), udpTarget: appExits.udpTarget });
+    const activity = { claude: { active: 0 }, skydive: { active: 0 } };
+    return send(res, 200, { revision: 'demo', activity, claude: describe('claude'), skydive: describe('skydive'), udpTarget: appExits.udpTarget });
   }
   if (route === 'GET /configs') return send(res, 200, configs);
   if (route === 'PATCH /configs') {
