@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { on, refreshStatus, state } from '../store.js';
+import { activateProfile, on, refreshStatus, state } from '../store.js';
 import { attempt, busy, confirmButton, emptyState, toast } from '../ui.js';
 import { clear, formatBytes, fullTime, h, icon, relTime } from '../util.js';
 
@@ -473,7 +473,7 @@ export default {
       const activate = h('button', {
         class: 'btn small', type: 'button', text: '启用',
         onClick: async () => {
-          const ok = await busy(activate, '切换中…', () => attempt(() => api('PUT', `/ferry/profiles/${encodeURIComponent(profile.id)}/activate`)));
+          const ok = await busy(activate, '切换中…', () => attempt(() => activateProfile(profile.id)));
           if (ok) {
             await refreshStatus();
             load();

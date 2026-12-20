@@ -200,7 +200,7 @@ impl Updated {
 }
 
 fn stage_gone() -> CoreError {
-    CoreError::BadRequest("检查结果已过期（保留 15 分钟），请重新检查".into())
+    CoreError::BadRequest("检查结果与操作不匹配或已过期（保留 15 分钟），请核对订阅".into())
 }
 
 /// A complete configuration, built and checked, that is not running yet.
@@ -471,6 +471,14 @@ impl Core {
     /// `owner_uid` matters only when running as root: the user the API secret
     /// is handed to.
     pub async fn start(dir: PathBuf, logs: Arc<LogBus>, owner_uid: Option<u32>) -> anyhow::Result<Arc<Core>> {
+        Self::start_observing(dir, logs, owner_uid, &AtomicBool::new(false)).await
+    }
+
+    /// A termination request never drops an in-progress OS operation. At
+    /// safe boundaries, skip further takeovers and return the core for shutdown.
+    pub async fn start_observing(
+        dir: PathBuf, logs: Arc<LogBus>, owner_uid: Option<u32>, quitting: &AtomicBool,
+    ) -> anyhow::Result<Arc<Core>> {
         fsutil::create_dir_all(&dir)?;
         // SAFETY: geteuid has no preconditions.
         let privileged = unsafe { libc::geteuid() } == 0;
@@ -638,6 +646,9 @@ impl Core {
             error!("{reason}。所有连接都会被拒绝，系统代理和 TUN 不会自动开启；请更新、更换或删除这个订阅");
             core.block(reason);
         }
+        if quitting.load(Ordering::Acquire) {
+            return Ok(core);
+        }
         core.restart_listener().await;
         let owner = core.clone();
         core.worker(async move {
@@ -658,12 +669,12 @@ impl Core {
         core.worker(keep_sysproxy(core.clone()));
         // Both calls hold back by themselves while the core is blocked: the
         // wish stays saved and is acted on once a configuration loads.
-        if want_sysproxy {
+        if want_sysproxy && !quitting.load(Ordering::Acquire) {
             if let Err(e) = core.set_sysproxy(true, false).await {
                 warn!("恢复系统代理失败：{}", e.message());
             }
         }
-        if want_tun {
+        if want_tun && !quitting.load(Ordering::Acquire) {
             if let Err(e) = core.set_tun(true).await {
                 warn!("恢复 TUN 模式失败：{}", e.message());
             }
@@ -1654,6 +1665,16 @@ impl Core {
         url: Option<String>,
         content: Option<String>,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
+        self.import_transfer(name, url, content, None).await
+    }
+
+    pub(crate) async fn import_transfer(
+        self: &Arc<Self>,
+        name: Option<String>,
+        url: Option<String>,
+        content: Option<String>,
+        transfer: Option<crate::profiles::Transfer>,
+    ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
         let (content, info) = match (content, &url) {
             (Some(text), _) => (text, SubscriptionInfo::default()),
@@ -1661,7 +1682,7 @@ impl Core {
             (None, None) => return Err(CoreError::BadRequest("需要订阅地址或配置内容".into())),
         };
         let fetched = crate::providers::prefetch(&self.dir, &content, self.download_port()).await;
-        self.store_new(name, url, &content, &info, &fetched, false).await
+        self.store_new(name, url, &content, &info, &fetched, false, transfer).await
     }
 
     /// Checks profile text and stores it as a new profile. Checked before it
@@ -1676,6 +1697,7 @@ impl Core {
         info: &SubscriptionInfo,
         fetched: &crate::providers::Fetched,
         confirm: bool,
+        transfer: Option<crate::profiles::Transfer>,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
         let _guard = self.reload_lock.lock().await;
         self.running()?;
@@ -1689,7 +1711,7 @@ impl Core {
         }
         let meta = self
             .profiles
-            .add_checked(name, url, content, info, prepared.node_count)
+            .add_transfer(name, url, content, info, prepared.node_count, transfer)
             .map_err(|e| CoreError::Internal(format!("订阅没能保存：{e:#}")))?;
         // The first profile is put to use at once, and so is one imported
         // while nothing valid is running.
@@ -1789,13 +1811,10 @@ impl Core {
         name: Option<String>,
         accept: bool,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
-        let staged = self.profiles.take_staged(token).ok_or_else(stage_gone)?;
-        if staged.target.is_some() {
-            return Err(CoreError::BadRequest("这份检查结果是某个订阅的更新，不能当作新订阅导入".into()));
-        }
+        let staged = self.profiles.take_staged(token, None, false).ok_or_else(stage_gone)?;
         let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).or_else(|| staged.name.clone());
         let result =
-            self.store_new(name, staged.url.clone(), &staged.content, &staged.info, &staged.fetched, !accept).await;
+            self.store_new(name, staged.url.clone(), &staged.content, &staged.info, &staged.fetched, !accept, None).await;
         if matches!(result, Err(CoreError::Conflict(_))) {
             self.profiles.restage(token, staged);
         }
@@ -1875,10 +1894,7 @@ impl Core {
         token: &str,
         accept: bool,
     ) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
-        let staged = self.profiles.take_staged(token).ok_or_else(stage_gone)?;
-        if staged.from_held || staged.target.as_deref() != Some(id) {
-            return Err(CoreError::BadRequest("这份检查结果不是这个订阅的更新".into()));
-        }
+        let staged = self.profiles.take_staged(token, Some(id), false).ok_or_else(stage_gone)?;
         let consent = if accept { Consent::Accepted } else { Consent::Ask };
         let result = self.replace_content(id, &staged.content, &staged.info, &staged.fetched, consent).await;
         if matches!(result, Err(CoreError::Conflict(_))) {
@@ -1921,8 +1937,7 @@ impl Core {
     /// Applies the update held for profile `id`: the user saw why it was
     /// held and wants it. What it brings is remembered as accepted.
     pub async fn apply_held(self: &Arc<Self>, id: &str, token: &str) -> CoreResult<(ProfileMeta, crate::compat::Report)> {
-        let staged = self.profiles.take_staged(token)
-            .filter(|s| s.from_held && s.target.as_deref() == Some(id))
+        let staged = self.profiles.take_staged(token, Some(id), true)
             .ok_or_else(|| CoreError::Conflict("请重新查看待确认的更新后再应用".into()))?;
         self.replace_content(id, &staged.content, &staged.info, &staged.fetched, Consent::Held).await.map(Updated::into_applied)
     }
@@ -2061,6 +2076,10 @@ impl Core {
 
     // ------------------------------------------------------------ proxies
 
+    pub(crate) fn reloading(&self) -> bool {
+        self.reload_lock.try_lock().is_err()
+    }
+
     /// Chooses a member of a selector group and remembers the choice.
     pub fn select(&self, group: &str, member: &str) -> CoreResult<()> {
         let _guard = self.reload_lock.try_lock()
@@ -2090,9 +2109,9 @@ impl Core {
     /// Sets what a group does when it has no usable member, and remembers
     /// it for this profile. It takes effect for the next connection.
     pub async fn set_group_failure(&self, group: &str, policy: OnFailure) -> CoreResult<()> {
-        // Under the reload lock, so that a reload in progress cannot build
-        // its groups from the settings as they were a moment ago.
-        let _guard = self.reload_lock.lock().await;
+        // Never queue an old page's selection behind a profile change.
+        let _guard = self.reload_lock.try_lock()
+            .map_err(|_| CoreError::Conflict("配置正在更新，请刷新后再选择失败策略".into()))?;
         self.running()?;
         let rt = self.dispatcher.runtime.load_full();
         let g = rt.registry.group(group).ok_or_else(|| CoreError::NotFound(format!("没有名为 {group} 的代理组")))?;
@@ -2781,8 +2800,9 @@ impl Core {
                 let _ = dead.shutdown().await;
             }
         }
+        let was_running = slot.is_some();
         if enable {
-            if slot.is_none() {
+            if !was_running {
                 let strict = self.settings.lock().tun_strict;
                 // Strict mode starts with its scope as it is now, so that a
                 // scope pf will not take stops the start instead of being
@@ -2867,9 +2887,11 @@ impl Core {
             *self.tun_check.lock() = None;
         }
         drop(slot);
-        // Connections opened under the other capture mode would hang.
-        self.stats.close_all();
-        if enable {
+        // Repeated disable still clears leftover rules, but does not disturb live flows.
+        if was_running != enable {
+            self.stats.close_all();
+        }
+        if enable && !was_running {
             // Read the routes back at once rather than at the next check.
             let core = self.clone();
             self.worker(async move { core.verify_tun().await });
@@ -4139,6 +4161,17 @@ mod sysproxy_wiring_tests {
     }
 
     #[tokio::test]
+    async fn p55_stop_during_start_recovers_without_new_takeover() {
+        let dir = TempDir::new("stop-on-start");
+        std::fs::write(dir.0.join("settings.json"), r#"{"sysProxy":true,"autoUpdate":false}"#).unwrap();
+        let core = Core::start_observing(dir.0.clone(), LogBus::new(), None,
+            &AtomicBool::new(true)).await.unwrap();
+        assert!(!core.sysproxy_on());
+        core.shutdown().await;
+        assert_eq!(calls(&core), [SysCall::Recover]);
+    }
+
+    #[tokio::test]
     async fn startup_recovers_a_left_over_record_first_even_when_the_profile_fails() {
         let dir = TempDir::new("sys-recover");
         script_sysproxy(&dir, |s| {
@@ -4545,12 +4578,30 @@ mod audit_regressions {
         core.shutdown().await;
     }
 
+    #[cfg(feature = "full")]
+    #[tokio::test]
+    async fn p55_repeated_tun_off_preserves_connections() {
+        use ferry_common::{InboundKind, Network, Session, Target};
+        let dir = TempDir::new("tun-no-change");
+        let core = start(&dir, json!({})).await;
+        let flow = Session::new(Network::Udp, InboundKind::Tun,
+            "192.0.2.1:41004".parse().unwrap(), Target::from_host_port("192.0.2.9", 3478));
+        let conn = core.stats.track(flow, vec!["test".into()], "MATCH".into(), "test".into());
+        for _ in 0..2 {
+            core.set_tun(false).await.unwrap();
+            assert!(!conn.is_closed());
+        }
+        core.shutdown().await;
+    }
+
     #[tokio::test]
     async fn audit_selection_during_reload_cannot_cross_profiles() {
         let dir = TempDir::new("audit-select");
         let id = seed(&dir, PROFILE);
         let core = start(&dir, json!({"activeProfile": id})).await;
         let turn = core.reload_lock.lock().await;
+        assert!(core.reloading());
+        assert!(matches!(core.set_group_failure("Choice", OnFailure::Reject).await, Err(CoreError::Conflict(_))));
         assert!(matches!(core.select("Choice","DIRECT"), Err(CoreError::Conflict(_))));
         drop(turn);
         core.shutdown().await;

@@ -28,6 +28,18 @@ const SERVICE_PLIST: &str = "/Library/LaunchDaemons/com.ferry.core.plist";
 fn service_installed() -> bool {
     std::path::Path::new(SERVICE_PLIST).exists()
 }
+// A service can still be starting before its API binds, or restoring
+// the network after closing it. Only trust an explicit stopped state.
+fn service_stopped() -> bool {
+    if !service_installed() {
+        return true;
+    }
+    Command::new("/bin/launchctl").args(["print", "system/com.ferry.core"]).output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout)
+            .lines().find_map(|s| s.trim().strip_prefix("state = "))
+            .is_some_and(|state| matches!(state, "not running" | "waiting" | "exited")))
+}
+
 const QUICK: Duration = Duration::from_millis(800);
 /// Turning TUN on creates a device and rewrites routes; give it room.
 pub const SLOW: Duration = Duration::from_secs(15);
@@ -61,6 +73,7 @@ pub struct Core {
     /// Set while a service install/uninstall is in flight, so the watcher
     /// thread does not start a child that would fight the service for the port.
     busy: AtomicBool,
+    quitting: AtomicBool,
     failures: AtomicU32,
     error: Mutex<Option<String>>,
     guard: Mutex<Guard>,
@@ -103,6 +116,7 @@ impl Core {
             candidates,
             child: Mutex::new(None),
             busy: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             error: Mutex::new(None),
             guard: Mutex::new(guard),
@@ -148,6 +162,10 @@ impl Core {
         }
     }
 
+    fn paused(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) || self.quitting.load(Ordering::SeqCst)
+    }
+
     /// Starts the core as a child unless one is already answering or starting.
     pub fn ensure(&self) {
         self.ensure_known(false);
@@ -156,10 +174,11 @@ impl Core {
     /// [`Core::ensure`] when the caller has just had an answer from the
     /// core (`answered`); otherwise the core is asked first.
     pub fn ensure_known(&self, answered: bool) {
-        if self.busy.load(Ordering::SeqCst) {
+        if self.paused() {
             return;
         }
         if answered || self.answering() {
+            self.guard.lock().unwrap().down_since = None;
             self.failures.store(0, Ordering::SeqCst);
             *self.error.lock().unwrap() = None;
             return;
@@ -171,9 +190,13 @@ impl Core {
             return;
         }
         let mut guard = self.child.lock().unwrap();
+        // A quit or install may have started while the probe was in flight.
+        if self.paused() || service_installed() {
+            return;
+        }
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
-                Ok(None) => return, // still starting up
+                Ok(None) | Err(_) => return, // not confirmed dead
                 _ => {
                     *guard = None;
                     self.failures.fetch_add(1, Ordering::SeqCst);
@@ -213,13 +236,27 @@ impl Core {
     /// next starts, because its saved setting is unchanged. Returns a message
     /// for the user when it acted.
     pub fn guard_system_proxy(&self) -> Option<String> {
-        if self.busy.load(Ordering::SeqCst) {
+        if self.paused() {
+            return None;
+        }
+        let mut slot = self.child.lock().unwrap();
+        if self.paused() {
             return None;
         }
         let port = {
             let mut guard = self.guard.lock().unwrap();
             let overdue = guard.down_since.is_some_and(|since| since.elapsed() >= GUARD_GRACE);
             if !overdue || guard.handled || !guard.sys_proxy || guard.port == 0 {
+                return None;
+            }
+            // An open TCP listener (including a queued startup connection),
+            // auth errors, timeouts and unknown process status are not death.
+            let gone = slot.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))))
+                && TcpStream::connect_timeout(&self.api, QUICK)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+                && service_stopped();
+            if !gone || self.paused() {
+                guard.down_since = None;
                 return None;
             }
             guard.handled = true;
@@ -269,10 +306,19 @@ impl Core {
 
     /// Stops the child this app started, if any. Asks politely first so the
     /// core can put the system proxy settings and routes back.
-    pub fn stop_child(&self) {
-        let Some(mut child) = self.child.lock().unwrap().take() else {
+    pub fn quit(&self) {
+        self.stop_child(true);
+    }
+
+    fn stop_child(&self, quit: bool) {
+        let mut slot = self.child.lock().unwrap();
+        if quit {
+            self.quitting.store(true, Ordering::SeqCst);
+        }
+        let Some(mut child) = slot.take() else {
             return;
         };
+        drop(slot);
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
@@ -320,10 +366,12 @@ impl Core {
             command.replace('\\', "\\\\").replace('"', "\\\"")
         );
 
-        self.busy.store(true, Ordering::SeqCst);
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err("服务操作正在进行".into());
+        }
         if install {
             // Free the API port for the service.
-            self.stop_child();
+            self.stop_child(false);
         }
         let result = match Command::new("/usr/bin/osascript").arg("-e").arg(&script).output() {
             Ok(out) if out.status.success() => Ok(()),
@@ -345,8 +393,12 @@ impl Core {
             }
         }
         let result = if result.is_ok() && install {
-            self.carry_over_to_service().map_err(|_| "服务已安装，迁移未完成，请核对订阅和应用出口后再开启代理".to_owned())
+            self.carry_over_to_service()
+                .map_err(|e| format!("服务已安装，迁移未完成。请先不要开启代理。{e}"))
         } else {
+            if result.is_ok() && !install {
+                let _ = self.finish_transfer();
+            }
             result
         };
         self.busy.store(false, Ordering::SeqCst);
@@ -354,30 +406,83 @@ impl Core {
         result
     }
 
-    /// Gives a freshly installed service the user's subscriptions, port and
-    /// mode, through its API. Does nothing if the service already has
-    /// subscriptions (a reinstall).
+    fn journal(&self) -> PathBuf {
+        self.data_dir.join("service-transfer.json")
+    }
+
+    pub fn service_present(&self) -> bool {
+        service_installed()
+    }
+
+    pub fn transfer_pending(&self) -> bool {
+        service_installed() && self.journal().exists()
+    }
+
+    fn finish_transfer(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.journal()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("无法清除迁移进度".into()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn resume_transfer(&self) -> Result<(), String> {
+        if !self.transfer_pending() || self.busy.swap(true, Ordering::SeqCst) {
+            return Err("没有可恢复的迁移或服务正忙".into());
+        }
+        let result = self.carry_over_to_service();
+        self.busy.store(false, Ordering::SeqCst);
+        result
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn resume_transfer(&self) -> Result<(), String> {
+        Err("仅支持 macOS 服务".into())
+    }
+
     #[cfg(target_os = "macos")]
     fn carry_over_to_service(&self) -> Result<(), String> {
         use serde_json::Value;
+        // A service may not yet answer after installation. Record that a
+        // retry is needed even if the first read times out.
+        if !self.journal().try_exists().map_err(|_| "无法检查迁移记录")? {
+            self.write_journal(&serde_json::json!({}))?;
+        }
         let call = |method: &str, path: &str, body: Option<&Value>| -> Result<Value, String> {
             let text = body.map(Value::to_string);
-            let (status, reply) = self.http(method, path, text.as_deref(), SLOW).map_err(|e| e.to_string())?;
+            let (status, reply) = self.http(method, path, text.as_deref(), Duration::from_secs(45)).map_err(|e| e.to_string())?;
             if status >= 300 {
                 return Err(format!("服务未完成迁移请求（HTTP {status}）"));
             }
             Ok(serde_json::from_str(&reply).unwrap_or(Value::Null))
         };
+        if call("GET", "/ferry/status", None)?["privileged"] != true {
+            return Err("当前响应的内核不是管理员服务".into());
+        }
         self.migrate(call)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_journal(&self, value: &serde_json::Value) -> Result<(), String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.journal();
+        let temp = path.with_extension(uuid::Uuid::new_v4().simple().to_string());
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(&temp).map_err(|_| "无法建立迁移记录")?;
+        file.write_all(value.to_string().as_bytes()).and_then(|_| file.sync_all())
+            .and_then(|_| std::fs::rename(&temp, path)).map_err(|_| {
+                let _ = std::fs::remove_file(temp);
+                "无法保存迁移记录".to_string()
+            })
     }
 
     #[cfg(target_os = "macos")]
     fn migrate(&self, mut call: impl FnMut(&str, &str, Option<&serde_json::Value>) -> Result<serde_json::Value, String>) -> Result<(), String> {
         use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
         let existing = call("GET", "/ferry/profiles", None)?;
-        if !existing.as_array().ok_or("无法核对服务端订阅")?.is_empty() {
-            return Ok(()); // never overwrite an existing installation
-        }
+        let existing = existing.as_array().ok_or("无法核对服务端订阅")?;
         let read_json = |path: PathBuf, missing: Value| -> Result<Value, String> {
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.is_file() => {
@@ -388,12 +493,19 @@ impl Core {
                 _ => Err("无法读取迁移数据".into()),
             }
         };
+        let journal = read_json(self.journal(), json!({}))?;
+        if !existing.is_empty() && journal.get("id").is_none() {
+            // There is no evidence that these profiles belong to this batch.
+            self.finish_transfer()?;
+            return Err("服务已有独立订阅，已保留原设置，未执行迁移".into());
+        }
         let dir = self.data_dir.join("profiles");
         let settings = read_json(self.data_dir.join("settings.json"), Value::Null)?;
         let index = read_json(dir.join("index.json"), json!([]))?;
         let items = index.as_array().ok_or("订阅索引格式有误")?;
         if settings.is_null() && items.is_empty() {
-            return Ok(());
+            if journal.get("id").is_some() { return Err("原迁移数据已不存在".into()); }
+            return self.finish_transfer();
         }
         if !settings.is_object() || (!settings["appExits"].is_null() && !settings["appExits"].is_object()) {
             return Err("请先恢复普通模式的设置".into());
@@ -432,6 +544,39 @@ impl Core {
         // The first POST activates automatically. Do not temporarily route
         // through an unrelated profile from the front of the saved list.
         plan.sort_by_key(|(id, _, _)| Some(*id) != active);
+        // Keep only an opaque batch ID and a source digest locally. The
+        // service commits each batch tag together with the profile index.
+        let mut digest = Sha256::new();
+        digest.update(json!([settings, index]).to_string());
+        for (_, _, text) in &plan {
+            digest.update(Sha256::digest(text.as_bytes()));
+        }
+        let source = json!(digest.finalize().as_slice());
+        let batch = if let Some(id) = journal["id"].as_str() {
+            if journal["source"] != source || id.len() != 32 {
+                return Err("原配置已变化，已暂停迁移以免覆盖现有设置".into());
+            }
+            id.to_owned()
+        } else {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            self.write_journal(&json!({"id":id,"source":source}))?;
+            id
+        };
+        let verify = |rows: &[Value]| -> Result<(), String> {
+            if rows.len() > plan.len() { return Err("服务端订阅数量已变化".into()); }
+            for (i, row) in rows.iter().enumerate() {
+                let (_, meta, _) = &plan[i];
+                if row["transfer"]["id"] != batch || row["transfer"]["position"] != i
+                    || row["id"].as_str().is_none_or(str::is_empty)
+                    || row["active"] != (i == 0)
+                    || meta["name"].as_str().is_some_and(|n| row["name"] != n.trim())
+                    || row["url"] != meta["url"] {
+                    return Err("服务端订阅或活动配置已变化，已停止迁移".into());
+                }
+            }
+            Ok(())
+        };
+        verify(existing)?;
         let mut pinned = false;
         // Restore pinned identities before the first imported profile can
         // become active. Never silently trust a new server with the same name.
@@ -440,6 +585,8 @@ impl Core {
             if !pin.is_null() {
                 let name = pin["name"].as_str().ok_or("应用出口记录不完整")?;
                 pinned = true;
+                // Restore is deliberately restricted to an empty service.
+                if !existing.is_empty() { continue; }
                 let state = call("GET", "/ferry/app-exits", None)?;
                 let target = if app == "skydive" { settings["appExits"]["udpTarget"].clone() } else { Value::Null };
                 let body = json!({"revision":state["revision"],"app":app,"name":name,"restore":pin,"udpTarget":target});
@@ -453,17 +600,21 @@ impl Core {
         if settings["autoUpdate"] == false {
             call("PUT", "/ferry/autoupdate", Some(&json!({"enable":false})))?;
         }
-        for (id, meta, text) in plan {
-            let body = json!({ "name": meta["name"], "url": meta["url"], "content": text });
+        for (position, (_, meta, text)) in plan.iter().enumerate().skip(existing.len()) {
+            let body = json!({ "name": meta["name"], "url": meta["url"], "content": text,
+                "transfer":{"id":batch, "position":position} });
             let created = call("POST", "/ferry/profiles", Some(&body))?;
             if created["id"].as_str().is_none_or(str::is_empty)
-                || (Some(id) == active && created["active"] != true) {
+                || created["transfer"] != body["transfer"] || created["active"] != (position == 0) {
                 return Err("订阅迁移后活动配置不符".into());
             }
         }
         if let Some(rules) = settings["customRules"].as_array().filter(|r| !r.is_empty()) {
             let result = call("PUT", "/ferry/rules", Some(&json!({"rules": rules})))?;
-            if result["skipped"].as_array().is_none_or(|s| !s.is_empty()) {
+            let stored = call("GET", "/ferry/rules", None)?;
+            if result["skipped"].as_array().is_none_or(|s| !s.is_empty())
+                || stored["rules"].as_array() != Some(rules)
+                || stored["skipped"].as_array().is_none_or(|s| !s.is_empty()) {
                 return Err("部分自定义规则未生效".into());
             }
         }
@@ -472,11 +623,12 @@ impl Core {
                 if let Some(groups) = settings[section][id].as_object() {
                     for (group, value) in groups {
                         let path = encode_group(group);
-                        if section == "selected" {
-                            call("PUT", &format!("/proxies/{path}"), Some(&json!({"name":value})))?;
+                        let request = if section == "selected" {
+                            call("PUT", &format!("/proxies/{path}"), Some(&json!({"name":value})))
                         } else {
-                            call("PUT", &format!("/ferry/groups/{path}/failure"), Some(&json!({"policy":value})))?;
-                        }
+                            call("PUT", &format!("/ferry/groups/{path}/failure"), Some(&json!({"policy":value})))
+                        };
+                        request.map_err(|e| format!("代理组「{group}」未能恢复，请核对当前订阅。{e}"))?;
                     }
                 }
             }
@@ -495,16 +647,24 @@ impl Core {
             }
         }
         let mut configs = serde_json::Map::new();
-        if let Some(port) = settings["mixedPort"].as_u64().filter(|p| *p != 7890) {
+        if let Some(port) = settings["mixedPort"].as_u64() {
             configs.insert("mixed-port".into(), json!(port));
         }
-        if let Some(mode) = settings["mode"].as_str().filter(|m| *m != "rule") {
+        if let Some(mode) = settings["mode"].as_str() {
             configs.insert("mode".into(), json!(mode));
         }
         if !configs.is_empty() {
-            call("PATCH", "/configs", Some(&Value::Object(configs)))?;
+            call("PATCH", "/configs", Some(&Value::Object(configs.clone())))?;
+            let stored = call("GET", "/configs", None)?;
+            if configs.iter().any(|(k,v)| stored.get(k) != Some(v)) {
+                return Err("服务端端口或模式未通过复核".into());
+            }
         }
-        Ok(())
+        let final_rows = call("GET", "/ferry/profiles", None)?;
+        let rows = final_rows.as_array().ok_or("无法复核服务端订阅")?;
+        verify(rows)?;
+        if rows.len() != plan.len() { return Err("服务端缺少订阅".into()); }
+        self.finish_transfer()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -652,11 +812,15 @@ mod tests {
         std::fs::write(profiles.join("index.json"), r#"[{"id":"spare"},{"id":"live"}]"#).unwrap();
         std::fs::write(profiles.join("spare.yaml"), "spare").unwrap();
         let mut posted = Vec::new();
+        let mut rows = Vec::new();
         let mut api = |method: &str, path: &str, body: Option<&Value>| {
-            if path == "/ferry/profiles" && method == "GET" { return Ok(json!([])); }
+            if path == "/ferry/profiles" && method == "GET" { return Ok(json!(rows)); }
             if method == "POST" {
                 posted.push(body.unwrap()["content"].as_str().unwrap().to_owned());
-                return Ok(json!({"id":"new","active":true}));
+                let row = json!({"id":format!("new{}",rows.len()),"active":rows.is_empty(),
+                    "transfer":body.unwrap()["transfer"]});
+                rows.push(row.clone());
+                return Ok(row);
             }
             Ok(Value::Null)
         };
@@ -665,6 +829,8 @@ mod tests {
         c.migrate(&mut api).unwrap();
         assert_eq!(posted, ["live", "spare"]);
         assert!(c.migrate(|method,_,_| if method=="POST" { Err("refused".into()) } else { Ok(json!([])) }).is_err());
+        assert!(c.journal().exists());
+        c.finish_transfer().unwrap();
         std::fs::write(dir.join("settings.json"), r#"{
             "activeProfile":"live", "strictApps":["demo"], "strictTargets":[],
             "autoUpdate":false, "customRules":["MATCH,REJECT"],
@@ -673,14 +839,20 @@ mod tests {
         }"#).unwrap();
         for verified in [true, false] {
             let mut trace = Vec::new();
-            let result = c.migrate(|method,path,_| {
+            let mut rows = Vec::new();
+            let result = c.migrate(|method,path,body| {
                 trace.push(format!("{method} {path}"));
                 Ok(match path {
-                    "/ferry/profiles" if method == "GET" => json!([]),
-                    "/ferry/profiles" => json!({"id":"new","active":true}),
+                    "/ferry/profiles" if method == "GET" => json!(rows),
+                    "/ferry/profiles" => {
+                        let row = json!({"id":format!("new{}", rows.len()),"active":rows.is_empty(),
+                            "transfer":body.unwrap()["transfer"]});
+                        rows.push(row.clone());
+                        row
+                    },
                     "/ferry/app-exits" => json!({"revision":"test","skydive":{"name":"voice","verified":verified},
                         "udpTarget":"192.0.2.9:3478"}),
-                    "/ferry/rules" => json!({"skipped":[]}),
+                    "/ferry/rules" => json!({"rules":["MATCH,REJECT"],"skipped":[]}),
                     _ => Value::Null,
                 })
             });
@@ -689,10 +861,77 @@ mod tests {
             assert!(pos("PUT /ferry/app-exits") < pos("POST /ferry/profiles"));
             assert!(pos("PUT /ferry/tun/strict-scope") < pos("POST /ferry/profiles"));
             assert!(pos("PUT /ferry/groups/A%2FB/failure") < pos("PUT /proxies/A%2FB"));
-            assert_eq!(trace.last().unwrap(), "GET /ferry/app-exits");
+            assert_eq!(trace.last().unwrap(), if verified { "GET /ferry/profiles" } else { "GET /ferry/app-exits" });
         }
         std::fs::write(dir.join("settings.json"), "corrupt").unwrap();
         assert!(c.migrate(|_,_,_| Ok(json!([]))).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p55_transfer_resumes_after_rejection_or_lost_reply() {
+        use serde_json::{json, Value};
+        for lost_reply in [false, true] {
+            let fake = FakeCore::new(if lost_reply { "lost-reply" } else { "reject" });
+            let c = &fake.core;
+            let profiles = c.data_dir.join("profiles");
+            std::fs::create_dir_all(&profiles).unwrap();
+            std::fs::write(c.data_dir.join("settings.json"), r#"{"activeProfile":"live",
+                "mixedPort":8123,"mode":"global","customRules":["MATCH,REJECT"],
+                "appExits":{"claude":{"name":"fixed"}}}"#).unwrap();
+            std::fs::write(profiles.join("index.json"), r#"[{"id":"spare"},{"id":"live"}]"#).unwrap();
+            for name in ["live","spare"] {
+                std::fs::write(profiles.join(format!("{name}.yaml")), name).unwrap();
+            }
+            let mut rows = Vec::<Value>::new();
+            let mut fail = true;
+            let mut pins = 0;
+            let mut config = Value::Null;
+            let mut rules = Value::Null;
+            let mut api = |method: &str, path: &str, body: Option<&Value>| -> Result<Value, String> {
+                let data = body.unwrap_or(&Value::Null);
+                Ok(match (method, path) {
+                    ("GET", "/ferry/profiles") => json!(rows),
+                    ("POST", "/ferry/profiles") => {
+                        assert_eq!(data["transfer"]["position"], rows.len());
+                        let row = json!({"id":data["content"],"active":rows.is_empty(),
+                            "transfer":data["transfer"]});
+                        if rows.len() == 1 && fail {
+                            fail = false;
+                            if lost_reply { rows.push(row); }
+                            return Err("503".into());
+                        }
+                        rows.push(row.clone());
+                        row
+                    }
+                    ("PUT", "/ferry/app-exits") => { pins += 1; Value::Null }
+                    ("GET", "/ferry/app-exits") => json!({"revision":"test","claude":{"name":"fixed","verified":true}}),
+                    ("PUT", "/ferry/rules") => { rules = data["rules"].clone(); json!({"skipped":[]}) }
+                    ("GET", "/ferry/rules") => json!({"rules":rules,"skipped":[]}),
+                    ("PATCH", "/configs") => { config = data.clone(); Value::Null }
+                    ("GET", "/configs") => config.clone(),
+                    _ => panic!("unexpected call: {method} {path}"),
+                })
+            };
+            assert!(c.migrate(&mut api).is_err());
+            assert!(c.journal().exists());
+            let restarted = Core::new(c.data_dir.clone(), None);
+            std::fs::write(profiles.join("live.yaml"), "edited").unwrap();
+            assert!(restarted.migrate(&mut api).is_err(), "changed source must not be replayed");
+            std::fs::write(profiles.join("live.yaml"), "live").unwrap();
+            restarted.migrate(&mut api).unwrap();
+            assert!(!c.journal().exists());
+            assert_eq!(pins, 1);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], "live");
+            assert_eq!(rows[1]["id"], "spare");
+            assert_eq!(config, json!({"mixed-port":8123,"mode":"global"}));
+            assert_eq!(rules, json!(["MATCH,REJECT"]));
+            assert!(c.migrate(|verb,_,_| {
+                assert_eq!(verb, "GET");
+                Ok(json!(rows))
+            }).is_err(), "unrelated existing installation stays untouched");
+        }
     }
 
     #[test]
@@ -769,6 +1008,7 @@ mod tests {
                 candidates: vec![bin],
                 child: Mutex::new(None),
                 busy: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
                 failures: AtomicU32::new(0),
                 error: Mutex::new(None),
                 guard: Mutex::new(Guard::default()),
@@ -875,7 +1115,7 @@ mod tests {
         assert_eq!(fake.wait_starts(5), 5);
         assert!(fake.core.spawned());
         assert_eq!(fake.core.error(), None);
-        fake.core.stop_child();
+        fake.core.quit();
         assert!(!fake.core.spawned());
     }
 
@@ -920,6 +1160,51 @@ mod tests {
         assert_eq!(clears().len(), 2);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p55_http_errors_do_not_trigger_proxy_recovery() {
+        for code in [401, 503] {
+            let mut fake = FakeCore::new(&format!("guard-{code}"));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            fake.core.api = listener.local_addr().unwrap();
+            fake.core.note_status(Some((true, 19000)));
+            fake.core.guard.lock().unwrap().down_since = Some(Instant::now() - GUARD_GRACE);
+            let reply = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                conn.read(&mut buf).unwrap();
+                write!(conn, "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            fake.core.ensure_known(false);
+            reply.join().unwrap();
+            assert!(fake.core.guard_system_proxy().is_none());
+            assert!(fake.calls().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn p55_guard_leaves_a_silent_listener_and_live_child_alone() {
+        if service_installed() { return; }
+        let mut fake = FakeCore::new("slow-guard");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        fake.core.api = listener.local_addr().unwrap();
+        fake.core.note_status(Some((true, 19000)));
+        let overdue = || fake.core.guard.lock().unwrap().down_since = Some(Instant::now() - GUARD_GRACE);
+        overdue();
+        assert!(fake.core.guard_system_proxy().is_none());
+        drop(listener);
+        fake.mode("run");
+        fake.core.ensure();
+        assert_eq!(fake.wait_starts(1), 1);
+        overdue();
+        assert!(fake.core.guard_system_proxy().is_none());
+        assert!(!fake.calls().iter().any(|s| s.starts_with("sysproxy")));
+        fake.core.quit();
+        fake.core.ensure_known(false);
+        assert!(!fake.core.spawned());
+    }
+
     /// On quit a core that does not stop when asked is killed after the
     /// grace period, and since it could not put the system proxy back
     /// itself, the GUI does it from the record.
@@ -942,7 +1227,15 @@ mod tests {
         }
         assert!(fake.dir.join("trapped").exists(), "the stand-in ignores SIGTERM now");
         let started = Instant::now();
-        fake.core.stop_child();
+        std::thread::scope(|scope| {
+            scope.spawn(|| fake.core.quit());
+            while !fake.core.quitting.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            fake.core.ensure_known(false);
+            assert!(!fake.core.spawned());
+        });
+        assert_eq!(fake.starts(), 1);
         assert!(started.elapsed() >= STOP_GRACE, "asked politely first");
         assert!(!fake.core.spawned());
         let calls = fake.calls();
@@ -954,7 +1247,7 @@ mod tests {
         fake.core.ensure();
         fake.wait_starts(1);
         fake.core.note_status(Some((true, 17991)));
-        fake.core.stop_child();
+        fake.core.quit();
         assert!(!fake.calls().iter().any(|c| c.starts_with("sysproxy")));
     }
 }

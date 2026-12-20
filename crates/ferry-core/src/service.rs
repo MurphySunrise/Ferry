@@ -113,30 +113,49 @@ pub fn install(owner_uid: u32) -> Result<()> {
 
 pub fn uninstall() -> Result<()> {
     require_root()?;
-    let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
-    for path in [PLIST, HELPER] {
+    let target = format!("system/{LABEL}");
+    if !launchctl(&["bootout", &target])? {
+        // Retrying after a recovery failure may find an already unloaded
+        // job. Unknown errors must not result in deleting a live service.
+        let check = Command::new("/bin/launchctl").args(["print", &target]).output()?;
+        if check.status.success() || !String::from_utf8_lossy(&check.stderr).contains("Could not find service") {
+            bail!("无法确认服务已经停止，已保留安装和恢复记录");
+        }
+    }
+    // Keep the plist (and thus the GUI uninstall action), helper and state
+    // available for a retry if any part of network recovery is incomplete.
+    let dir = Path::new(DATA_DIR);
+    let proxy = crate::sysproxy::restore_using(&crate::sysproxy::SystemRunner, dir)
+        .and_then(|r| {
+            if !r.pending.is_empty() || !r.failed.is_empty() {
+                bail!("部分网络服务尚未恢复，请在网络服务可用时重试");
+            }
+            Ok(())
+        });
+    #[cfg(feature = "full")]
+    let network = [
+        ferry_tun::recover(dir).context("无法恢复 DNS"),
+        ferry_tun::strict_clear(dir).into_result().map(|_| ()).context("无法移除严格模式规则"),
+    ];
+    #[cfg(not(feature = "full"))]
+    let network = [if dir.join("tun-state.json").try_exists()? || dir.join("strict-state.json").try_exists()? {
+        Err(anyhow::anyhow!("请使用完整版内核恢复 DNS 和防火墙"))
+    } else {
+        Ok(())
+    }];
+    ensure_recovered(std::iter::once(proxy).chain(network))?;
+    // Retain the uninstall action until even data removal has succeeded.
+    match std::fs::remove_dir_all(DATA_DIR) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("无法删除 {DATA_DIR}")),
+    }
+    for path in [HELPER, PLIST] {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("无法删除 {path}")),
         }
-    }
-    // If the service died with TUN on, its record of what to undo (system
-    // DNS) is in the data directory; act on it before deleting it.
-    #[cfg(feature = "full")]
-    if let Err(e) = ferry_tun::recover(Path::new(DATA_DIR)) {
-        eprintln!("没能恢复 TUN 改过的系统 DNS 设置：{e}");
-    }
-    // Strict mode's firewall rules, which outlive the service on purpose.
-    #[cfg(feature = "full")]
-    if let Err(e) = ferry_tun::strict_clear(Path::new(DATA_DIR)).into_result() {
-        eprintln!("没能移除严格模式的防火墙规则（重启电脑可以清除）：{e}");
-    }
-    // The service's copies of the subscriptions (their URLs carry tokens).
-    match std::fs::remove_dir_all(DATA_DIR) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("无法删除 {DATA_DIR}")),
     }
     println!("服务已卸载");
     Ok(())
@@ -144,6 +163,14 @@ pub fn uninstall() -> Result<()> {
 
 pub fn installed() -> bool {
     Path::new(PLIST).exists()
+}
+
+fn ensure_recovered(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+    let errors: Vec<_> = results.into_iter().filter_map(Result::err).map(|e| format!("{e:#}")).collect();
+    if !errors.is_empty() {
+        bail!("卸载未完成，已保留恢复记录，请重试：{}", errors.join("；"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,5 +184,13 @@ mod tests {
         assert!(text.contains("<string>--owner-uid</string>\n        <string>501</string>"));
         assert!(text.contains("<string>com.ferry.core</string>"));
         assert_eq!(text.matches("<string>run</string>").count(), 1);
+    }
+
+    #[test]
+    fn p55_uninstall_keeps_recovery_state_if_any_step_fails() {
+        let err = ensure_recovered([Ok(()), Err(anyhow::anyhow!("DNS")), Err(anyhow::anyhow!("PF"))])
+            .unwrap_err().to_string();
+        assert!(err.contains("DNS") && err.contains("PF"));
+        assert!(ensure_recovered([Ok(()), Ok(())]).is_ok());
     }
 }

@@ -128,6 +128,7 @@ impl ProfileStore {
                     name: format!("恢复的订阅 {id}"),
                     url: None,
                     fingerprint: Some(fingerprint(&text)),
+                    transfer: None,
                     updated_at: now_rfc3339(),
                     node_count: 0,
                     usage: None,

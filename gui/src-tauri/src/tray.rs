@@ -109,7 +109,7 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "show" => crate::show_main(app),
         "quit" => {
-            app.state::<Core>().stop_child();
+            app.state::<Core>().quit();
             app.exit(0);
         }
         "sysproxy" | "tun" => {

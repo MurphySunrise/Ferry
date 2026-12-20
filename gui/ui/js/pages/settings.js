@@ -186,16 +186,28 @@ export default {
     // ---- TUN service
     const serviceState = stateSlot();
     const serviceButton = h('button', { class: 'btn small', type: 'button' });
+    const resumeButton = h('button', { class: 'btn small', type: 'button', hidden: true, text: '继续迁移' });
+    resumeButton.addEventListener('click', async () => {
+      if (serviceBusy) return;
+      serviceBusy = true;
+      serviceButton.disabled = true;
+      await busy(resumeButton, '迁移中…', () => attempt(() => invoke('resume_transfer'), '迁移已完成并核对'));
+      serviceBusy = false;
+      await loadCore();
+      await refreshStatus();
+    });
     let installed = false;
     let serviceBusy = false;
     serviceButton.addEventListener('click', async () => {
+      if (serviceBusy) return;
       const install = !installed;
       serviceBusy = true;
-      const ok = await busy(serviceButton, install ? '等待授权…' : '正在卸载…', () =>
+      resumeButton.disabled = true;
+      await busy(serviceButton, install ? '等待授权…' : '正在卸载…', () =>
         attempt(() => invoke(install ? 'install_service' : 'uninstall_service'), install ? '服务已安装' : '服务已卸载'));
       serviceBusy = false;
+      await loadCore();
       await refreshStatus();
-      if (ok) loadCore();
     });
 
     const strict = toggle({
@@ -597,7 +609,7 @@ export default {
 
     const sections = {
       service: group('管理员服务',
-        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', serviceState], serviceButton)),
+        row('管理员服务', ['TUN 模式要创建虚拟网卡并修改路由，需要以管理员权限运行内核。安装或卸载时 macOS 会要求输入密码。服务使用独立的数据目录：安装时会带上现有订阅，卸载后恢复为安装前的订阅。', serviceState], [resumeButton, serviceButton])),
       strict: group('TUN 严格模式',
         row('严格模式', ['开启后，TUN 运行时用系统防火墙把下面所选程序绑在物理网卡上、本会绕过虚拟网卡的连接，以及列出的目标，导入虚拟网卡按规则分流；其他流量不受影响。关闭 TUN、正常退出 Ferry 或重启电脑都会移除这些规则。', strictState], strict),
         strictPanel),
@@ -669,11 +681,13 @@ export default {
       // Installed is what is on disk (the core looks for the launchd file);
       // privileged is whether this core really runs as root. They differ
       // when the service is installed but not the one answering.
-      installed = feature(status, 'service')?.configured ?? privileged;
+      installed = coreInfo?.servicePresent ?? feature(status, 'service')?.configured ?? privileged;
       renderStates(status);
       if (!serviceBusy) {
         serviceButton.textContent = installed ? '卸载服务' : '安装服务';
         serviceButton.disabled = !tauri;
+        resumeButton.hidden = !coreInfo?.transferPending;
+        resumeButton.disabled = !tauri;
         serviceButton.title = tauri ? '' : DESKTOP_ONLY;
       }
       const t = status?.tun || {};

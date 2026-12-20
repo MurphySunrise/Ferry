@@ -175,6 +175,9 @@ pub async fn download_any(url: &str, proxy_port: Option<u16>, timeout: Duration)
 pub struct ProfileMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fingerprint: Option<String>,
+    /// Opaque import identifier, never a subscription URL or a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) transfer: Option<Transfer>,
     pub id: String,
     pub name: String,
     pub url: Option<String>,
@@ -312,6 +315,12 @@ const STAGE_TTL: Duration = Duration::from_secs(15 * 60);
 /// At most this many are kept; the oldest goes first.
 const MAX_STAGED: usize = 4;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Transfer {
+    pub id: String,
+    pub position: usize,
+}
+
 impl ProfileStore {
     pub fn recovered(&self) -> &[String] {
         &self.recovery
@@ -345,10 +354,12 @@ impl ProfileStore {
     }
 
     /// Takes the staged profile with this token, if it is still there.
-    pub fn take_staged(&self, token: &str) -> Option<Staged> {
+    pub fn take_staged(&self, token: &str, target: Option<&str>, held: bool) -> Option<Staged> {
         let mut list = self.staged.lock();
         list.retain(|(_, s)| s.at.elapsed() < STAGE_TTL);
-        let at = list.iter().position(|(t, _)| t == token)?;
+        let at = list.iter().position(|(t, s)| {
+            t == token && s.target.as_deref() == target && s.from_held == held
+        })?;
         Some(list.remove(at).1)
     }
 
@@ -393,6 +404,31 @@ impl ProfileStore {
         info: &SubscriptionInfo,
         node_count: usize,
     ) -> Result<ProfileMeta> {
+        self.add_transfer(name, url, content, info, node_count, None)
+    }
+
+    pub(crate) fn add_transfer(
+        &self,
+        name: Option<String>,
+        url: Option<String>,
+        content: &str,
+        info: &SubscriptionInfo,
+        node_count: usize,
+        transfer: Option<Transfer>,
+    ) -> Result<ProfileMeta> {
+        let mut index = self.index.lock();
+        // Check and publish under the same lock. A late POST that finished
+        // prefetching after a retry cannot append a duplicate or mix batches.
+        if let Some(t) = &transfer {
+            if t.id.len() != 32 || !t.id.bytes().all(|b| b.is_ascii_hexdigit())
+                || t.position != index.len()
+                || index.iter().enumerate().any(|(i, m)| {
+                    m.transfer.as_ref().is_none_or(|old| old.id != t.id || old.position != i)
+                })
+            {
+                anyhow::bail!("订阅迁移进度已经变化，请重新核对");
+            }
+        }
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let name = name
             .map(|n| n.trim().to_string())
@@ -402,6 +438,7 @@ impl ProfileStore {
             .unwrap_or_else(|| "未命名订阅".to_string());
         let meta = ProfileMeta {
             fingerprint: Some(fingerprint(content)),
+            transfer,
             id,
             name,
             url,
@@ -414,7 +451,6 @@ impl ProfileStore {
             dismissed: None,
             accepted: Vec::new(),
         };
-        let mut index = self.index.lock();
         let mut next = index.clone();
         next.push(meta.clone());
         self.publish(&next, Some((&self.path(&meta.id), content, None)))?;
@@ -460,6 +496,9 @@ impl ProfileStore {
         let mut next = index.clone();
         let meta = next.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("没有这个订阅"))?;
         let old = meta.fingerprint.replace(fingerprint(content));
+        if old != meta.fingerprint {
+            meta.transfer = None;
+        }
         meta.updated_at = now_rfc3339();
         meta.node_count = node_count;
         // A server that stops sending the headers keeps the last known values.
@@ -622,6 +661,38 @@ mod tests {
             Some("机场 Pro")
         );
         assert_eq!(parse_filename("inline"), None);
+    }
+
+    #[test]
+    fn p55_late_transfer_cannot_duplicate_an_import_or_mix_batches() {
+        let dir = crate::core::testing::TempDir::new("late-transfer");
+        let store = ProfileStore::open(&dir.0).unwrap();
+        let post = |id: &str, position| store.add_transfer(None, None, "demo", &Default::default(), 0,
+            Some(Transfer { id: id.repeat(32), position }));
+        post("a", 0).unwrap();
+        assert!(post("a", 0).is_err());
+        assert!(post("b", 1).is_err());
+        post("a", 1).unwrap();
+        assert_eq!(ProfileStore::open(&dir.0).unwrap().list().len(), 2);
+        let first = store.list()[0].id.clone();
+        store.remove(&first).unwrap();
+        assert!(post("a", 1).is_err(), "gap in the batch must not be filled by a duplicate");
+    }
+
+    #[test]
+    fn p55_mismatched_stage_is_not_consumed() {
+        let dir = crate::core::testing::TempDir::new("stage-target");
+        let store = ProfileStore::open(&dir.0).unwrap();
+        for (target, held) in [(None, false), (Some("live"), false), (Some("live"), true)] {
+            let mut stage = Staged::new("test".into(), Default::default(), None, None,
+                target.map(String::from), Default::default());
+            stage.from_held = held;
+            let token = store.stage(stage);
+            assert!(store.take_staged(&token, Some("other"), held).is_none());
+            assert!(store.take_staged(&token, target, !held).is_none());
+            assert!(store.take_staged(&token, target, held).is_some());
+            assert!(store.take_staged(&token, target, held).is_none());
+        }
     }
 
     #[test]

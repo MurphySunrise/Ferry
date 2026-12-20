@@ -40,6 +40,8 @@ export default {
     let unavailable = {};
     let lastKey = '';
     let alive = true;
+    let reloading = state.switchingProfile;
+    let request = 0;
     const testing = new Set();
     const settingPolicy = new Set();
 
@@ -52,8 +54,11 @@ export default {
     }
 
     async function load() {
+      const seq = ++request;
       try {
         const data = await api('GET', '/proxies');
+        if (!alive || seq !== request) return;
+        reloading = state.switchingProfile || !!data.reloading;
         proxies = data.proxies || {};
         unavailable = data.unavailable || {};
       } catch {
@@ -63,9 +68,7 @@ export default {
     }
 
     async function select(group, name) {
-      if (group.now === name) return;
-      group.now = name; // show it at once; load() confirms
-      render(true);
+      if (reloading || group.now === name) return;
       await attempt(() => api('PUT', `/proxies/${encodeURIComponent(group.name)}`, { name }));
       load();
     }
@@ -81,7 +84,7 @@ export default {
     }
 
     async function setPolicy(group, policy) {
-      if (group.onFailure === policy || settingPolicy.has(group.name)) return;
+      if (reloading || group.onFailure === policy || settingPolicy.has(group.name)) return;
       settingPolicy.add(group.name);
       const ok = await attempt(() => api('PUT', `/ferry/groups/${encodeURIComponent(group.name)}/failure`, { policy }));
       settingPolicy.delete(group.name);
@@ -179,6 +182,7 @@ export default {
       return h(selectable ? 'button' : 'div', {
         class: `node${selected ? ' selected' : ''}${selectable ? ' selectable' : ''}${broken ? ' failing' : ''}`,
         type: selectable ? 'button' : null,
+        disabled: selectable && reloading,
         title: broken ? `${name}\n${p.reason || STATE_LABELS[p.state] || ''}` : addressDetail(name, p),
         onClick: selectable ? () => select(group, name) : null,
       },
@@ -236,6 +240,7 @@ export default {
       const control = segmented([['reject', '拒绝连接'], ['direct', '直连']], (value) => setPolicy(group, value));
       control.classList.add('small');
       control.set(group.onFailure || 'reject');
+      for (const button of control.querySelectorAll('button')) button.disabled = reloading;
       const from = POLICY_FROM[group.onFailureFrom] || '';
       return h('div', { class: 'group-policy' },
         h('span', { text: '没有可用成员时' }),
@@ -327,12 +332,13 @@ export default {
       const config = state.status?.config;
       const order = [...(state.status?.groups || [])];
       if (mode === 'global' && proxies.GLOBAL) order.unshift('GLOBAL');
-      const key = JSON.stringify([proxies, unavailable, order, mode, config?.state, config?.reason]);
+      const key = JSON.stringify([proxies, unavailable, order, reloading, mode, config?.state, config?.reason]);
       if (!force && key === lastKey) return;
       lastKey = key;
 
       const groups = order.map((name) => proxies[name]).filter((g) => g?.all);
       clear(root);
+      if (reloading) root.append(h('div', { class: 'note-bar', text: '配置切换中，更新完成后即可选择节点和失败策略。' }));
       if (config?.state === 'blocked') {
         root.append(emptyState(
           '没有可用的配置，所有连接都会被拒绝',
@@ -362,12 +368,19 @@ export default {
     }
 
     const off = on('status', () => render());
+    const offSwitch = on('profile-switch', (busy) => {
+      ++request;
+      reloading = true;
+      render();
+      if (!busy) load(); // unlock only after a fresh list, never replay old clicks
+    });
     const timer = setInterval(load, REFRESH_MS);
     load();
 
     return () => {
       alive = false;
       off();
+      offSwitch();
       clearInterval(timer);
     };
   },

@@ -180,7 +180,27 @@ async fn get_configs(State(core): State<App>) -> Json<Value> {
     }))
 }
 
-async fn patch_configs(State(core): State<App>, Json(body): Json<Value>) -> ApiResult<StatusCode> {
+// A listener move can already have completed when a later OS operation
+// fails. Never claim a rollback or hide which settings are actually live.
+async fn patch_configs(State(core): State<App>, Json(body): Json<Value>)
+    -> Result<StatusCode, (StatusCode, Json<Value>)>
+{
+    let Json(before) = get_configs(State(core.clone())).await;
+    match apply_configs(&core, body).await {
+        Ok(status) => Ok(status),
+        Err(ApiError(status, mut message)) => {
+            let Json(current) = get_configs(State(core.clone())).await;
+            let changed: Vec<_> = current.as_object().unwrap().keys()
+                .filter(|k| before[*k] != current[*k]).cloned().collect();
+            if !changed.is_empty() {
+                message.push_str(&format!("。配置已部分变更（{}），请核对当前设置", changed.join("、")));
+            }
+            Err((status, Json(json!({"message":message, "changed":changed, "current":current}))))
+        }
+    }
+}
+
+async fn apply_configs(core: &App, body: Value) -> ApiResult<StatusCode> {
     // Validate every option before applying a mode that can permit DIRECT.
     let mode = match body.get("mode") {
         None | Some(Value::Null) => None,
@@ -304,7 +324,7 @@ async fn get_proxies(State(core): State<App>) -> Json<Value> {
         .iter()
         .filter_map(|name| registry.unavailable(name).map(|reason| (name.clone(), json!(reason))))
         .collect();
-    Json(json!({ "proxies": all, "unavailable": unavailable }))
+    Json(json!({ "proxies": all, "unavailable": unavailable, "reloading":core.reloading() }))
 }
 
 async fn get_proxy(State(core): State<App>, Path(name): Path<String>) -> ApiResult<Json<Value>> {
@@ -929,6 +949,7 @@ async fn list_profiles(State(core): State<App>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct ImportBody {
+    transfer: Option<crate::profiles::Transfer>,
     name: Option<String>,
     url: Option<String>,
     content: Option<String>,
@@ -949,7 +970,7 @@ fn profile_with_report(core: &Core, meta: &crate::profiles::ProfileMeta, report:
 async fn import_profile(State(core): State<App>, Json(body): Json<ImportBody>) -> ApiResult<Json<Value>> {
     let (meta, report) = match &body.stage {
         Some(token) => core.import_staged(token, body.name, body.accept).await?,
-        None => core.import_profile_checked(body.name, body.url, body.content).await?,
+        None => core.import_transfer(body.name, body.url, body.content, body.transfer).await?,
     };
     Ok(profile_with_report(&core, &meta, &report))
 }
@@ -1169,6 +1190,26 @@ mod tests {
         std::fs::rename(dir.0.join("old-settings"), file).unwrap();
         assert!(rejected);
         assert_eq!(before, core.strict_scope());
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p55_patch_reports_committed_fields_on_runtime_failure() {
+        use crate::core::testing::{start, TempDir};
+        let dir = TempDir::new("partial-patch");
+        let core = start(&dir, json!({"mode":"rule"})).await;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = dir.0.join("settings.json");
+        // Test the response using a rejected TUN change on an unprivileged core.
+        assert!(!core.privileged);
+        let (_, Json(error)) = patch_configs(State(core.clone()), Json(json!({
+            "mixed-port": port, "tun":{"enable":true}, "mode":"direct"
+        }))).await.unwrap_err();
+        assert_eq!(error["current"]["mixed-port"], port);
+        assert_eq!(error["current"]["mode"], "rule");
+        assert!(error["changed"].as_array().unwrap().contains(&json!("mixed-port")));
+        assert_eq!(error["current"], get_configs(State(core.clone())).await.0);
+        assert!(file.is_file());
         core.shutdown().await;
     }
 

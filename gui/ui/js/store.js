@@ -8,6 +8,7 @@ const LOG_CAP = 2000;
 const POLL_MS = 3000;
 
 export const state = {
+  switchingProfile: false,
   connected: null, // null until the first answer, then true / false
   status: null, // GET /ferry/status
   configs: null, // GET /configs
@@ -27,6 +28,18 @@ export function on(topic, fn) {
 }
 function emit(topic, payload) {
   for (const fn of listeners.get(topic) || []) fn(payload);
+}
+
+export async function activateProfile(id) {
+  if (state.switchingProfile) throw new Error('正在切换订阅，请稍候');
+  state.switchingProfile = true;
+  emit('profile-switch', true);
+  try {
+    await api('PUT', '/ferry/profiles/' + encodeURIComponent(id) + '/activate');
+  } finally {
+    state.switchingProfile = false;
+    emit('profile-switch', false);
+  }
 }
 
 // ---- status polling -------------------------------------------------------

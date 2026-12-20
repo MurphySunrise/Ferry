@@ -277,23 +277,38 @@ fn run(dir: PathBuf, api_addr: String, exit_with_parent: bool, owner_uid: Option
             .await
             .map_err(|e| format!("控制接口 {api_addr} 无法监听：{e}（可能已有一个 Ferry 内核在运行）"))?;
 
+        // Register synchronously before any takeover. Signals during startup
+        // stay queued. Never cancel a partially applied network operation.
+        let stop = termination_signals().map_err(|e| format!("无法监听退出信号：{e}"))?;
         let logs = LogBus::new();
         logs.install();
-        let core = Core::start(dir, logs, owner_uid).await.map_err(|e| format!("启动失败：{e:#}"))?;
+        let stop = async move {
+            tokio::select! {
+                _ = stop => {}
+                _ = parent_gone(), if exit_with_parent => tracing::info!("启动内核的界面已经不在了"),
+            }
+        };
+        tokio::pin!(stop);
+        let quitting = std::sync::atomic::AtomicBool::new(false);
+        let start = Core::start_observing(dir, logs, owner_uid, &quitting);
+        tokio::pin!(start);
+        let core = tokio::select! {
+            biased;
+            _ = &mut stop => {
+                quitting.store(true, std::sync::atomic::Ordering::Release);
+                let core = start.await.map_err(|e| format!("启动失败：{e:#}"))?;
+                core.shutdown().await;
+                return Ok(());
+            }
+            result = &mut start => result.map_err(|e| format!("启动失败：{e:#}"))?,
+        };
         tracing::info!("控制接口已监听 {api_addr}");
         if open_files > 0 && open_files < 4096 {
             tracing::warn!("系统只允许同时打开 {open_files} 个文件，并发连接多时可能不够");
         }
         let server = api::serve(core.clone(), listener);
 
-        if exit_with_parent {
-            tokio::select! {
-                _ = wait_for_signal() => {}
-                _ = parent_gone() => tracing::info!("启动内核的界面已经不在了"),
-            }
-        } else {
-            wait_for_signal().await;
-        }
+        stop.await;
         tracing::info!("正在退出，恢复系统网络设置");
         core.shutdown().await;
         server.abort();
@@ -325,14 +340,25 @@ async fn parent_gone() {
     let _ = rx.await;
 }
 
-async fn wait_for_signal() {
+fn termination_signals() -> std::io::Result<impl std::future::Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-    let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-        _ = hup.recv() => {}
-    }
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+    })
+}
+
+#[tokio::test]
+async fn p55_signal_is_queued_before_wait_is_polled() {
+    // Signal only this test executable, never a running Ferry process.
+    let stop = termination_signals().unwrap();
+    // SAFETY: raise takes a valid Unix signal and no pointers.
+    assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+    tokio::time::timeout(std::time::Duration::from_secs(2), stop).await.unwrap();
 }

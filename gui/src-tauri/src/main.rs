@@ -28,6 +28,8 @@ struct CoreState {
     running: bool,
     /// The answering core is a child of this app (as opposed to the service).
     spawned: bool,
+    service_present: bool,
+    transfer_pending: bool,
     core_path: Option<String>,
     data_dir: String,
     error: Option<String>,
@@ -43,6 +45,8 @@ fn core_state(core: State<'_, Core>) -> CoreState {
     CoreState {
         running: core.answering(),
         spawned: core.spawned(),
+        service_present: core.service_present(),
+        transfer_pending: core.transfer_pending(),
         core_path: core.binary().map(|p| p.to_string_lossy().into_owned()),
         data_dir: core.active_dir().to_string_lossy().into_owned(),
         error: core.error(),
@@ -59,6 +63,11 @@ fn install_service(app: AppHandle, core: State<'_, Core>) -> Result<(), String> 
     let result = core.service(true);
     let _ = tray::refresh(&app, true);
     result
+}
+
+#[tauri::command(async)]
+fn resume_transfer(core: State<'_, Core>) -> Result<(), String> {
+    core.resume_transfer()
 }
 
 #[tauri::command(async)]
@@ -150,6 +159,7 @@ fn main() {
             retry_core,
             install_service,
             uninstall_service,
+            resume_transfer,
             autostart_get,
             autostart_set,
             take_notice
@@ -205,7 +215,7 @@ fn main() {
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main(app),
-        RunEvent::Exit => app.state::<Core>().stop_child(),
+        RunEvent::Exit => app.state::<Core>().quit(),
         _ => {}
     });
 }
