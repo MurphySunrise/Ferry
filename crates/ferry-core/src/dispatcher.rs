@@ -436,7 +436,13 @@ impl Dispatcher {
             process: process.as_deref(),
             process_path: process_path.as_deref(),
             process_origin: process_origin.as_ref().map(|(name, path)| (name.as_str(), path.as_str())),
-            process_hidden: matches!(session.process_state, ProcessState::Denied | ProcessState::Ambiguous(_)),
+            // An empty lookup for a TUN datagram does not prove that it
+            // came from outside this machine. The kernel may omit the owner.
+            // Keep earlier program rules pending instead of assuming a miss.
+            process_hidden: matches!(session.process_state, ProcessState::Denied | ProcessState::Ambiguous(_))
+                || (session.inbound == InboundKind::Tun
+                    && session.network == Network::Udp
+                    && session.process_state == ProcessState::Unknown),
         };
         let mut hit = rt.rules.lookup(&input);
         if let (None, Some(name)) = (input.ip, input.domain) {
@@ -832,7 +838,7 @@ impl InboundHandler for Dispatcher {
         // When a destination that is not carried was last entered in the
         // list of ended connections: once in a while, not per packet.
         let mut failure_notes: HashMap<Target, Instant> = HashMap::new();
-        let mut note_failure = |target: &Target| -> bool {
+        let note_failure = |failure_notes: &mut HashMap<Target, Instant>, target: &Target| -> bool {
             let now = Instant::now();
             if failure_notes.get(target).is_some_and(|at| now.duration_since(*at) < UDP_FAILURE_NOTE_EVERY) {
                 return false;
@@ -884,16 +890,24 @@ impl InboundHandler for Dispatcher {
                 }
                 let since = Instant::now();
                 let before = owner(&session);
+                let previous_pid = session.process_pid;
                 if !self.identify(&rt, &mut session, dst.socket_addr(), since) {
                     debug!("[UDP] {} 是 Ferry 自己的数据又回到了虚拟网卡，丢弃", session.source);
                     break;
                 }
                 identified_at = Instant::now();
-                if owner(&session) != before {
-                    info!("[UDP] {} 的所属程序变了：{} → {}", session.source, describe_owner(&before), describe_owner(&owner(&session)));
-                    // Their entries name the old program; start them over.
+                let after = owner(&session);
+                if moved.is_some() || previous_pid != session.process_pid || after != before {
+                    info!("[UDP] 来源或所属程序变了，当前来源 {}，程序 {} → {}", session.source, describe_owner(&before), describe_owner(&after));
+                    // A tunnel can still receive replies addressed to the previous
+                    // sender. Stop its reader before using the new attribution,
+                    // even when the new socket belongs to the same executable.
+                    readers.shutdown().await;
+                    tunnels.clear();
+                    retry_at.clear();
+                    failure_notes.clear();
                     for (_, flow) in flows.drain() {
-                        flow.conn.finish(Outcome::Closed, "这个端口的所属程序变了，之后的数据记在新的一行");
+                        flow.conn.finish(Outcome::Closed, "来源或所属程序变了，之后的数据记在新的一行");
                         forget(&origins, &flow.conn);
                     }
                 }
@@ -907,7 +921,7 @@ impl InboundHandler for Dispatcher {
                 Ok(Some(t)) => t,
                 Ok(None) => dst.clone(),
                 Err(()) => {
-                    if note_failure(&dst) {
+                    if note_failure(&mut failure_notes, &dst) {
                         packet_session.target = dst.clone();
                         self.stats.record_unrouted(packet_session, Vec::new(), String::new(), String::new(), Some(association), Outcome::Refused, EXPIRED_FAKE_IP);
                     }
@@ -929,7 +943,7 @@ impl InboundHandler for Dispatcher {
                 Decision::Refuse(refusal) => {
                     self.report_refusal(&packet_session, &out_target, &refusal);
                     drop_flow(&mut flows, &origins, &out_target, "之后的数据被拒绝");
-                    if note_failure(&out_target) {
+                    if note_failure(&mut failure_notes, &out_target) {
                         refusal.record(&self.stats, packet_session, Some(association));
                     }
                     continue;
@@ -947,7 +961,7 @@ impl InboundHandler for Dispatcher {
             };
             if let Some((outcome, why)) = unrouted {
                 drop_flow(&mut flows, &origins, &out_target, "之后的数据不再转发");
-                if note_failure(&out_target) {
+                if note_failure(&mut failure_notes, &out_target) {
                     self.stats.record_unrouted(packet_session, route.chains, route.rule, route.payload, Some(association), outcome, &why);
                 }
                 continue;
@@ -984,7 +998,7 @@ impl InboundHandler for Dispatcher {
                             if let Some(flow) = flows.get_mut(&out_target) {
                                 flow.repick = true;
                             }
-                            if note_failure(&out_target) {
+                            if note_failure(&mut failure_notes, &out_target) {
                                 self.stats.record_unrouted(packet_session, route.chains, route.rule, route.payload, Some(association), Outcome::Failed, &why);
                             }
                             continue;
@@ -2334,6 +2348,52 @@ mod tests {
         drop(tcp);
         tcp_task.await.unwrap();
         app.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_udp_source_starts_a_fresh_flow_even_for_the_same_program() {
+        let world = UdpWorld::new();
+        let d = world.dispatcher(&["MATCH,node-a"]);
+        let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut app = App::open(&d, first.local_addr().unwrap(), Target::from_host_port("192.0.2.91", 3478));
+        app.ask("192.0.2.91:3478", b"1").await.unwrap();
+        *app.source.lock() = Some(second.local_addr().unwrap());
+        app.ask("192.0.2.91:3478", b"2").await.unwrap();
+        assert_eq!(world.opened.load(Ordering::SeqCst), 2);
+        let rows = d.stats.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session.source, second.local_addr().unwrap());
+        app.close().await;
+    }
+
+    #[tokio::test]
+    async fn tun_udp_without_a_visible_owner_respects_earlier_program_rules() {
+        let world = UdpWorld::new();
+        // No kernel socket for this synthetic TUN source. An empty lookup
+        // cannot distinguish an invisible sender from a closed socket.
+        let source = "192.0.2.77:48234".parse().unwrap();
+        let target = Target::from_host_port("192.0.2.91", 3478);
+        let d = world.dispatcher(&["PROCESS-NAME,Example,node-a", "MATCH,DIRECT"]);
+        let mut app = App::open_from(&d, InboundKind::Tun, source, target.clone());
+        assert!(app.ask("192.0.2.91:3478", b"1").await.is_none());
+        assert!(world.sent().is_empty());
+        let row = d.stats.recent().into_iter().next().unwrap();
+        assert_eq!(row.session.process_state, ProcessState::Unknown);
+        assert_eq!(row.chains[0], crate::rules::PROGRAM_HOLD_TARGET);
+        app.close().await;
+
+        // Keep an explicit higher-priority decision and a proxied fallback.
+        for (rules, expected) in [
+            (["DST-PORT,3478,DIRECT", "PROCESS-NAME,Example,node-a", "MATCH,node-b"], "DIRECT"),
+            (["DST-PORT,80,DIRECT", "PROCESS-NAME,Example,node-a", "MATCH,node-b"], "node-b"),
+        ] {
+            let d = world.dispatcher(&rules);
+            let mut app = App::open_from(&d, InboundKind::Tun, source, target.clone());
+            app.ask("192.0.2.91:3478", b"2").await.unwrap();
+            assert_eq!(world.sent()[0].0, expected);
+            app.close().await;
+        }
     }
 
     /// 8.3, 8.7, 8.8: the program behind an association is looked up for

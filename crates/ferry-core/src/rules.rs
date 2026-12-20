@@ -56,7 +56,9 @@
 //!
 //! That is for a connection with no program behind it as far as the
 //! kernel's tables go (nothing fits: a machine on the LAN, a socket that is
-//! gone). When a program is there but could not be named
+//! gone). For TUN datagrams, even an empty lookup can mean that the
+//! sender was hidden, so the dispatcher treats it as uncertain too.
+//! When a program is there but could not be named
 //! ([`MatchInput::process_hidden`]: the system would not say, or sockets
 //! of several programs fit), the program condition is *pending* instead,
 //! as described next, with its own refusal ([`PROGRAM_HOLD_TARGET`]): a
