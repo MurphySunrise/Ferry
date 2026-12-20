@@ -74,9 +74,10 @@ export default {
 
     // Application exits are local decisions, independent of subscription rules.
     const exitList = h('div', { class: 'panel list' });
+    const exitNotice = h('div', { class: 'setting-detail listener-intro' });
     const exitsPanel = h('section', { class: 'settings-group' },
       h('h2', { text: '应用出口保护' }), exitList,
-      h('div', { class: 'setting-detail listener-intro', text: '只保护进入 Ferry 的连接。节点配置变化时会暂停对应连接。要接管绑定物理网卡的流量，还需开启 TUN 和严格模式。' }));
+      h('div', { class: 'setting-detail listener-intro', text: '只保护进入 Ferry 的连接。节点配置变化时会暂停对应连接。要接管绑定物理网卡的流量，还需开启 TUN 和严格模式。' }), exitNotice);
     let exitVersion = '';
     let exitLast = 0;
     let exitRequest = 0;
@@ -638,6 +639,9 @@ export default {
       }
       if (status) autoUpdate.set(status.autoUpdate !== false);
       const privileged = !!status?.privileged;
+      exitNotice.hidden = privileged || !status;
+      exitNotice.textContent = privileged || !status ? '' :
+        '普通权限下，macOS 可能无法识别其他应用的 UDP 连接。仅凭进程名无法保证接管。未命中域名或指定目标的未知连接仍按常规规则处理。';
       // Installed is what is on disk (the core looks for the launchd file);
       // privileged is whether this core really runs as root. They differ
       // when the service is installed but not the one answering.

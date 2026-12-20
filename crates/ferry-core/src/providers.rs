@@ -399,7 +399,7 @@ pub async fn prefetch(dir: &Path, text: &str, via: Option<u16>) -> Fetched {
 /// Writes what a configuration that is now running was built from.
 pub fn persist(writes: &[(PathBuf, Vec<u8>)]) {
     for (path, bytes) in writes {
-        if let Err(e) = crate::fsutil::write(path, bytes) {
+        if let Err(e) = crate::fsutil::write_private(path, bytes) {
             warn!("缓存 {} 没能写入：{e}", path.display());
         }
     }
@@ -413,13 +413,26 @@ async fn fetch_checked(core: &Core, entry: &ProviderEntry) -> Result<Option<Vec<
     let body = download(url, via).await?;
     if entry.content_hash == Some(stable_hash(&body)) {
         if let Some(path) = &entry.path {
-            crate::fsutil::write(path, &body).map_err(|e| format!("缓存没能写入：{e}"))?;
+            crate::fsutil::write_private(path, &body).map_err(|e| format!("缓存没能写入：{e}"))?;
         }
         return Ok(None);
     }
     let items = parse_content(&body)?;
     let mut warnings = Vec::new();
     let (configs, broken) = node_configs(&items, &entry.config, &entry.name, &mut warnings);
+    // A provider refresh has no confirmation step. Never let a proxy
+    // destination silently become direct. An explicitly direct-only
+    // provider may stay direct-only, including when its names change.
+    if configs.iter().any(|c| c.kind.eq_ignore_ascii_case("direct")) {
+        let rt = core.dispatcher.runtime.load();
+        let was_direct_only = !entry.nodes.is_empty()
+            && entry.nodes.iter().all(|name| {
+                rt.registry.node(name).is_some_and(|node| node.outbound.kind() == "Direct")
+            });
+        if !was_direct_only || !configs.iter().all(|c| c.kind.eq_ignore_ascii_case("direct")) {
+            return Err("更新包含直连节点，请核对节点集后重新导入".to_string());
+        }
+    }
     let mut reasons = Vec::new();
     let usable = configs
         .iter()

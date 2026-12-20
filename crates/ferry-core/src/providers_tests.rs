@@ -415,6 +415,29 @@ mod with_a_core {
     }
 
     #[tokio::test]
+    async fn a_provider_refresh_cannot_turn_a_proxy_into_a_direct_route() {
+        let original = "proxies:\n  - {name: kept, type: socks5, server: 127.0.0.1, port: 8000}\n";
+        let server = Subscription::new(original).await;
+        let dir = TempDir::new("provider-direct");
+        let core = start(&dir, json!({})).await;
+        core.import_profile(None, None, Some(profile(&server.url, 8080, 0))).await.unwrap();
+        let before = core.dispatcher.runtime.load_full();
+        let cache = cache_path(&dir.0, "p", &server.url);
+        for body in [provider_body(&["kept"]), format!("{original}  - {{name: extra, type: direct}}\n")] {
+            server.serve(200, &body);
+            let err = update_now(&core, "p").await.unwrap_err();
+            assert!(err.message().contains("直连"), "{}", err.message());
+            assert!(Arc::ptr_eq(&before, &core.dispatcher.runtime.load_full()));
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), original);
+        }
+        server.serve(200, original);
+        assert_eq!(update_now(&core, "p").await.unwrap(), "内容没有变化");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o600);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn providers_download_update_fail_safely_and_come_back_from_the_cache() {
         let probe = Probe::new().await;
         let server = Subscription::new(&provider_body(&["n1", "n2"])).await;
