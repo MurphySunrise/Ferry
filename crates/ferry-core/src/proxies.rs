@@ -73,7 +73,7 @@ async fn limited(timeout: Duration, test: impl std::future::Future<Output = io::
         Ok(Ok(permit)) => permit,
         _ => return Err(not_run()),
     };
-    let result = bounded(timeout, test).await;
+    let result = bounded(timeout, ferry_common::net::as_probe(test)).await;
     drop(permit);
     result
 }
@@ -146,6 +146,7 @@ impl Node {
     async fn test_each_address(
         &self,
         ips: Vec<IpAddr>,
+        generation: u64,
         url: &str,
         timeout: Duration,
         expected: Option<&crate::rules::PortSet>,
@@ -168,8 +169,8 @@ impl Node {
             .filter(|(_, r)| !matches!(r, Err(e) if e.kind() == io::ErrorKind::WouldBlock))
             .map(|(ip, r)| (*ip, r.as_ref().ok().copied()))
             .collect();
-        if !samples.is_empty() {
-            dialer.record_tests(host, &samples, sweep);
+        if !samples.is_empty() && !dialer.record_current_tests(generation, host, &samples, sweep) {
+            return Err(not_run());
         }
         let delay_of = |ip: IpAddr| samples.iter().find(|(known, _)| *known == ip).and_then(|(_, d)| *d);
         if let Some(delay) = dialer.preference(host).and_then(|order| order.first().copied()).and_then(delay_of) {
@@ -242,10 +243,15 @@ impl Node {
         timeout: Duration,
         expected: Option<&crate::rules::PortSet>,
     ) -> io::Result<u16> {
-        let result = match self.candidate_addresses().await {
-            Some(ips) => self.test_each_address(ips, url, timeout, expected).await,
+        let generation = || self.endpoint.as_ref().map_or(0, |endpoint| endpoint.dialer.network_generation());
+        let started = generation();
+        let candidates = self.candidate_addresses().await;
+        if generation() != started { return Err(not_run()); }
+        let result = match candidates {
+            Some(ips) => self.test_each_address(ips, started, url, timeout, expected).await,
             None => limited(timeout, url_test_expecting(self.outbound.as_ref(), url, expected)).await,
         };
+        if generation() != started { return Err(not_run()); }
         // A test that never ran says nothing about the node.
         if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
             self.record(*result.as_ref().unwrap_or(&0));

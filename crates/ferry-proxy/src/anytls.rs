@@ -446,6 +446,7 @@ impl Assignment {
 
 /// What the pool and the session's task both know about a session.
 struct SessionState {
+    generation: u64,
     /// The server address the connection went to.
     peer: std::net::SocketAddr,
     /// The connection has ended, or is ending.
@@ -469,8 +470,9 @@ struct SessionState {
 }
 
 impl SessionState {
-    fn new(peer: std::net::SocketAddr) -> Self {
+    fn new(peer: std::net::SocketAddr, generation: u64) -> Self {
         Self {
+            generation,
             peer,
             dead: AtomicBool::new(false),
             v2: AtomicBool::new(false),
@@ -767,7 +769,7 @@ async fn run_session(
                     retried: true,
                     link: None,
                 };
-                tokio::spawn(pool.retry(assignment, state.peer));
+                tokio::spawn(pool.retry(assignment, (state.peer, state.generation)));
             }
             _ => {
                 c.end.set(ended.clone());
@@ -786,7 +788,7 @@ async fn run_session(
             Some(pool) if !assignment.retried && !assignment.to_app.is_closed() => {
                 assignment.reused = false;
                 assignment.retried = true;
-                tokio::spawn(pool.retry(assignment, state.peer));
+                tokio::spawn(pool.retry(assignment, (state.peer, state.generation)));
             }
             _ => assignment.fail(ended.error()),
         }
@@ -1015,6 +1017,10 @@ impl Drop for SlotGuard<'_> {
 }
 
 impl Pool {
+    fn generation(&self) -> u64 {
+        self.connector.transport.dialer().network_generation()
+    }
+
     fn name(&self) -> &str {
         &self.connector.shared.name
     }
@@ -1080,8 +1086,10 @@ impl Pool {
     /// one; the flag says which. Waits while the node is at its limit. A new
     /// session is dialled in this task (the caller's), by name, unless `via`
     /// gives the address to use.
-    async fn acquire(self: &Arc<Self>, fresh: bool, via: Option<std::net::SocketAddr>) -> io::Result<(SessionLink, bool)> {
+    async fn acquire(self: &Arc<Self>, fresh: bool, via: Option<(std::net::SocketAddr, u64)>) -> io::Result<(SessionLink, bool)> {
         let deadline = Instant::now() + self.config.acquire_wait;
+        let probe = (fresh && via.is_none()) || ferry_common::net::is_probe();
+        let mut reclaimed = false;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -1096,12 +1104,21 @@ impl Pool {
                         let s = &idle.link.state;
                         // Checked here, not only by the timer: a session the
                         // server closed a moment ago is not handed out.
-                        if s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
+                        if s.generation != self.generation() || s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
                             discarded.push(idle.link);
                         } else {
                             found = Some(idle.link);
                             break;
                         }
+                    }
+                }
+                // A pinned measurement needs a fresh connection. Reclaim
+                // one idle session and wait for its task to release the slot.
+                // Never spend a probe timeout waiting for active streams.
+                if fresh && state.open >= self.config.max_sessions && !reclaimed {
+                    if !state.idle.is_empty() {
+                        discarded.push(state.idle.remove(0).link);
+                        reclaimed = true;
                     }
                 }
                 let may_open = found.is_none() && state.open < self.config.max_sessions;
@@ -1110,6 +1127,7 @@ impl Pool {
                 }
                 (found, may_open)
             };
+            let retiring = !discarded.is_empty();
             self.counters.dead.fetch_add(discarded.len() as u64, Ordering::Relaxed);
             for link in discarded {
                 link.state.kill.notify_one();
@@ -1121,7 +1139,13 @@ impl Pool {
             if may_open {
                 break;
             }
+            if probe && !retiring {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "AnyTLS 本地连接池繁忙，未执行测速"));
+            }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                if probe {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "AnyTLS 本地连接池回收超时"));
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("AnyTLS node {}: all {} sessions are busy", self.name(), self.config.max_sessions),
@@ -1140,12 +1164,16 @@ impl Pool {
     /// and the resolution of the server's name see the caller's task-local
     /// context (a pinned address, the DNS layer's loop detection); the
     /// session's task starts only once the connection exists.
-    async fn connect_session(self: &Arc<Self>, via: Option<std::net::SocketAddr>) -> io::Result<SessionLink> {
+    async fn connect_session(self: &Arc<Self>, via: Option<(std::net::SocketAddr, u64)>) -> io::Result<SessionLink> {
+        let generation = self.generation();
         let (stream, peer) = match via {
-            Some(addr) => (self.connector.transport.connect_addr(addr).await?, addr),
-            None => self.connector.transport.connect_with_peer().await?,
+            Some((addr, previous)) if previous == generation => (self.connector.transport.connect_addr(addr).await?, addr),
+            _ => self.connector.transport.connect_with_peer().await?,
         };
-        let state = Arc::new(SessionState::new(peer));
+        if self.generation() != generation {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "建立连接时网络已切换"));
+        }
+        let state = Arc::new(SessionState::new(peer, generation));
         let (assign, assignments) = mpsc::channel(1);
         tokio::spawn(run_session(
             stream,
@@ -1170,7 +1198,7 @@ impl Pool {
     /// Takes back a session whose stream is over; closes it instead if
     /// sessions are not kept.
     fn release(self: &Arc<Self>, link: SessionLink) {
-        if !self.config.reuse || link.state.dead.load(Ordering::SeqCst) || !link.state.poolable.load(Ordering::SeqCst) {
+        if link.state.generation != self.generation() || !self.config.reuse || link.state.dead.load(Ordering::SeqCst) || !link.state.poolable.load(Ordering::SeqCst) {
             return;
         }
         *link.state.heart_sent.lock().unwrap() = None;
@@ -1207,7 +1235,7 @@ impl Pool {
             let mut kept = Vec::with_capacity(state.idle.len());
             for mut idle in state.idle.drain(..).rev() {
                 let s = &idle.link.state;
-                if s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
+                if s.generation != self.generation() || s.dead.load(Ordering::SeqCst) || s.heart_overdue(now, self.config.heart_grace) {
                     self.counters.dead.fetch_add(1, Ordering::Relaxed);
                     s.kill.notify_one();
                     closing.push(idle);
@@ -1259,11 +1287,11 @@ impl Pool {
     /// its own, without the context of the task that opened the stream, so
     /// it dials that address rather than resolve the server's name again.
     /// (Boxed: a session task starts this, and this starts a session task.)
-    fn retry(self: Arc<Self>, assignment: Assignment, peer: std::net::SocketAddr) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn retry(self: Arc<Self>, assignment: Assignment, peer: (std::net::SocketAddr, u64)) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(self.retry_now(assignment, peer))
     }
 
-    async fn retry_now(self: Arc<Self>, mut assignment: Assignment, peer: std::net::SocketAddr) {
+    async fn retry_now(self: Arc<Self>, mut assignment: Assignment, peer: (std::net::SocketAddr, u64)) {
         self.counters.retried.fetch_add(1, Ordering::Relaxed);
         match self.acquire(true, Some(peer)).await {
             Ok((link, _)) => {

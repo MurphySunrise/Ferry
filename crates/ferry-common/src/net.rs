@@ -163,6 +163,16 @@ impl Resolver for SystemResolver {
 tokio::task_local! {
     /// While set, [`Dialer::resolve`] answers every domain with this address.
     static PINNED_IP: IpAddr;
+    static PROBE: ();
+}
+
+/// A measurement can skip a busy local pool without penalizing the server.
+pub async fn as_probe<F: Future>(fut: F) -> F::Output {
+    PROBE.scope((), fut).await
+}
+
+pub fn is_probe() -> bool {
+    PROBE.try_with(|_| ()).is_ok()
 }
 
 /// Runs `fut` with every domain the dialer resolves forced to `ip`. Used to
@@ -301,6 +311,7 @@ impl Dialer {
     /// without families that may not be used, and its TTL. The book takes
     /// it in.
     async fn answer(&self, host: &str) -> io::Result<(Vec<IpAddr>, Duration)> {
+        let generation = self.network_generation();
         let (ips, ttl) = self.resolver.resolve_with_ttl(host).await?;
         let mut out: Vec<IpAddr> = Vec::with_capacity(ips.len());
         for ip in ips {
@@ -309,7 +320,11 @@ impl Dialer {
             }
         }
         let ttl = ttl.unwrap_or(DEFAULT_ADDRESS_TTL);
-        self.book().observe(host, &out, ttl, Instant::now());
+        let mut book = self.book();
+        if generation != self.network_generation() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "解析时网络已切换"));
+        }
+        book.observe(host, &out, ttl, Instant::now());
         Ok((out, ttl))
     }
 
@@ -352,7 +367,15 @@ impl Dialer {
     /// Takes in test results for addresses of `host` (`None`: the test
     /// failed) and chooses again. `sweep`: every address was tested.
     pub fn record_tests(&self, host: &str, results: &[(IpAddr, Option<u16>)], sweep: bool) {
-        self.book().record_tests(host, results, sweep, Instant::now());
+        self.record_current_tests(self.network_generation(), host, results, sweep);
+    }
+
+    /// Compare under the same lock as network invalidation.
+    pub fn record_current_tests(&self, generation: u64, host: &str, results: &[(IpAddr, Option<u16>)], sweep: bool) -> bool {
+        let mut book = self.book();
+        if self.network_generation() != generation { return false; }
+        book.record_tests(host, results, sweep, Instant::now());
+        true
     }
 
     /// Everything known about the addresses of `host`.
@@ -372,7 +395,8 @@ impl Dialer {
     /// connection tries addresses in DNS order again and the next test
     /// covers all of them), measurements stay but are marked stale.
     pub fn on_network_change(&self) {
-        self.book().network_changed();
+        let mut book = self.book();
+        book.network_changed();
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -432,10 +456,14 @@ impl Dialer {
     /// others are dropped. What happened is remembered (unless an address
     /// is pinned).
     pub async fn tcp(&self, target: &Target) -> io::Result<TcpStream> {
+        let generation = self.network_generation();
         let (mut addrs, ttl) = self.candidates(target).await?;
+        if generation != self.network_generation() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "选择入口时网络已切换"));
+        }
         addrs.truncate(MAX_CANDIDATES);
         let host = target.domain_str().filter(|_| pinned_ip().is_none());
-        self.staggered(host, addrs, ttl).await
+        self.staggered(host, addrs, ttl, generation).await
     }
 
     fn attempt_delay(&self, host: Option<&str>, ip: IpAddr) -> Duration {
@@ -451,7 +479,7 @@ impl Dialer {
         }
     }
 
-    async fn staggered(&self, host: Option<&str>, addrs: Vec<SocketAddr>, ttl: Duration) -> io::Result<TcpStream> {
+    async fn staggered(&self, host: Option<&str>, addrs: Vec<SocketAddr>, ttl: Duration, generation: u64) -> io::Result<TcpStream> {
         type Attempt = (SocketAddr, Instant, io::Result<TcpStream>);
         let launch = |set: &mut tokio::task::JoinSet<Attempt>, addr: SocketAddr| {
             let connect = self.shared.connect.clone();
@@ -506,7 +534,10 @@ impl Dialer {
         if let Some(host) = host {
             let all: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
             let won = winner.as_ref().map(|(addr, _)| addr.ip());
-            self.book().connected(host, &tried, won, &all, ttl, Instant::now());
+            let mut book = self.book();
+            if generation == self.network_generation() {
+                book.connected(host, &tried, won, &all, ttl, Instant::now());
+            }
         }
         match winner {
             Some((addr, stream)) => {
@@ -853,6 +884,7 @@ mod tests {
         assert_eq!(dialer.network_generation(), 0);
         dialer.on_network_change();
         assert_eq!(dialer.network_generation(), 1);
+        assert!(!dialer.record_current_tests(0, "multi.test", &[(a, Some(1))], true));
         assert_eq!(dialer.preference("multi.test"), None);
         let report = dialer.address_report("multi.test").unwrap();
         assert!(report.addresses.iter().all(|r| r.stale && !r.history.is_empty()));

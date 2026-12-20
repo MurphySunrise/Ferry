@@ -792,3 +792,56 @@ async fn new_sessions_resolve_the_server_in_the_callers_task_and_a_retry_not_at_
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
     assert_eq!(harness.accepted(), 2);
 }
+
+fn one_slot(name: &str, harness: &Harness, dialer: Dialer) -> Arc<dyn Outbound> {
+    let config = json!({
+        "name": name, "type": "anytls", "server": "pool.test", "port": harness.addr.port(),
+        "password": PASSWORD, "sni": "proxy.test", "skip-cert-verify": true, "ferry-max-sessions": 1
+    });
+    build_with(&serde_json::from_value(config).unwrap(), dialer, |c| c.acquire_wait = Duration::from_millis(400)).unwrap()
+}
+
+#[tokio::test]
+async fn network_change_retires_idle_sessions_and_preserves_active_streams() {
+    let name = "pool-generation";
+    let harness = Harness::start(Server::new(PASSWORD)).await;
+    let dialer = Dialer::new(Arc::new(CountingResolver(Arc::default())));
+    let out = one_slot(name, &harness, dialer.clone());
+    let echo = ip_target(tcp_echo().await);
+    echo_once(&out, &echo, b"warm").await.unwrap();
+    until("idle", || stats(name).sessions_idle == 1).await;
+    dialer.on_network_change();
+    let mut stream = out.connect_tcp(&echo).await.unwrap();
+    stream.write_all(b"x").await.unwrap();
+    let mut byte = [0];
+    stream.read_exact(&mut byte).await.unwrap();
+    assert_eq!(harness.accepted(), 2);
+    dialer.on_network_change();
+    stream.write_all(b"y").await.unwrap();
+    stream.read_exact(&mut byte).await.unwrap();
+    assert_eq!(byte, [b'y']);
+    drop(stream);
+    until("previous network session closed", || stats(name).sessions_open == 0).await;
+    echo_once(&out, &echo, b"new").await.unwrap();
+    assert_eq!(harness.accepted(), 3);
+}
+
+#[tokio::test]
+async fn a_pinned_probe_replaces_idle_capacity_but_never_evicts_a_busy_stream() {
+    let name = "pool-single-probe";
+    let harness = Harness::start(Server::new(PASSWORD)).await;
+    let dialer = Dialer::new(Arc::new(CountingResolver(Arc::default())));
+    let out = one_slot(name, &harness, dialer);
+    let echo = ip_target(tcp_echo().await);
+    echo_once(&out, &echo, b"warm").await.unwrap();
+    until("idle", || stats(name).sessions_idle == 1).await;
+    let ip = harness.addr.ip();
+    ferry_common::with_pinned_ip(ip, echo_once(&out, &echo, b"probe")).await.unwrap();
+    assert_eq!(harness.accepted(), 2, "probe used a new physical connection");
+    until("probe gone", || stats(name).sessions_open == 0).await;
+    let _busy = out.connect_tcp(&echo).await.unwrap();
+    let probe = ferry_common::with_pinned_ip(ip, out.connect_tcp(&echo));
+    let error = tokio::time::timeout(Duration::from_millis(250), probe).await.unwrap().err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(stats(name).sessions_open, 1);
+}

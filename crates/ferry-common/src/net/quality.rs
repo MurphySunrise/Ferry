@@ -616,7 +616,7 @@ impl Book {
         if let Some(state) = state {
             state.touched = now;
             for a in &state.addrs {
-                if a.alive(now) && !out.contains(&a.ip) {
+                if !a.stale && a.alive(now) && !out.contains(&a.ip) {
                     out.push(a.ip);
                 }
             }
@@ -629,7 +629,7 @@ impl Book {
     pub fn fallback(&mut self, host: &str, now: Instant) -> Vec<IpAddr> {
         let Some(state) = self.hosts.get_mut(host) else { return Vec::new() };
         state.touched = now;
-        let recent = |a: &AddrState| now < a.valid_until + DNS_DOWN_GRACE;
+        let recent = |a: &AddrState| !a.stale && now < a.valid_until + DNS_DOWN_GRACE;
         let mut out: Vec<IpAddr> =
             state.order.iter().copied().filter(|ip| state.addr(*ip).is_some_and(recent)).collect();
         let mut rest: Vec<&AddrState> = state.addrs.iter().filter(|a| recent(a) && !out.contains(&a.ip)).collect();
@@ -1155,6 +1155,8 @@ mod tests {
         assert_eq!(book.tests_due("h", &[a, b], now), [b], "swept just now: only the one in use");
 
         book.network_changed();
+        assert!(book.fallback("h", now).is_empty());
+        assert_eq!(book.candidates("h", &[a], now), [a]);
         assert_eq!(book.preference("h", now), None);
         let report = book.report("h", now).unwrap();
         assert_eq!(report.choice, ChoiceKind::None);
