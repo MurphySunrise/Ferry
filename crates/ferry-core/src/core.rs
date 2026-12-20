@@ -3617,9 +3617,13 @@ mod fail_closed_tests {
         assert!(reach(&core, a.port).await && !reach(&core, b.port).await);
         assert_eq!(b.hits(), before);
 
-        // A good update replaces file and runtime together.
+        // This update opens a different direct port. The atomic swap
+        // must wait for consent, for both active and inactive profiles.
         server.serve(200, &v2);
-        core.update_profile(&meta.id).await.unwrap();
+        assert!(matches!(core.update_profile(&meta.id).await, Err(CoreError::Conflict(_))));
+        unchanged("held direct change");
+        let (_, checked) = core.held_report(&meta.id).await.unwrap();
+        core.apply_held(&meta.id, &checked.stage.unwrap()).await.unwrap();
         assert!(!Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), v2);
         assert!(core.load_error().is_none(), "a success clears the reported failure");
@@ -3635,7 +3639,10 @@ mod fail_closed_tests {
         assert!(core.update_profile(&other.id).await.is_err());
         assert_eq!(std::fs::read_to_string(&other_path).unwrap(), v1);
         server.serve(200, &v2);
-        core.update_profile(&other.id).await.unwrap();
+        assert!(matches!(core.update_profile(&other.id).await, Err(CoreError::Conflict(_))));
+        assert_eq!(std::fs::read_to_string(&other_path).unwrap(), v1);
+        let (_, checked) = core.held_report(&other.id).await.unwrap();
+        core.apply_held(&other.id, &checked.stage.unwrap()).await.unwrap();
         assert_eq!(std::fs::read_to_string(&other_path).unwrap(), v2);
         assert!(Arc::ptr_eq(&running, &core.dispatcher.runtime.load_full()));
         assert_eq!(core.active_profile().as_deref(), Some(meta.id.as_str()));
